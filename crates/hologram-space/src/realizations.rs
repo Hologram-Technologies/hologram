@@ -826,6 +826,13 @@ impl LayerKind {
 /// write this explicit identifier when they need the selector to be visible in canonical identity.
 pub const WASM_CONTRACT_CORE_V1: &str = "hologram:guest/core-wasm@1";
 
+/// Canonical guest-contract selector for the core-Wasm session world.
+///
+/// The guest exports `memory`, `holo_alloc` and the entry `holo_step`. One instance is one
+/// session: it keeps its state between steps, and each step returns zero or more responses.
+/// It is never an alias of [`WASM_CONTRACT_CORE_V1`]: a `@1` reader must refuse it.
+pub const WASM_CONTRACT_CORE_V2: &str = "hologram:guest/core-wasm@2";
+
 /// Canonical guest-contract selector for the import-free Component Model ABI.
 pub const WASM_CONTRACT_COMPONENT_V1: &str = "hologram:guest/component@1";
 
@@ -890,7 +897,7 @@ impl Layer {
     }
     /// A wasm layer with an explicit canonical guest-contract selector.
     ///
-    /// [`WASM_CONTRACT_CORE_V1`], [`WASM_CONTRACT_COMPONENT_V1`],
+    /// [`WASM_CONTRACT_CORE_V1`], [`WASM_CONTRACT_CORE_V2`], [`WASM_CONTRACT_COMPONENT_V1`],
     /// [`WASM_CONTRACT_COMPONENT_STORE_READ_V1`],
     /// [`WASM_CONTRACT_COMPONENT_STORE_GRAPH_READ_V1`],
     /// [`WASM_CONTRACT_COMPONENT_STORE_WRITE_V1`],
@@ -1150,6 +1157,7 @@ fn validate_layer_descriptor(layer: &Layer) -> Result<(), ManifestError> {
             if !matches!(
                 layer.aux.as_str(),
                 "" | WASM_CONTRACT_CORE_V1
+                    | WASM_CONTRACT_CORE_V2
                     | WASM_CONTRACT_COMPONENT_V1
                     | WASM_CONTRACT_COMPONENT_STORE_READ_V1
                     | WASM_CONTRACT_COMPONENT_STORE_GRAPH_READ_V1
@@ -2387,6 +2395,7 @@ mod tests {
     fn explicit_wasm_contracts_validate_and_round_trip() {
         for contract in [
             WASM_CONTRACT_CORE_V1,
+            WASM_CONTRACT_CORE_V2,
             WASM_CONTRACT_COMPONENT_V1,
             WASM_CONTRACT_COMPONENT_STORE_READ_V1,
             WASM_CONTRACT_COMPONENT_STORE_GRAPH_READ_V1,
