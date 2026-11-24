@@ -310,6 +310,63 @@ fn an_amd64_devcontainer_runs_a_stock_linux_amd64_binary() {
 /// `MemKappaStore` stands in). The full image is never held as one `Vec`. Proves
 /// the streamed paged κ-disk boots the x86-64 core identically to the flat-image
 /// boot — the substrate-native, OOM-free path for a real amd64 image.
+/// Suspend and resume (the x86-64 realization of `CC-30`): a real amd64
+/// devcontainer is suspended three times on its way up — in early boot, in the
+/// middle of it, and late — and each time continues from a machine rebuilt from
+/// the snapshot bytes alone. It must end exactly where the machine that was never
+/// suspended ends: the same console, and the same final snapshot, byte for byte.
+#[test]
+#[ignore = "boots a real amd64 devcontainer twice, suspending one (~release)"]
+fn a_suspended_amd64_devcontainer_resumes_byte_identically() {
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = || {
+        Cpu::boot_linux_disk(
+            512 * 1024 * 1024,
+            &kernel,
+            assemble_cc45_rootfs(),
+            CC45_CMDLINE,
+        )
+    };
+    let mut straight = boot();
+    let mut paused = boot();
+
+    for steps in [30_000_000u64, 60_000_000, 90_000_000] {
+        assert_eq!(straight.run(steps), Halt::OutOfBudget, "still booting");
+        assert_eq!(paused.run(steps), Halt::OutOfBudget, "still booting");
+        let bytes = paused.snapshot();
+        eprintln!(
+            "suspended after {} instructions: {} bytes for 512 MiB of RAM and a 64 MiB disk",
+            paused.insns(),
+            bytes.len()
+        );
+        paused = Cpu::restore(&bytes).expect("the snapshot restores");
+        assert_eq!(
+            paused.snapshot(),
+            bytes,
+            "restore then snapshot gives the same bytes"
+        );
+    }
+
+    let end = straight.run(40_000_000_000);
+    assert_eq!(paused.run(40_000_000_000), end);
+    assert_eq!(end, Halt::Halted, "the guest powered off");
+    eprintln!("powered off after {} instructions", straight.insns());
+    let console = String::from_utf8_lossy(straight.console()).into_owned();
+    assert!(
+        console.contains("CC45-COMPUTE:500500"),
+        "the devcontainer ran its binary"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(paused.console()),
+        console,
+        "the suspended machine printed what the uninterrupted one printed"
+    );
+    assert!(
+        paused.snapshot() == straight.snapshot(),
+        "and ended in the same state, byte for byte"
+    );
+}
+
 #[test]
 #[ignore = "boots a real amd64 devcontainer paged from a κ-store (~release) — CC-45 vv suite"]
 fn an_amd64_devcontainer_boots_paged_from_a_kappa_store() {
