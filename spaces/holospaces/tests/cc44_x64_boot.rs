@@ -380,6 +380,71 @@ fn the_fast_path_boots_an_amd64_devcontainer_exactly_as_step_does() {
     );
 }
 
+/// PID 1 for the Alpine boot: Alpine's own busybox as the shell, then Alpine's
+/// own tools. Each line it prints is one thing a real Alpine does.
+const ALPINE_INIT: &str = r#"#!/bin/busybox sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+echo "ALPINE-UP"
+echo "ALPINE-RELEASE:$(cat /etc/alpine-release)"
+echo "ALPINE-ARCH:$(uname -m)"
+echo "ALPINE-APK:$(apk --version)"
+echo "ALPINE-PACKAGES:$(apk info 2>/dev/null | wc -l)"
+echo "ALPINE-MUSL:$(apk info -e musl)"
+echo "ALPINE-SHA:$(echo hologram | sha256sum | cut -c1-16)"
+s=0; i=1; while [ "$i" -le 1000 ]; do s=$((s + i)); i=$((i + 1)); done
+echo "ALPINE-COMPUTE:$s"
+poweroff -f
+"#;
+
+/// A real Alpine Linux userland boots on the x86-64 core: the official
+/// `alpine-minirootfs` release tarball, unmodified, as the root filesystem.
+/// Its musl dynamic loader, its busybox and its package manager `apk` (linked
+/// against OpenSSL and zlib) all run. The kernel is the one every amd64
+/// devcontainer here boots, not Alpine's own.
+///
+/// Needs `vv/artifacts/alpine/alpine-minirootfs-3.24.4-x86_64.tar.gz`
+/// (sha256 cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012).
+#[test]
+#[ignore = "boots the official Alpine minirootfs (~release); needs the tarball fetched"]
+fn the_official_alpine_root_filesystem_boots_and_runs_its_own_tools() {
+    use holospaces::assembly::{assemble_ext4_bootable, Layer};
+    let tarball = cc45_dir()
+        .join("../alpine/alpine-minirootfs-3.24.4-x86_64.tar.gz");
+    let layer = std::fs::read(&tarball).expect("the Alpine minirootfs tarball");
+    let layers = [Layer {
+        media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
+        blob: &layer,
+    }];
+    let rootfs = assemble_ext4_bootable(&layers, ALPINE_INIT.as_bytes(), 128 * 1024 * 1024)
+        .expect("assemble the Alpine rootfs");
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let mut cpu = Cpu::boot_linux_disk(512 * 1024 * 1024, &kernel, rootfs, CC45_CMDLINE);
+    let started = std::time::Instant::now();
+    let halt = cpu.run(40_000_000_000);
+    let console = String::from_utf8_lossy(cpu.console()).into_owned();
+    let from = console.find("ALPINE-UP").unwrap_or(console.len().saturating_sub(3000));
+    eprintln!(
+        "{}
+{:?} after {} instructions, {:.1} s",
+        &console[from..],
+        halt,
+        cpu.insns(),
+        started.elapsed().as_secs_f64()
+    );
+    for marker in [
+        "ALPINE-RELEASE:3.24.4",
+        "ALPINE-ARCH:x86_64",
+        "ALPINE-APK:apk-tools ",
+        "ALPINE-MUSL:musl",
+        "ALPINE-COMPUTE:500500",
+    ] {
+        assert!(console.contains(marker), "the console has {marker}");
+    }
+    assert_eq!(halt, Halt::Halted, "Alpine powered off");
+}
+
 /// The compiler tier is an optimisation and nothing more: a real amd64
 /// devcontainer booted with compiled blocks ends exactly where one booted
 /// without them ends. Blocks run across timer count-downs and are handed
