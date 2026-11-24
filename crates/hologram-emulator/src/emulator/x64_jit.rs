@@ -59,9 +59,10 @@ pub const BLOCK_STATE_WORDS: usize = 19;
 const MAX_INSNS: usize = 32;
 const MAX_SPAN: usize = 96;
 /// Blocks remembered; a power of two.
-const SLOTS: usize = 1 << 12;
-/// How many times an address is reached before it is compiled.
-const HOT: u32 = 16;
+const SLOTS: usize = 1 << 14;
+/// How many times an address is reached before it is compiled, unless
+/// [`Cpu::set_block_heat`] says otherwise.
+pub(super) const HOT: u32 = 16;
 const NO_BLOCK: u32 = u32::MAX;
 /// A heat that says compiling was tried here and gave nothing.
 const REFUSED: u32 = u32::MAX;
@@ -69,7 +70,8 @@ const REFUSED: u32 = u32::MAX;
 /// What runs compiled blocks.
 pub trait BlockHost {
     /// Make a block (a WebAssembly module exporting `block`) runnable. The
-    /// number it returns names it to [`BlockHost::run`].
+    /// number it returns names it to [`BlockHost::run`]. `None` says this host
+    /// cannot run blocks, and it is not asked again.
     fn install(&mut self, module: &[u8]) -> Option<u32>;
     /// Run a block over `cpu`: its registers, `rip` and `rflags` are the
     /// block's state, and its `env.rd` / `env.wr` are [`Cpu::block_read`] and
@@ -782,6 +784,12 @@ impl Cpu {
         self.jit_cache = Vec::new();
     }
 
+    /// How many times an address must be reached before it is compiled. Making
+    /// a block costs its host real time, so this is the host's to choose.
+    pub fn set_block_heat(&mut self, times: u32) {
+        self.jit_hot = times.clamp(2, u32::MAX - 1);
+    }
+
     /// How many guest instructions compiled blocks have run.
     pub fn block_insns(&self) -> u64 {
         self.jit_insns
@@ -1006,7 +1014,7 @@ impl Cpu {
             if heat == REFUSED {
                 return 0;
             }
-            if heat + 1 < HOT {
+            if heat + 1 < self.jit_hot {
                 self.jit_cache[at].heat = heat + 1;
                 return 0;
             }
@@ -1016,12 +1024,14 @@ impl Cpu {
             if p + 16 > self.ram.len() {
                 return 0;
             }
-            let made = self.compile_at(start, p).and_then(|b| {
-                let name = self.blocks.as_mut()?.install(&b.bytes)?;
-                Some((b, name))
-            });
-            let Some((b, name)) = made else {
+            let Some(b) = self.compile_at(start, p) else {
                 self.jit_cache[at].heat = REFUSED;
+                return 0;
+            };
+            let Some(name) = self.blocks.as_mut().and_then(|h| h.install(&b.bytes)) else {
+                // A host that cannot take a block is no host: every further
+                // attempt would cost a compile and give nothing.
+                self.set_block_host(None);
                 return 0;
             };
             let span = b.span as usize;
@@ -1029,7 +1039,7 @@ impl Cpu {
             bytes[..span].copy_from_slice(&self.ram[p..p + span]);
             self.jit_cache[at] = Slot {
                 tag: start,
-                heat: HOT,
+                heat: self.jit_hot,
                 block: name,
                 rex: b.rex,
                 count: b.count as u8,

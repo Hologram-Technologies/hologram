@@ -706,6 +706,8 @@ pub struct Cpu {
     jit_span: (usize, usize),
     /// Instructions compiled blocks have run.
     jit_insns: u64,
+    /// How often an address is reached before it is compiled.
+    jit_hot: u32,
     /// The instruction now running touched a device. Set by the MMIO paths,
     /// cleared by the fast path before each instruction; see [`Cpu::run_quiet`].
     noisy: bool,
@@ -860,6 +862,7 @@ impl Cpu {
             jit_cache: Vec::new(),
             jit_span: (0, 0),
             jit_insns: 0,
+            jit_hot: jit::HOT,
             noisy: false,
             ram: vec![0u8; ram_bytes],
             fault: None,

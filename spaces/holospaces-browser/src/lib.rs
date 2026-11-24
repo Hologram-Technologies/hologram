@@ -2217,6 +2217,85 @@ impl Aarch64Workspace {
     }
 }
 
+// ── Compiled blocks for the x86-64 core ─────────────────────────────────────
+//
+// The x86-64 core can turn runs of guest instructions into WebAssembly
+// (`x64::BlockHost`). Here the page makes each one a function of its own and
+// puts it in this module's function table, so the core calls it as it calls
+// any function pointer: no JavaScript runs between the interpreter and a block,
+// or between a block and the memory helpers it imports.
+
+#[wasm_bindgen(inline_js = r#"
+let env = null;
+export function hx64_install_block(bytes, memory, table, rd, wr) {
+  try {
+    if (!env) env = { memory, rd: table.get(rd), wr: table.get(wr) };
+    const block = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env }).exports.block;
+    const at = table.grow(1);
+    table.set(at, block);
+    return at;
+  } catch (e) {
+    console.warn("x86-64 compiled blocks are off: a block could not be installed:", e);
+    return 0;
+  }
+}
+"#)]
+extern "C" {
+    fn hx64_install_block(bytes: &[u8], memory: &JsValue, table: &JsValue, rd: u32, wr: u32)
+        -> u32;
+}
+
+/// A block's `env.rd`.
+extern "C" fn hx64_rd(cpu: *mut x64::Cpu, addr: u64, size: u32) -> u32 {
+    // SAFETY: a block is only ever called with the `Cpu` it runs for.
+    u32::from(unsafe { &mut *cpu }.block_read(addr, size).is_some())
+}
+
+/// A block's `env.wr`.
+extern "C" fn hx64_wr(cpu: *mut x64::Cpu, addr: u64, value: u64, size: u32) -> u32 {
+    // SAFETY: as for `hx64_rd`.
+    u32::from(unsafe { &mut *cpu }.block_write(addr, size, value))
+}
+
+/// Compiled blocks, instantiated by the page and called through the function
+/// table. A block is named by the BLAKE3 label of its module, so the same code
+/// compiled again is the block already made.
+struct PageBlocks {
+    memory: JsValue,
+    table: JsValue,
+    known: std::collections::HashMap<Kappa, u32>,
+}
+
+impl x64::BlockHost for PageBlocks {
+    fn install(&mut self, module: &[u8]) -> Option<u32> {
+        let label = address(module);
+        if let Some(&at) = self.known.get(&label) {
+            return Some(at);
+        }
+        // On wasm32 a function pointer is its index in the function table.
+        let at = hx64_install_block(
+            module,
+            &self.memory,
+            &self.table,
+            hx64_rd as *const () as usize as u32,
+            hx64_wr as *const () as usize as u32,
+        );
+        if at == 0 {
+            return None;
+        }
+        self.known.insert(label, at);
+        Some(at)
+    }
+
+    fn run(&mut self, block: u32, cpu: &mut x64::Cpu) -> u32 {
+        // SAFETY: `block` is a table index `install` returned, where the page put
+        // a function of exactly this type.
+        let f: extern "C" fn(*mut x64::Cpu) -> u32 =
+            unsafe { core::mem::transmute(block as usize) };
+        f(cpu)
+    }
+}
+
 /// A booted **x86-64** (amd64) devcontainer on the holospaces x64 core
 /// (`CC-43`/`CC-44`/`CC-45`) — the ubiquitous registry/Codespaces architecture,
 /// so a launched x64 holospace runs the ecosystem's stock `linux/amd64` images and
@@ -2338,7 +2417,8 @@ impl X64Workspace {
             ));
         }
         let occupied_blocks: Vec<u64> = payload
-            .windows(8).step_by(8)
+            .windows(8)
+            .step_by(8)
             .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
             .collect();
         // Every named block must lie within the declared disk (a stray index would map
@@ -2427,6 +2507,31 @@ impl X64Workspace {
             console_cursor: 0,
             router: Some(router),
         })
+    }
+
+    /// Turn on the compiler tier: code reached `heat` times is compiled to
+    /// WebAssembly and run as such. The machine does the same either way.
+    #[wasm_bindgen(js_name = enableCompiledBlocks)]
+    pub fn enable_compiled_blocks(&mut self, heat: u32) {
+        self.cpu.set_block_heat(heat);
+        self.cpu.set_block_host(Some(Box::new(PageBlocks {
+            memory: wasm_bindgen::memory(),
+            table: wasm_bindgen::function_table(),
+            known: std::collections::HashMap::new(),
+        })));
+    }
+
+    /// Guest instructions run so far.
+    #[must_use]
+    pub fn insns(&self) -> f64 {
+        self.cpu.insns() as f64
+    }
+
+    /// How many of them compiled blocks ran.
+    #[wasm_bindgen(js_name = blockInsns)]
+    #[must_use]
+    pub fn block_insns(&self) -> f64 {
+        self.cpu.block_insns() as f64
     }
 
     /// Run a chunk of guest execution; returns `true` once the machine halts.
