@@ -688,6 +688,10 @@ pub struct Cpu {
     /// (`AH`/`CH`/`DH`/`BH`); with `REX` it selects the low byte of
     /// `RSP`/`RBP`/`RSI`/`RDI` (`SPL`/`BPL`/`SIL`/`DIL`).
     rex_present: bool,
+    /// `STI` set `IF` in the instruction just executed: interrupts stay held for
+    /// one more instruction (SDM Vol 2, STI), so `sti; hlt` and `sti; ret` cannot
+    /// be split by an interrupt.
+    sti_shadow: bool,
     /// Guest RAM (physical, based at [`RAM_BASE`]).
     ram: Vec<u8>,
     /// A page fault latched mid-instruction by the MMU (a not-present page-table
@@ -831,6 +835,7 @@ impl Cpu {
             cpl: 0,
             cur_seg: None,
             rex_present: false,
+            sti_shadow: false,
             ram: vec![0u8; ram_bytes],
             fault: None,
             tlb: vec![
@@ -1603,8 +1608,21 @@ impl Cpu {
                     sys.uart.dbg[4] += 1;
                     sys.raise_irq(4);
                 }
+                // Received-data-available is a LEVEL condition too: a 16550 holds
+                // IRQ4 for as long as a byte waits and ERBFI is set. Raising it only
+                // at the moment the byte arrives loses it whenever the kernel has the
+                // line masked just then (it masks an edge line while its handler
+                // runs), and the byte then sits unread until more input arrives: a
+                // typed line that is never answered. Reading the byte ends it.
+                if sys.uart.ier & 0x01 != 0 && sys.uart.in_cursor < sys.uart.input.len() {
+                    sys.raise_irq(4);
+                }
             }
-            self.take_pending_interrupt();
+            if self.sti_shadow {
+                self.sti_shadow = false;
+            } else {
+                self.take_pending_interrupt();
+            }
             #[cfg(feature = "cc44-trace")]
             let prev_rip = self.rip;
             #[cfg(feature = "cc44-trace")]
@@ -3185,7 +3203,14 @@ impl Cpu {
             0xf8 => self.set(flag::CF, false), // CLC
             0xf9 => self.set(flag::CF, true),  // STC
             0xfa => self.rflags &= !RFLAGS_IF, // CLI
-            0xfb => self.rflags |= RFLAGS_IF,  // STI
+            0xfb => {
+                // STI: when it turns interrupts on, they are held until after the
+                // next instruction.
+                if self.rflags & RFLAGS_IF == 0 {
+                    self.sti_shadow = true;
+                }
+                self.rflags |= RFLAGS_IF;
+            }
             0xfc => self.rflags &= !RFLAGS_DF, // CLD
             0xfd => self.rflags |= RFLAGS_DF,  // STD
             0xc3 => {
@@ -6198,6 +6223,7 @@ impl Cpu {
         put8(o, self.cpl);
         put8(o, self.cur_seg.map_or(0xff, |s| s as u8));
         put8(o, u8::from(self.rex_present));
+        put8(o, u8::from(self.sti_shadow));
         match self.fault {
             None => put8(o, 0),
             Some(f) => {
@@ -6405,6 +6431,7 @@ impl Cpu {
             _ => return Err(Malformed),
         };
         cpu.rex_present = flag(r.u8()?)?;
+        cpu.sti_shadow = flag(r.u8()?)?;
         cpu.fault = if flag(r.u8()?)? {
             Some(PageFault {
                 addr: r.u64()?,
@@ -7023,5 +7050,68 @@ mod tests {
         bytes[n - 16..n - 8].copy_from_slice(&(1u64 << 46).to_le_bytes());
         bytes[n - 8..].copy_from_slice(&(1u64 << 30).to_le_bytes());
         assert!(Cpu::restore(&bytes).is_err());
+    }
+
+    /// SDM Vol 2, STI: when `STI` sets `IF`, interrupts stay held until after the
+    /// next instruction. A kernel relies on it (`sti; hlt`, `sti; ret`). Found when
+    /// a serial interrupt landing right after an `sti` crashed the guest's shell.
+    #[test]
+    fn sti_holds_interrupts_for_one_more_instruction() {
+        let mut cpu = Cpu::new(64 * 1024);
+        // IDT at 0x2000: vector 0x40 is an interrupt gate to the handler at 0x100.
+        let gate: u64 = 0x100 | 0x08 << 16 | 0x8e << 40;
+        cpu.ram[0x2000 + 0x40 * 16..][..8].copy_from_slice(&gate.to_le_bytes());
+        cpu.ram[0x100..0x103].copy_from_slice(&[0x89, 0xc3, 0xf4]); // mov ebx, eax ; hlt
+                                                                    // sti ; mov eax, 7 ; nop ; hlt
+        cpu.load_at(0, &[0xfb, 0xb8, 7, 0, 0, 0, 0x90, 0xf4]);
+        cpu.sys_mut().idtr = (0x2000, 0xfff);
+        cpu.sys_mut().lapic.set_irr(0x40);
+        assert_eq!(cpu.run(100), Halt::Halted);
+        assert_eq!(
+            cpu.reg(3),
+            7,
+            "the instruction after STI ran before the interrupt was taken"
+        );
+    }
+
+    /// A 16550 holds its interrupt line for as long as a received byte waits and
+    /// receive interrupts are enabled. Raising it only as the byte arrives loses
+    /// it when the line is masked at that moment, and the byte is never read.
+    #[test]
+    fn a_waiting_serial_byte_keeps_its_interrupt_asserted() {
+        let mut cpu = Cpu::new(64 * 1024);
+        cpu.load_at(0, &[0x90, 0x90, 0x90, 0xf4]);
+        cpu.sys_mut().uart.ier = 0x01;
+        cpu.sys_mut().ioapic.redir[4] = 0x35 | 1 << 16; // IRQ4 to vector 0x35, masked
+        cpu.feed_console(b"x");
+        let pending = |cpu: &Cpu| cpu.sys().lapic.irr[0] & (1 << 0x35) != 0;
+        assert!(!pending(&cpu), "a masked line delivers nothing");
+        cpu.sys_mut().ioapic.redir[4] = 0x35; // the kernel unmasks it
+        let _ = cpu.run(1);
+        assert!(
+            pending(&cpu),
+            "the byte still waits, so the line is still asserted"
+        );
+    }
+
+    /// A machine suspended between an `STI` and the instruction after it resumes
+    /// still holding interrupts for that one instruction.
+    #[test]
+    fn a_snapshot_keeps_the_hold_sti_places_on_interrupts() {
+        let mut cpu = Cpu::new(64 * 1024);
+        let gate: u64 = 0x100 | 0x08 << 16 | 0x8e << 40;
+        cpu.ram[0x2000 + 0x40 * 16..][..8].copy_from_slice(&gate.to_le_bytes());
+        cpu.ram[0x100..0x103].copy_from_slice(&[0x89, 0xc3, 0xf4]); // mov ebx, eax ; hlt
+        cpu.load_at(0, &[0xfb, 0xb8, 7, 0, 0, 0, 0x90, 0xf4]); // sti ; mov eax, 7 ; nop ; hlt
+        cpu.sys_mut().idtr = (0x2000, 0xfff);
+        cpu.sys_mut().lapic.set_irr(0x40);
+        assert_eq!(cpu.run(1), Halt::OutOfBudget, "stopped just after STI");
+        let mut resumed = Cpu::restore(&cpu.snapshot()).expect("restores");
+        assert_eq!(resumed.run(100), Halt::Halted);
+        assert_eq!(
+            resumed.reg(3),
+            7,
+            "the instruction after STI still ran first"
+        );
     }
 }
