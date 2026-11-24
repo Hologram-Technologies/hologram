@@ -1064,6 +1064,101 @@ struct VirtioBlk {
 }
 
 impl VirtioBlk {
+    /// The device as snapshot bytes: its transport registers, then the disk as its
+    /// occupied sectors. Every machine that carries this device writes it the same
+    /// way (Law L4), so a suspended machine of any ISA resumes with its disk.
+    fn snapshot_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.status.to_le_bytes());
+        out.extend_from_slice(&self.device_features_sel.to_le_bytes());
+        out.extend_from_slice(&self.driver_features_sel.to_le_bytes());
+        out.extend_from_slice(&self.driver_features[0].to_le_bytes());
+        out.extend_from_slice(&self.driver_features[1].to_le_bytes());
+        out.extend_from_slice(&self.queue_sel.to_le_bytes());
+        out.extend_from_slice(&self.queue_num.to_le_bytes());
+        out.extend_from_slice(&self.queue_ready.to_le_bytes());
+        out.extend_from_slice(&self.desc_addr.to_le_bytes());
+        out.extend_from_slice(&self.avail_addr.to_le_bytes());
+        out.extend_from_slice(&self.used_addr.to_le_bytes());
+        out.extend_from_slice(&self.last_avail.to_le_bytes());
+        out.extend_from_slice(&self.interrupt_status.to_le_bytes());
+        out.push(u8::from(self.irq_pending));
+        // The disk content (reconstructed from the κ-disk) — a self-contained
+        // snapshot so resume is faithful on any peer. Encoded SPARSELY (declared
+        // sector count + only the occupied sectors), bounded by CONTENT not by
+        // the declared capacity — so a multi-GiB/TiB build-capable (occupancy)
+        // disk snapshots without materializing its full size (which would OOM,
+        // and would truncate the length on a 32-bit target). The sentinel
+        // `u64::MAX` in the legacy length slot tags the sparse form, so an older
+        // dense snapshot still restores.
+        let (sectors, occ) = self.disk.occupied();
+        out.extend_from_slice(&u64::MAX.to_le_bytes()); // sparse-form sentinel
+        out.extend_from_slice(&sectors.to_le_bytes());
+        out.extend_from_slice(&(occ.len() as u64).to_le_bytes());
+        for (i, sector) in &occ {
+            out.extend_from_slice(&i.to_le_bytes());
+            out.extend_from_slice(sector);
+        }
+    }
+
+    /// The device from the bytes [`VirtioBlk::snapshot_into`] wrote.
+    fn restore(r: &mut SnapshotReader) -> Result<Self, SnapshotError> {
+        let status = r.u32()?;
+        let device_features_sel = r.u32()?;
+        let driver_features_sel = r.u32()?;
+        let driver_features = [r.u32()?, r.u32()?];
+        let queue_sel = r.u32()?;
+        let queue_num = r.u32()?;
+        let queue_ready = r.u32()?;
+        let desc_addr = r.u64()?;
+        let avail_addr = r.u64()?;
+        let used_addr = r.u64()?;
+        let last_avail = r.u16()?;
+        let interrupt_status = r.u32()?;
+        let irq_pending = r.u8()? != 0;
+        // Rebuild the κ-disk by content-addressing the snapshot back into a
+        // fresh store (the substrate; Law L3). `u64::MAX` tags the SPARSE form
+        // (declared sector count + only the occupied sectors), bounded by
+        // content; any other value is a legacy DENSE image length. The sparse
+        // count `n` is validated implicitly — each `(idx, sector)` is read with
+        // `r.bytes`, so a corrupt/oversized `n` fails as `Truncated` rather than
+        // pre-allocating (no `with_capacity(n)` on attacker-controlled `n`).
+        let disk_tag = r.u64()?;
+        let disk = if disk_tag == u64::MAX {
+            let sectors = r.u64()?;
+            let n = r.u64()?;
+            let mut occ: Vec<(u64, [u8; DISK_SECTOR])> = Vec::new();
+            for _ in 0..n {
+                let i = r.u64()?;
+                if i >= sectors {
+                    return Err(SnapshotError::Malformed); // sector outside the disk
+                }
+                let mut s = [0u8; DISK_SECTOR];
+                s.copy_from_slice(r.bytes(DISK_SECTOR)?);
+                occ.push((i, s));
+            }
+            KappaBacking::from_occupancy(Box::new(MemKappaStore::new()), sectors, occ)
+        } else {
+            let disk_len = usize::try_from(disk_tag).map_err(|_| SnapshotError::Malformed)?;
+            KappaBacking::from_image(r.bytes(disk_len)?)
+        };
+        Ok(VirtioBlk {
+            disk,
+            status,
+            device_features_sel,
+            driver_features_sel,
+            driver_features,
+            queue_sel,
+            queue_num,
+            queue_ready,
+            desc_addr,
+            avail_addr,
+            used_addr,
+            last_avail,
+            interrupt_status,
+            irq_pending,
+        })
+    }
+
     /// Construct from a disk *image*, content-addressing it into the κ-disk.
     fn new(image: Vec<u8>) -> Self {
         Self::with_backing(KappaBacking::from_image(&image))
@@ -1126,6 +1221,75 @@ struct Virtio9p {
 }
 
 impl Virtio9p {
+    /// The device as snapshot bytes: its transport registers, the fid table, the
+    /// mount tag, and the workspace filesystem itself.
+    fn snapshot_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.status.to_le_bytes());
+        out.extend_from_slice(&self.device_features_sel.to_le_bytes());
+        out.extend_from_slice(&self.driver_features_sel.to_le_bytes());
+        out.extend_from_slice(&self.driver_features[0].to_le_bytes());
+        out.extend_from_slice(&self.driver_features[1].to_le_bytes());
+        out.extend_from_slice(&self.queue_num.to_le_bytes());
+        out.extend_from_slice(&self.queue_ready.to_le_bytes());
+        out.extend_from_slice(&self.desc_addr.to_le_bytes());
+        out.extend_from_slice(&self.avail_addr.to_le_bytes());
+        out.extend_from_slice(&self.used_addr.to_le_bytes());
+        out.extend_from_slice(&self.last_avail.to_le_bytes());
+        out.extend_from_slice(&self.interrupt_status.to_le_bytes());
+        out.push(u8::from(self.irq_pending));
+        out.extend_from_slice(&(self.tag.len() as u64).to_le_bytes());
+        out.extend_from_slice(self.tag.as_bytes());
+        out.extend_from_slice(&(self.fids.len() as u64).to_le_bytes());
+        for (fid, ino) in &self.fids {
+            out.extend_from_slice(&fid.to_le_bytes());
+            out.extend_from_slice(&ino.to_le_bytes());
+        }
+        self.fs.snapshot_into(out);
+    }
+
+    /// The device from the bytes [`Virtio9p::snapshot_into`] wrote.
+    fn restore(r: &mut SnapshotReader) -> Result<Self, SnapshotError> {
+        let status = r.u32()?;
+        let device_features_sel = r.u32()?;
+        let driver_features_sel = r.u32()?;
+        let driver_features = [r.u32()?, r.u32()?];
+        let queue_num = r.u32()?;
+        let queue_ready = r.u32()?;
+        let desc_addr = r.u64()?;
+        let avail_addr = r.u64()?;
+        let used_addr = r.u64()?;
+        let last_avail = r.u16()?;
+        let interrupt_status = r.u32()?;
+        let irq_pending = r.u8()? != 0;
+        let tag_len = r.u64()? as usize;
+        let tag = alloc::string::String::from_utf8(r.bytes(tag_len)?.to_vec())
+            .map_err(|_| SnapshotError::Malformed)?;
+        let nfids = r.u64()?;
+        let mut fids = BTreeMap::new();
+        for _ in 0..nfids {
+            let fid = r.u32()?;
+            fids.insert(fid, r.u64()?);
+        }
+        let fs = ninep::Fs9p::restore(r)?;
+        Ok(Virtio9p {
+            fs,
+            fids,
+            tag,
+            status,
+            device_features_sel,
+            driver_features_sel,
+            driver_features,
+            queue_num,
+            queue_ready,
+            desc_addr,
+            avail_addr,
+            used_addr,
+            last_avail,
+            interrupt_status,
+            irq_pending,
+        })
+    }
+
     fn new(fs: ninep::Fs9p, tag: &str) -> Self {
         Virtio9p {
             fs,
@@ -3024,36 +3188,7 @@ impl Emulator {
             None => out.push(0),
             Some(dev) => {
                 out.push(1);
-                out.extend_from_slice(&dev.status.to_le_bytes());
-                out.extend_from_slice(&dev.device_features_sel.to_le_bytes());
-                out.extend_from_slice(&dev.driver_features_sel.to_le_bytes());
-                out.extend_from_slice(&dev.driver_features[0].to_le_bytes());
-                out.extend_from_slice(&dev.driver_features[1].to_le_bytes());
-                out.extend_from_slice(&dev.queue_sel.to_le_bytes());
-                out.extend_from_slice(&dev.queue_num.to_le_bytes());
-                out.extend_from_slice(&dev.queue_ready.to_le_bytes());
-                out.extend_from_slice(&dev.desc_addr.to_le_bytes());
-                out.extend_from_slice(&dev.avail_addr.to_le_bytes());
-                out.extend_from_slice(&dev.used_addr.to_le_bytes());
-                out.extend_from_slice(&dev.last_avail.to_le_bytes());
-                out.extend_from_slice(&dev.interrupt_status.to_le_bytes());
-                out.push(u8::from(dev.irq_pending));
-                // The disk content (reconstructed from the κ-disk) — a self-contained
-                // snapshot so resume is faithful on any peer. Encoded SPARSELY (declared
-                // sector count + only the occupied sectors), bounded by CONTENT not by
-                // the declared capacity — so a multi-GiB/TiB build-capable (occupancy)
-                // disk snapshots without materializing its full size (which would OOM,
-                // and would truncate the length on a 32-bit target). The sentinel
-                // `u64::MAX` in the legacy length slot tags the sparse form, so an older
-                // dense snapshot still restores.
-                let (sectors, occ) = dev.disk.occupied();
-                out.extend_from_slice(&u64::MAX.to_le_bytes()); // sparse-form sentinel
-                out.extend_from_slice(&sectors.to_le_bytes());
-                out.extend_from_slice(&(occ.len() as u64).to_le_bytes());
-                for (i, sector) in &occ {
-                    out.extend_from_slice(&i.to_le_bytes());
-                    out.extend_from_slice(sector);
-                }
+                dev.snapshot_into(&mut out);
             }
         }
         // The VirtIO 9P device: its transport state, the fid table, the mount
@@ -3063,27 +3198,7 @@ impl Emulator {
             None => out.push(0),
             Some(dev) => {
                 out.push(1);
-                out.extend_from_slice(&dev.status.to_le_bytes());
-                out.extend_from_slice(&dev.device_features_sel.to_le_bytes());
-                out.extend_from_slice(&dev.driver_features_sel.to_le_bytes());
-                out.extend_from_slice(&dev.driver_features[0].to_le_bytes());
-                out.extend_from_slice(&dev.driver_features[1].to_le_bytes());
-                out.extend_from_slice(&dev.queue_num.to_le_bytes());
-                out.extend_from_slice(&dev.queue_ready.to_le_bytes());
-                out.extend_from_slice(&dev.desc_addr.to_le_bytes());
-                out.extend_from_slice(&dev.avail_addr.to_le_bytes());
-                out.extend_from_slice(&dev.used_addr.to_le_bytes());
-                out.extend_from_slice(&dev.last_avail.to_le_bytes());
-                out.extend_from_slice(&dev.interrupt_status.to_le_bytes());
-                out.push(u8::from(dev.irq_pending));
-                out.extend_from_slice(&(dev.tag.len() as u64).to_le_bytes());
-                out.extend_from_slice(dev.tag.as_bytes());
-                out.extend_from_slice(&(dev.fids.len() as u64).to_le_bytes());
-                for (fid, ino) in &dev.fids {
-                    out.extend_from_slice(&fid.to_le_bytes());
-                    out.extend_from_slice(&ino.to_le_bytes());
-                }
-                dev.fs.snapshot_into(&mut out);
+                dev.snapshot_into(&mut out);
             }
         }
         // VirtIO networking is deliberately *not* snapshotted: its egress/ingress
@@ -3144,108 +3259,11 @@ impl Emulator {
         }
         emu.virtio = match r.u8()? {
             0 => None,
-            _ => {
-                let status = r.u32()?;
-                let device_features_sel = r.u32()?;
-                let driver_features_sel = r.u32()?;
-                let driver_features = [r.u32()?, r.u32()?];
-                let queue_sel = r.u32()?;
-                let queue_num = r.u32()?;
-                let queue_ready = r.u32()?;
-                let desc_addr = r.u64()?;
-                let avail_addr = r.u64()?;
-                let used_addr = r.u64()?;
-                let last_avail = r.u16()?;
-                let interrupt_status = r.u32()?;
-                let irq_pending = r.u8()? != 0;
-                // Rebuild the κ-disk by content-addressing the snapshot back into a
-                // fresh store (the substrate; Law L3). `u64::MAX` tags the SPARSE form
-                // (declared sector count + only the occupied sectors), bounded by
-                // content; any other value is a legacy DENSE image length. The sparse
-                // count `n` is validated implicitly — each `(idx, sector)` is read with
-                // `r.bytes`, so a corrupt/oversized `n` fails as `Truncated` rather than
-                // pre-allocating (no `with_capacity(n)` on attacker-controlled `n`).
-                let disk_tag = r.u64()?;
-                let disk = if disk_tag == u64::MAX {
-                    let sectors = r.u64()?;
-                    let n = r.u64()?;
-                    let mut occ: Vec<(u64, [u8; DISK_SECTOR])> = Vec::new();
-                    for _ in 0..n {
-                        let i = r.u64()?;
-                        if i >= sectors {
-                            return Err(SnapshotError::Malformed); // sector outside the disk
-                        }
-                        let mut s = [0u8; DISK_SECTOR];
-                        s.copy_from_slice(r.bytes(DISK_SECTOR)?);
-                        occ.push((i, s));
-                    }
-                    KappaBacking::from_occupancy(Box::new(MemKappaStore::new()), sectors, occ)
-                } else {
-                    let disk_len =
-                        usize::try_from(disk_tag).map_err(|_| SnapshotError::Malformed)?;
-                    KappaBacking::from_image(r.bytes(disk_len)?)
-                };
-                Some(VirtioBlk {
-                    disk,
-                    status,
-                    device_features_sel,
-                    driver_features_sel,
-                    driver_features,
-                    queue_sel,
-                    queue_num,
-                    queue_ready,
-                    desc_addr,
-                    avail_addr,
-                    used_addr,
-                    last_avail,
-                    interrupt_status,
-                    irq_pending,
-                })
-            }
+            _ => Some(VirtioBlk::restore(&mut r)?),
         };
         emu.virtio9p = match r.u8()? {
             0 => None,
-            _ => {
-                let status = r.u32()?;
-                let device_features_sel = r.u32()?;
-                let driver_features_sel = r.u32()?;
-                let driver_features = [r.u32()?, r.u32()?];
-                let queue_num = r.u32()?;
-                let queue_ready = r.u32()?;
-                let desc_addr = r.u64()?;
-                let avail_addr = r.u64()?;
-                let used_addr = r.u64()?;
-                let last_avail = r.u16()?;
-                let interrupt_status = r.u32()?;
-                let irq_pending = r.u8()? != 0;
-                let tag_len = r.u64()? as usize;
-                let tag = alloc::string::String::from_utf8(r.bytes(tag_len)?.to_vec())
-                    .map_err(|_| SnapshotError::Malformed)?;
-                let nfids = r.u64()?;
-                let mut fids = BTreeMap::new();
-                for _ in 0..nfids {
-                    let fid = r.u32()?;
-                    fids.insert(fid, r.u64()?);
-                }
-                let fs = ninep::Fs9p::restore(&mut r)?;
-                Some(Virtio9p {
-                    fs,
-                    fids,
-                    tag,
-                    status,
-                    device_features_sel,
-                    driver_features_sel,
-                    driver_features,
-                    queue_num,
-                    queue_ready,
-                    desc_addr,
-                    avail_addr,
-                    used_addr,
-                    last_avail,
-                    interrupt_status,
-                    irq_pending,
-                })
-            }
+            _ => Some(Virtio9p::restore(&mut r)?),
         };
         emu.ram = r.rest().to_vec();
         Ok(emu)

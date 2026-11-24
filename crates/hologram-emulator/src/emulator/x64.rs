@@ -6153,6 +6153,458 @@ enum StringOp {
     Cmps,
 }
 
+/// The first bytes of an x86-64 snapshot, and the version of its layout.
+const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
+const SNAPSHOT_VERSION: u32 = 1;
+/// RAM is written a page at a time, and a page of zeros is not written.
+const SNAPSHOT_PAGE: usize = 4096;
+/// The `PCID` generation table has one entry per 12-bit PCID.
+const PCID_SLOTS: usize = 4096;
+
+fn put8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+fn put16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_bytes(out: &mut Vec<u8>, v: &[u8]) {
+    put64(out, v.len() as u64);
+    out.extend_from_slice(v);
+}
+
+impl Cpu {
+    /// The whole machine as bytes — suspend. Every field that decides what the
+    /// machine does next is here, the software TLB and the code-page cache
+    /// included: they are caches, but a guest can observe a stale translation
+    /// and the Accessed/Dirty bits a refill sets, so a machine resumed without
+    /// them would not run as the suspended one would have (Law L1).
+    ///
+    /// RAM is written as its non-zero 4 KiB pages. The κ-disk and the workspace
+    /// are written by the shared devices, as the RISC-V machine writes them. The
+    /// network is not: its transports are live and outside the machine, so a
+    /// resumed machine has none until one is attached again.
+    ///
+    /// The same machine state always gives the same bytes.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<u8> {
+        let sys = self.sys();
+        let mut out = Vec::new();
+        let o = &mut out;
+        o.extend_from_slice(SNAPSHOT_MAGIC);
+        put32(o, SNAPSHOT_VERSION);
+
+        for v in self.r {
+            put64(o, v);
+        }
+        put64(o, self.rip);
+        put64(o, self.rflags);
+        put64(o, self.insns);
+        for v in self.int_counts.iter() {
+            put64(o, *v);
+        }
+        put64(o, self.mmu_stats.protection_faults);
+        put64(o, self.mmu_stats.not_present_faults);
+        put64(o, self.mmu_stats.tlb_revalidations);
+        put64(o, self.mmu_stats.tlb_fills);
+        for v in [self.cr0, self.cr2, self.cr3, self.cr4, self.efer] {
+            put64(o, v);
+        }
+        for v in self.dr {
+            put64(o, v);
+        }
+        for v in self.xmm {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        for s in &self.seg {
+            put16(o, s.selector);
+            put64(o, s.base);
+            put8(o, u8::from(s.long));
+        }
+        put8(o, self.cpl);
+        put8(o, self.cur_seg.map_or(0xff, |s| s as u8));
+        put8(o, u8::from(self.rex_present));
+        put8(o, u8::from(self.sti_shadow));
+        match self.fault {
+            None => put8(o, 0),
+            Some(f) => {
+                put8(o, 1);
+                put64(o, f.addr);
+                put64(o, f.error);
+            }
+        }
+
+        put64(o, self.tlb.len() as u64);
+        for e in &self.tlb {
+            put64(o, e.tag);
+            put64(o, e.frame);
+            put8(
+                o,
+                u8::from(e.writable)
+                    | u8::from(e.user_ok) << 1
+                    | u8::from(e.valid) << 2
+                    | u8::from(e.no_exec) << 3,
+            );
+            put16(o, e.pcid);
+            put64(o, e.gen);
+            put64(o, e.pgen);
+        }
+        put64(o, self.tlb_gen);
+        put64(o, self.ifetch_tag);
+        put64(o, self.ifetch_frame);
+        put64(o, self.ifetch_gen);
+        put64(o, self.ifetch_pgen);
+        put16(o, self.ifetch_pcid);
+        put64(o, self.pcid_gen.len() as u64);
+        for v in &self.pcid_gen {
+            put64(o, *v);
+        }
+
+        put_bytes(o, &sys.uart.output);
+        put_bytes(o, &sys.uart.input);
+        put64(o, sys.uart.in_cursor as u64);
+        for v in [
+            sys.uart.lcr,
+            sys.uart.ier,
+            sys.uart.mcr,
+            sys.uart.scratch,
+            sys.uart.fcr,
+        ] {
+            put8(o, v);
+        }
+        put16(o, sys.uart.divisor);
+        put8(o, u8::from(sys.uart.thre_pending));
+        for v in sys.uart.dbg {
+            put64(o, v);
+        }
+
+        put64(o, sys.idtr.0);
+        put16(o, sys.idtr.1);
+        put64(o, sys.gdtr.0);
+        put16(o, sys.gdtr.1);
+        put64(o, sys.tr_base);
+        // A BTreeMap iterates in key order, so the bytes do not depend on the
+        // order the guest wrote its MSRs in.
+        put32(o, sys.msr.len() as u32);
+        for (k, v) in &sys.msr {
+            put32(o, *k);
+            put64(o, *v);
+        }
+
+        put16(o, sys.pic.mask);
+        put16(o, sys.pic.request);
+        for v in [
+            sys.pic.base_master,
+            sys.pic.base_slave,
+            sys.pic.init_master,
+            sys.pic.init_slave,
+        ] {
+            put8(o, v);
+        }
+
+        put16(o, sys.pit.reload);
+        put32(o, sys.pit.counter);
+        put8(o, u8::from(sys.pit.write_hi));
+        put8(o, u8::from(sys.pit.enabled));
+        put8(o, u8::from(sys.pit.ch0_periodic));
+        put16(o, sys.pit.ch2_reload);
+        put32(o, sys.pit.ch2_counter);
+        put8(o, u8::from(sys.pit.ch2_write_hi));
+        put8(o, u8::from(sys.pit.ch2_gate));
+        put8(o, u8::from(sys.pit.ch2_out));
+
+        for v in [
+            sys.lapic.svr,
+            sys.lapic.lvt_timer,
+            sys.lapic.initial_count,
+            sys.lapic.current_count,
+            sys.lapic.divide,
+            sys.lapic.tpr,
+        ] {
+            put32(o, v);
+        }
+        for v in sys.lapic.irr.iter().chain(&sys.lapic.isr) {
+            put64(o, *v);
+        }
+
+        put32(o, sys.ioapic.id);
+        put32(o, sys.ioapic.ioregsel);
+        for v in sys.ioapic.redir {
+            put64(o, v);
+        }
+
+        put64(o, sys.tsc);
+        put8(o, u8::from(sys.halted));
+        put64(o, sys.rng);
+        put64(o, sys.tdiv);
+        put32(o, sys.pci_addr);
+
+        match &sys.virtio {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.snapshot_into(o);
+            }
+        }
+        match &sys.virtio9p {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.snapshot_into(o);
+            }
+        }
+
+        put64(o, self.ram.len() as u64);
+        let live = self
+            .ram
+            .chunks(SNAPSHOT_PAGE)
+            .filter(|p| p.iter().any(|b| *b != 0))
+            .count();
+        put64(o, live as u64);
+        for (i, page) in self.ram.chunks(SNAPSHOT_PAGE).enumerate() {
+            if page.iter().any(|b| *b != 0) {
+                put64(o, i as u64);
+                o.extend_from_slice(page);
+            }
+        }
+        out
+    }
+
+    /// A machine from the bytes [`Cpu::snapshot`] gave — resume. It snapshots to
+    /// the same bytes, and from there runs as the suspended machine would have.
+    ///
+    /// # Errors
+    ///
+    /// [`SnapshotError`](super::SnapshotError) when the bytes are not a snapshot
+    /// of this version, are cut short, or do not agree with themselves. Nothing
+    /// is allocated from a length the bytes merely claim.
+    pub fn restore(bytes: &[u8]) -> Result<Self, super::SnapshotError> {
+        use super::SnapshotError::{Malformed, Truncated};
+        let mut r = super::SnapshotReader::new(bytes);
+        if r.bytes(4)? != SNAPSHOT_MAGIC || r.u32()? != SNAPSHOT_VERSION {
+            return Err(Malformed);
+        }
+        let flag = |v: u8| match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Malformed),
+        };
+        let mut cpu = Cpu::new(0);
+
+        for v in &mut cpu.r {
+            *v = r.u64()?;
+        }
+        cpu.rip = r.u64()?;
+        cpu.rflags = r.u64()?;
+        cpu.insns = r.u64()?;
+        for v in cpu.int_counts.iter_mut() {
+            *v = r.u64()?;
+        }
+        cpu.mmu_stats.protection_faults = r.u64()?;
+        cpu.mmu_stats.not_present_faults = r.u64()?;
+        cpu.mmu_stats.tlb_revalidations = r.u64()?;
+        cpu.mmu_stats.tlb_fills = r.u64()?;
+        cpu.cr0 = r.u64()?;
+        cpu.cr2 = r.u64()?;
+        cpu.cr3 = r.u64()?;
+        cpu.cr4 = r.u64()?;
+        cpu.efer = r.u64()?;
+        for v in &mut cpu.dr {
+            *v = r.u64()?;
+        }
+        for v in &mut cpu.xmm {
+            *v = u128::from_le_bytes(r.bytes(16)?.try_into().map_err(|_| Truncated)?);
+        }
+        for s in &mut cpu.seg {
+            s.selector = r.u16()?;
+            s.base = r.u64()?;
+            s.long = flag(r.u8()?)?;
+        }
+        cpu.cpl = r.u8()?;
+        cpu.cur_seg = match r.u8()? {
+            0xff => None,
+            0 => Some(SegId::Es),
+            1 => Some(SegId::Cs),
+            2 => Some(SegId::Ss),
+            3 => Some(SegId::Ds),
+            4 => Some(SegId::Fs),
+            5 => Some(SegId::Gs),
+            _ => return Err(Malformed),
+        };
+        cpu.rex_present = flag(r.u8()?)?;
+        cpu.sti_shadow = flag(r.u8()?)?;
+        cpu.fault = if flag(r.u8()?)? {
+            Some(PageFault {
+                addr: r.u64()?,
+                error: r.u64()?,
+            })
+        } else {
+            None
+        };
+
+        if r.u64()? != TLB_SETS as u64 {
+            return Err(Malformed);
+        }
+        for e in &mut cpu.tlb {
+            e.tag = r.u64()?;
+            e.frame = r.u64()?;
+            let bits = r.u8()?;
+            if bits > 0xf {
+                return Err(Malformed);
+            }
+            e.writable = bits & 1 != 0;
+            e.user_ok = bits & 2 != 0;
+            e.valid = bits & 4 != 0;
+            e.no_exec = bits & 8 != 0;
+            e.pcid = r.u16()?;
+            e.gen = r.u64()?;
+            e.pgen = r.u64()?;
+        }
+        cpu.tlb_gen = r.u64()?;
+        cpu.ifetch_tag = r.u64()?;
+        cpu.ifetch_frame = r.u64()?;
+        cpu.ifetch_gen = r.u64()?;
+        cpu.ifetch_pgen = r.u64()?;
+        cpu.ifetch_pcid = r.u16()?;
+        if r.u64()? != PCID_SLOTS as u64 || cpu.pcid_gen.len() != PCID_SLOTS {
+            return Err(Malformed);
+        }
+        for v in &mut cpu.pcid_gen {
+            *v = r.u64()?;
+        }
+
+        let mut sys = Sys::new();
+        let take = |r: &mut super::SnapshotReader| -> Result<Vec<u8>, super::SnapshotError> {
+            let n = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
+            Ok(r.bytes(n)?.to_vec())
+        };
+        sys.uart.output = take(&mut r)?;
+        sys.uart.input = take(&mut r)?;
+        sys.uart.in_cursor = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
+        if sys.uart.in_cursor > sys.uart.input.len() {
+            return Err(Malformed);
+        }
+        sys.uart.lcr = r.u8()?;
+        sys.uart.ier = r.u8()?;
+        sys.uart.mcr = r.u8()?;
+        sys.uart.scratch = r.u8()?;
+        sys.uart.fcr = r.u8()?;
+        sys.uart.divisor = r.u16()?;
+        sys.uart.thre_pending = flag(r.u8()?)?;
+        for v in &mut sys.uart.dbg {
+            *v = r.u64()?;
+        }
+
+        sys.idtr = (r.u64()?, r.u16()?);
+        sys.gdtr = (r.u64()?, r.u16()?);
+        sys.tr_base = r.u64()?;
+        sys.msr.clear();
+        let mut last = None;
+        for _ in 0..r.u32()? {
+            let k = r.u32()?;
+            // Keys ascend, as `snapshot` writes them: one machine, one encoding.
+            if last.is_some_and(|l| k <= l) {
+                return Err(Malformed);
+            }
+            last = Some(k);
+            sys.msr.insert(k, r.u64()?);
+        }
+
+        sys.pic.mask = r.u16()?;
+        sys.pic.request = r.u16()?;
+        sys.pic.base_master = r.u8()?;
+        sys.pic.base_slave = r.u8()?;
+        sys.pic.init_master = r.u8()?;
+        sys.pic.init_slave = r.u8()?;
+
+        sys.pit.reload = r.u16()?;
+        sys.pit.counter = r.u32()?;
+        sys.pit.write_hi = flag(r.u8()?)?;
+        sys.pit.enabled = flag(r.u8()?)?;
+        sys.pit.ch0_periodic = flag(r.u8()?)?;
+        sys.pit.ch2_reload = r.u16()?;
+        sys.pit.ch2_counter = r.u32()?;
+        sys.pit.ch2_write_hi = flag(r.u8()?)?;
+        sys.pit.ch2_gate = flag(r.u8()?)?;
+        sys.pit.ch2_out = flag(r.u8()?)?;
+
+        sys.lapic.svr = r.u32()?;
+        sys.lapic.lvt_timer = r.u32()?;
+        sys.lapic.initial_count = r.u32()?;
+        sys.lapic.current_count = r.u32()?;
+        sys.lapic.divide = r.u32()?;
+        sys.lapic.tpr = r.u32()?;
+        for v in &mut sys.lapic.irr {
+            *v = r.u64()?;
+        }
+        for v in &mut sys.lapic.isr {
+            *v = r.u64()?;
+        }
+
+        sys.ioapic.id = r.u32()?;
+        sys.ioapic.ioregsel = r.u32()?;
+        for v in &mut sys.ioapic.redir {
+            *v = r.u64()?;
+        }
+
+        sys.tsc = r.u64()?;
+        sys.halted = flag(r.u8()?)?;
+        sys.rng = r.u64()?;
+        sys.tdiv = r.u64()?;
+        sys.pci_addr = r.u32()?;
+
+        sys.virtio = if flag(r.u8()?)? {
+            Some(super::VirtioBlk::restore(&mut r)?)
+        } else {
+            None
+        };
+        sys.virtio9p = if flag(r.u8()?)? {
+            Some(super::Virtio9p::restore(&mut r)?)
+        } else {
+            None
+        };
+        cpu.sys = Some(Box::new(sys));
+
+        let len = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
+        let live = r.u64()?;
+        let pages = len.div_ceil(SNAPSHOT_PAGE) as u64;
+        // Every live page is still to be read, so a claim of more pages than
+        // the bytes that are left can hold is refused before any RAM exists.
+        if live > pages || live > (r.rest().len() / 8) as u64 {
+            return Err(Truncated);
+        }
+        let mut ram = Vec::new();
+        ram.try_reserve_exact(len).map_err(|_| Malformed)?;
+        ram.resize(len, 0u8);
+        let mut next = 0u64;
+        for _ in 0..live {
+            let i = r.u64()?;
+            // Pages ascend and none is all zeros, as `snapshot` writes them.
+            if i < next || i >= pages {
+                return Err(Malformed);
+            }
+            next = i + 1;
+            let at = i as usize * SNAPSHOT_PAGE;
+            let n = SNAPSHOT_PAGE.min(len - at);
+            let page = r.bytes(n)?;
+            if page.iter().all(|b| *b == 0) {
+                return Err(Malformed);
+            }
+            ram[at..at + n].copy_from_slice(page);
+        }
+        if !r.rest().is_empty() {
+            return Err(Malformed);
+        }
+        cpu.ram = ram;
+        Ok(cpu)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6502,6 +6954,110 @@ mod tests {
         );
     }
 
+    /// A program that keeps computing for a while: a counted loop over memory,
+    /// so a snapshot taken partway holds registers, flags and RAM in motion.
+    fn busy_program() -> Vec<u8> {
+        vec![
+            0x48, 0xc7, 0xc1, 0x00, 0x04, 0, 0, // mov rcx, 1024
+            0x48, 0xc7, 0xc3, 0x00, 0x40, 0, 0, // mov rbx, 0x4000
+            0x31, 0xc0, // xor eax, eax
+            // loop:
+            0x48, 0x01, 0xc8, // add rax, rcx
+            0x48, 0x89, 0x03, // mov [rbx], rax
+            0x48, 0x83, 0xc3, 0x08, // add rbx, 8
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xf1, // jnz loop
+            0xf4, // hlt
+        ]
+    }
+
+    #[test]
+    fn a_suspended_machine_resumes_and_runs_as_it_would_have() {
+        let mut straight = Cpu::new(1 << 20);
+        straight.load_at(0, &busy_program());
+        let mut paused = Cpu::new(1 << 20);
+        paused.load_at(0, &busy_program());
+
+        assert_eq!(paused.run(1500), Halt::OutOfBudget, "stopped mid-loop");
+        let bytes = paused.snapshot();
+        let mut resumed = Cpu::restore(&bytes).expect("a snapshot restores");
+        assert_eq!(
+            resumed.snapshot(),
+            bytes,
+            "restore then snapshot is the same bytes"
+        );
+
+        assert_eq!(straight.run(1500), Halt::OutOfBudget);
+        assert_eq!(straight.run(100_000), Halt::Halted);
+        assert_eq!(resumed.run(100_000), Halt::Halted);
+        assert_eq!(resumed.reg(0), 1024 * 1025 / 2, "the loop finished its sum");
+        assert_eq!(
+            resumed.snapshot(),
+            straight.snapshot(),
+            "the resumed machine ends exactly where the uninterrupted one does"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_leaves_out_pages_of_zeros() {
+        let mut cpu = Cpu::new(64 << 20);
+        cpu.load_at(0, &busy_program());
+        let _ = cpu.run(100_000);
+        let bytes = cpu.snapshot();
+        assert!(
+            bytes.len() < 1 << 20,
+            "64 MiB of RAM with three live pages is {} bytes",
+            bytes.len()
+        );
+        let back = Cpu::restore(&bytes).expect("restores");
+        assert_eq!(back.ram.len(), 64 << 20);
+        assert_eq!(back.ram, cpu.ram);
+    }
+
+    #[test]
+    fn a_snapshot_that_is_not_one_is_refused() {
+        let mut cpu = Cpu::new(1 << 16);
+        cpu.load_at(0, &busy_program());
+        let _ = cpu.run(200);
+        let good = cpu.snapshot();
+        assert!(Cpu::restore(&good).is_ok());
+
+        // Cut short anywhere: refused, never a panic and never a partial machine.
+        for cut in [0, 3, 4, 8, 100, good.len() / 2, good.len() - 1] {
+            assert!(Cpu::restore(&good[..cut]).is_err(), "cut at {cut}");
+        }
+        // Another magic, another version.
+        let mut other = good.clone();
+        other[0] = b'R';
+        assert_eq!(
+            Cpu::restore(&other).err(),
+            Some(crate::emulator::SnapshotError::Malformed)
+        );
+        let mut newer = good.clone();
+        newer[4] = 2;
+        assert!(Cpu::restore(&newer).is_err());
+        // Bytes after the last page.
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(Cpu::restore(&longer).is_err());
+        // A page of zeros written out: one machine has one encoding.
+        let ram_at = good.len() - (8 + SNAPSHOT_PAGE);
+        let mut zeroed = good.clone();
+        zeroed[ram_at + 8..].fill(0);
+        assert!(Cpu::restore(&zeroed).is_err());
+    }
+
+    #[test]
+    fn a_snapshot_claiming_more_ram_than_it_carries_is_refused_before_allocating() {
+        let cpu = Cpu::new(0);
+        let mut bytes = cpu.snapshot();
+        // The last sixteen bytes are the RAM length and the live page count.
+        let n = bytes.len();
+        bytes[n - 16..n - 8].copy_from_slice(&(1u64 << 46).to_le_bytes());
+        bytes[n - 8..].copy_from_slice(&(1u64 << 30).to_le_bytes());
+        assert!(Cpu::restore(&bytes).is_err());
+    }
+
     /// FXSAVE writes the XMM registers to its save area and FXRSTOR reads them
     /// back (SDM Vol 2). A kernel that sees FXSR in CPUID saves and restores every
     /// task's SSE state with them at a context switch. The core decoded 0F AE as
@@ -6564,6 +7120,27 @@ mod tests {
         assert!(
             pending(&cpu),
             "the byte still waits, so the line is still asserted"
+        );
+    }
+
+    /// A machine suspended between an `STI` and the instruction after it resumes
+    /// still holding interrupts for that one instruction.
+    #[test]
+    fn a_snapshot_keeps_the_hold_sti_places_on_interrupts() {
+        let mut cpu = Cpu::new(64 * 1024);
+        let gate: u64 = 0x100 | 0x08 << 16 | 0x8e << 40;
+        cpu.ram[0x2000 + 0x40 * 16..][..8].copy_from_slice(&gate.to_le_bytes());
+        cpu.ram[0x100..0x103].copy_from_slice(&[0x89, 0xc3, 0xf4]); // mov ebx, eax ; hlt
+        cpu.load_at(0, &[0xfb, 0xb8, 7, 0, 0, 0, 0x90, 0xf4]); // sti ; mov eax, 7 ; nop ; hlt
+        cpu.sys_mut().idtr = (0x2000, 0xfff);
+        cpu.sys_mut().lapic.set_irr(0x40);
+        assert_eq!(cpu.run(1), Halt::OutOfBudget, "stopped just after STI");
+        let mut resumed = Cpu::restore(&cpu.snapshot()).expect("restores");
+        assert_eq!(resumed.run(100), Halt::Halted);
+        assert_eq!(
+            resumed.reg(3),
+            7,
+            "the instruction after STI still ran first"
         );
     }
 }
