@@ -598,6 +598,8 @@ struct TlbEntry {
     /// whole address space, which is the difference between a warm and a perpetually
     /// cold TLB under a `fork`+`exec`-heavy userspace.
     valid: bool,
+    /// Bit 63 was set at some level of the walk (meaningful under `EFER.NXE`).
+    no_exec: bool,
     pcid: u16,
     gen: u64,
     pgen: u64,
@@ -735,6 +737,11 @@ const VEC_PAGE_FAULT: u8 = 14;
 const PF_ERR_PRESENT: u64 = 1 << 0;
 const PF_ERR_WRITE: u64 = 1 << 1;
 const PF_ERR_USER: u64 = 1 << 2;
+/// I/D: the fault was an instruction fetch. Reported only while no-execute is
+/// enabled (SDM Vol 3A, 4.7; this core has no SMEP).
+const PF_ERR_FETCH: u64 = 1 << 4;
+/// `EFER.NXE` — bit 63 of a paging entry forbids fetching from the page.
+const EFER_NXE: u64 = 1 << 11;
 
 // Register indices.
 const RAX: usize = 0;
@@ -833,6 +840,7 @@ impl Cpu {
                     writable: false,
                     user_ok: false,
                     valid: false,
+                    no_exec: false,
                     pcid: 0,
                     gen: 0,
                     pgen: 0,
@@ -870,7 +878,7 @@ impl Cpu {
         if !self.paging() {
             return vaddr;
         }
-        self.walk(vaddr).map_or(vaddr, |(pa, _, _, _)| pa)
+        self.walk(vaddr).map_or(vaddr, |(pa, _, _, _, _)| pa)
     }
 
     /// Walk the 4-level page tables for `vaddr`, returning the physical address or
@@ -878,7 +886,7 @@ impl Cpu {
     /// real long-mode boot takes — the kernel maps boot data lazily on `#PF`).
     /// `write`/`user` shape the error code; when paging is off the address is
     /// physical (the identity-mapped boot core before it installs `CR3`).
-    fn walk(&self, vaddr: u64) -> Result<(u64, bool, bool, u64), ()> {
+    fn walk(&self, vaddr: u64) -> Result<(u64, bool, bool, u64, bool), ()> {
         // The caller (`translate_acc`/`translate`) checks paging is on. The returned
         // tuple is `(physical address, writable, user-accessible, leaf-entry phys
         // addr)` — the effective R/W and U/S permissions are the AND of those bits
@@ -893,12 +901,14 @@ impl Cpu {
         let next = |e: u64| e & 0x000f_ffff_ffff_f000;
         let rw = |e: u64| (e >> 1) & 1 != 0;
         let us = |e: u64| (e >> 2) & 1 != 0;
+        // No-execute is the OR of bit 63 across the walked levels.
+        let nx = |e: u64| e >> 63 != 0;
 
         let e4 = ent(pml4, idx(3));
         if !present(e4) {
             return Err(());
         }
-        let (mut w, mut u) = (rw(e4), us(e4));
+        let (mut w, mut u, mut x) = (rw(e4), us(e4), nx(e4));
         let a3 = next(e4) + idx(2);
         let e3 = ent(next(e4), idx(2));
         if !present(e3) {
@@ -906,6 +916,7 @@ impl Cpu {
         }
         w &= rw(e3);
         u &= us(e3);
+        x |= nx(e3);
         if e3 & (1 << 7) != 0 {
             // 1 GiB page
             return Ok((
@@ -913,6 +924,7 @@ impl Cpu {
                 w,
                 u,
                 a3,
+                x,
             ));
         }
         let a2 = next(e3) + idx(1);
@@ -922,9 +934,16 @@ impl Cpu {
         }
         w &= rw(e2);
         u &= us(e2);
+        x |= nx(e2);
         if e2 & (1 << 7) != 0 {
             // 2 MiB page
-            return Ok(((e2 & 0x000f_ffff_ffe0_0000) | (vaddr & 0x1f_ffff), w, u, a2));
+            return Ok((
+                (e2 & 0x000f_ffff_ffe0_0000) | (vaddr & 0x1f_ffff),
+                w,
+                u,
+                a2,
+                x,
+            ));
         }
         let a1 = next(e2) + idx(0);
         let e1 = ent(next(e2), idx(0));
@@ -933,7 +952,8 @@ impl Cpu {
         }
         w &= rw(e1);
         u &= us(e1);
-        Ok(((e1 & 0x000f_ffff_ffff_f000) | (vaddr & 0xfff), w, u, a1))
+        x |= nx(e1);
+        Ok(((e1 & 0x000f_ffff_ffff_f000) | (vaddr & 0xfff), w, u, a1, x))
     }
 
     /// Set the Accessed (and, for a write, Dirty) bit in a leaf paging-structure
@@ -983,6 +1003,16 @@ impl Cpu {
     }
 
     fn translate_acc(&mut self, vaddr: u64, write: bool, user: bool) -> u64 {
+        self.translate_kind(vaddr, write, user, false)
+    }
+
+    /// Translate the address of an instruction byte: [`Cpu::translate_acc`] for
+    /// a fetch, which a no-execute page refuses while `EFER.NXE` is set.
+    fn translate_fetch(&mut self, vaddr: u64, user: bool) -> u64 {
+        self.translate_kind(vaddr, false, user, true)
+    }
+
+    fn translate_kind(&mut self, vaddr: u64, write: bool, user: bool, fetch: bool) -> u64 {
         if self.fault.is_some() {
             return self.fault_scratch_pa(); // a fault is already pending; don't double-latch
         }
@@ -1000,15 +1030,17 @@ impl Cpu {
         // The access is denied if a user access hits a supervisor page, or a write
         // hits a read-only page (when CPL=3 or CR0.WP=1). This is what makes
         // copy-on-write (and so `fork`) work.
-        let denied = |writable: bool, user_ok: bool| {
-            (user && !user_ok) || (write && !writable && (user || wp))
+        let nxe = self.efer & EFER_NXE != 0;
+        let denied = |writable: bool, user_ok: bool, no_exec: bool| {
+            (user && !user_ok) || (write && !writable && (user || wp)) || (fetch && nxe && no_exec)
         };
+        let fetch_bit = if fetch && nxe { PF_ERR_FETCH } else { 0 };
         // Resolve the frame + its effective permissions, from the TLB or a walk. A
         // fresh walk also yields the leaf-entry address; a TLB hit yields `None`, so
         // the A/D bits are touched only when a translation *fills* the TLB (the hot
         // path adds no cost).
         let mut from_tlb = false;
-        let (frame, writable, user_ok, walk_leaf) = {
+        let (frame, writable, user_ok, no_exec, walk_leaf) = {
             let e = self.tlb[set];
             if e.valid
                 && e.gen == self.tlb_gen
@@ -1017,10 +1049,10 @@ impl Cpu {
                 && e.tag == page
             {
                 from_tlb = true;
-                (e.frame, e.writable, e.user_ok, None)
+                (e.frame, e.writable, e.user_ok, e.no_exec, None)
             } else {
                 match self.walk(vaddr) {
-                    Ok((pa, w, u, lf)) => {
+                    Ok((pa, w, u, lf, x)) => {
                         self.mmu_stats.tlb_fills += 1;
                         self.tlb[set] = TlbEntry {
                             tag: page,
@@ -1028,24 +1060,26 @@ impl Cpu {
                             writable: w,
                             user_ok: u,
                             valid: true,
+                            no_exec: x,
                             pcid: pcid as u16,
                             gen: self.tlb_gen,
                             pgen: self.pcid_gen[pcid],
                         };
-                        (pa & !0xfff, w, u, Some(lf))
+                        (pa & !0xfff, w, u, x, Some(lf))
                     }
                     Err(()) => {
                         // Not-present (P=0): the kernel's #PF handler maps the page.
                         self.mmu_stats.not_present_faults += 1;
                         let error = (if write { PF_ERR_WRITE } else { 0 })
-                            | (if user { PF_ERR_USER } else { 0 });
+                            | (if user { PF_ERR_USER } else { 0 })
+                            | fetch_bit;
                         self.fault = Some(PageFault { addr: vaddr, error });
                         return self.fault_scratch_pa();
                     }
                 }
             }
         };
-        if denied(writable, user_ok) {
+        if denied(writable, user_ok, no_exec) {
             // A TLB-cached permission can be stale: the kernel may upgrade a page
             // RO→RW (COW / dirty-bit / access-flag set) and then — seeing the live
             // PTE already permits the access — never re-flush, so a stale software-TLB
@@ -1053,18 +1087,19 @@ impl Cpu {
             // denial sourced from the TLB, re-walk to confirm before faulting (qemu's
             // hardware TLB is always coherent; ours must be made so on the fault edge).
             if from_tlb {
-                if let Ok((pa, w, u, lf)) = self.walk(vaddr) {
+                if let Ok((pa, w, u, lf, x)) = self.walk(vaddr) {
                     self.tlb[set] = TlbEntry {
                         tag: page,
                         frame: pa & !0xfff,
                         writable: w,
                         user_ok: u,
                         valid: true,
+                        no_exec: x,
                         pcid: pcid as u16,
                         gen: self.tlb_gen,
                         pgen: self.pcid_gen[pcid],
                     };
-                    if !denied(w, u) {
+                    if !denied(w, u, x) {
                         self.mmu_stats.tlb_revalidations += 1;
                         self.set_accessed_dirty(lf, write);
                         return (pa & !0xfff) | (vaddr & 0xfff);
@@ -1074,7 +1109,8 @@ impl Cpu {
             self.mmu_stats.protection_faults += 1;
             let error = PF_ERR_PRESENT
                 | (if write { PF_ERR_WRITE } else { 0 })
-                | (if user { PF_ERR_USER } else { 0 });
+                | (if user { PF_ERR_USER } else { 0 })
+                | fetch_bit;
             self.fault = Some(PageFault { addr: vaddr, error });
             return self.fault_scratch_pa();
         }
@@ -1425,7 +1461,7 @@ impl Cpu {
             }
         }
         let user = self.cpl == 3;
-        let pa = self.translate_acc(vaddr, false, user);
+        let pa = self.translate_fetch(vaddr, user);
         // Refresh the cache only on a successful (present) paged translation — exactly
         // the condition under which `translate_acc` filled the TLB.
         if self.fault.is_none() && self.paging() {
@@ -1827,6 +1863,7 @@ impl Cpu {
                 self.set(flag::ZF, rm == 0);
                 self.set(flag::SF, Self::sign(rm, size));
                 self.set(flag::PF, (rm as u8).count_ones().is_multiple_of(2));
+                self.set(flag::AF, (a ^ b ^ r) & 0x10 != 0);
                 self.set(flag::CF, rm < (a & m) || (cin == 1 && rm == (a & m)));
                 let of = (Self::sign(a, size) == Self::sign(b, size))
                     && (Self::sign(a, size) != Self::sign(rm, size));
@@ -1841,6 +1878,7 @@ impl Cpu {
                 self.set(flag::ZF, rm == 0);
                 self.set(flag::SF, Self::sign(rm, size));
                 self.set(flag::PF, (rm as u8).count_ones().is_multiple_of(2));
+                self.set(flag::AF, (a ^ b ^ r) & 0x10 != 0);
                 self.set(
                     flag::CF,
                     (a & m) < (b & m).wrapping_add(cin) || (b & m) == m && cin == 1,
@@ -2740,7 +2778,7 @@ impl Cpu {
         // problem) — exactly as a real CPU's #GP(0) on a >15-byte instruction.
         for _ in 0..15 {
             let user = self.cpl == 3;
-            let p = self.translate_acc(self.rip, false, user) as usize;
+            let p = self.translate_fetch(self.rip, user) as usize;
             let b = *self.ram.get(p).unwrap_or(&0);
             match b {
                 0x66 => opsz = true,
@@ -3036,6 +3074,16 @@ impl Cpu {
                 let neg = Self::sign(self.r[RAX], size);
                 let ext = if neg { Self::mask(size) } else { 0 };
                 self.store_rm(Rm::Reg(RDX), size, ext);
+            }
+            0x9e => {
+                // SAHF — SF, ZF, AF, PF and CF from AH.
+                let low = flag::SF | flag::ZF | flag::AF | flag::PF | flag::CF;
+                self.rflags = (self.rflags & !low) | ((self.r[RAX] >> 8) & low);
+            }
+            0x9f => {
+                // LAHF — AH from the low byte of the flags (bit 1 reads as 1).
+                let low = flag::SF | flag::ZF | flag::AF | flag::PF | flag::CF;
+                self.r[RAX] = (self.r[RAX] & !0xff00) | (((self.rflags & low) | 0x2) << 8);
             }
             0x9c => {
                 // PUSHFQ.
@@ -3458,9 +3506,15 @@ impl Cpu {
                         let cc = op2 - 0x40;
                         let (reg, rm) = self.modrm(rex);
                         let v = self.load_rm(rm, size);
-                        if self.cond(cc) {
-                            self.store_rm(Rm::Reg(reg), size, v);
-                        }
+                        // The destination is written either way: a false
+                        // condition writes it back, which for a 32-bit
+                        // operand clears the upper half (SDM Vol 1, 3.4.1.1).
+                        let v = if self.cond(cc) {
+                            v
+                        } else {
+                            self.r[reg] & Self::mask(size)
+                        };
+                        self.store_rm(Rm::Reg(reg), size, v);
                     }
                     0xa3 | 0xab | 0xb3 | 0xbb => {
                         // BT / BTS / BTR / BTC r/m, r.
@@ -3471,7 +3525,9 @@ impl Cpu {
                     0xba => {
                         // Group 8: BT/BTS/BTR/BTC r/m, imm8.
                         let (ext, rm) = self.modrm(rex);
-                        let bit = u64::from(self.fetch(1) as u8);
+                        // An immediate offset is taken mod the operand width,
+                        // for a memory operand too (SDM Vol 2, BT).
+                        let bit = u64::from(self.fetch(1) as u8) % (u64::from(size) * 8);
                         self.bit_test(rm, size, bit, ((ext & 7).wrapping_sub(4) & 3) as u8);
                     }
                     0xb8 if rep == RepKind::Rep => {
@@ -3481,7 +3537,7 @@ impl Cpu {
                         let v = self.load_rm(rm, size) & Self::mask(size);
                         self.store_rm(Rm::Reg(reg), size, u64::from(v.count_ones()));
                         self.set(flag::ZF, v == 0);
-                        for f in [flag::CF, flag::OF, flag::SF, flag::PF] {
+                        for f in [flag::CF, flag::OF, flag::SF, flag::AF, flag::PF] {
                             self.set(f, false);
                         }
                     }
@@ -4420,29 +4476,57 @@ impl Cpu {
     /// Execute a shift/rotate (`ROL`/`ROR`/`RCL`/`RCR`/`SHL`/`SHR`/`SAR`) on a
     /// decoded operand, masking the count to 6 bits (5 for sub-64-bit) and setting
     /// the carry/zero/sign flags as the architecture defines.
+    /// A shift whose masked count is zero changes no flag and no value, but a
+    /// 32-bit register destination is still written, which clears its upper
+    /// half (SDM Vol 1, 3.4.1.1).
+    fn rewrite_dword(&mut self, rm: Rm, size: u8) {
+        if let (4, Rm::Reg(i)) = (size, rm) {
+            self.r[i] &= 0xffff_ffff;
+        }
+    }
+
     fn shift_rotate(&mut self, ext: u8, rm: Rm, size: u8, cnt: u8) {
         let bits = u32::from(size) * 8;
         let cnt = u32::from(cnt) & if size == 8 { 63 } else { 31 };
         if cnt == 0 {
+            self.rewrite_dword(rm, size);
             return;
         }
         let m = Self::mask(size);
         let a = self.load_rm(rm, size) & m;
         let (res, cf) = match ext {
             0 => {
-                // ROL
-                let r = ((a << cnt) | (a >> (bits - cnt))) & m;
+                // ROL — the count reduces mod the width (8/16-bit counts reach 31).
+                let n = cnt % bits;
+                let r = if n == 0 {
+                    a
+                } else {
+                    ((a << n) | (a >> (bits - n))) & m
+                };
                 (r, r & 1)
             }
             1 => {
-                // ROR
-                let r = ((a >> cnt) | (a << (bits - cnt))) & m;
+                // ROR — the count reduces mod the width.
+                let n = cnt % bits;
+                let r = if n == 0 {
+                    a
+                } else {
+                    ((a >> n) | (a << (bits - n))) & m
+                };
                 (r, (r >> (bits - 1)) & 1)
             }
             4 | 6 => {
-                // SHL / SAL
+                // SHL / SAL — an 8/16-bit count can exceed the width; the last
+                // bit out is then a zero.
                 let r = (a << cnt) & m;
-                (r, (a >> (bits - cnt)) & 1)
+                (
+                    r,
+                    if cnt <= bits {
+                        (a >> (bits - cnt)) & 1
+                    } else {
+                        0
+                    },
+                )
             }
             5 => {
                 // SHR
@@ -4453,7 +4537,8 @@ impl Cpu {
                 // SAR (arithmetic)
                 let sa = (a as i64) << (64 - bits) >> (64 - bits); // sign-extend
                 let r = ((sa >> cnt) as u64) & m;
-                (r, (a >> (cnt - 1)) & 1)
+                // Past the width, every bit shifted out is the sign.
+                (r, ((sa >> (cnt - 1)) as u64) & 1)
             }
             2 | 3 => {
                 // RCL / RCR — a true rotate of `a` THROUGH CF, i.e. a (bits+1)-bit
@@ -4516,6 +4601,7 @@ impl Cpu {
         let bits = u32::from(size) * 8;
         let cnt = u32::from(cnt) & if size == 8 { 63 } else { 31 };
         if cnt == 0 {
+            self.rewrite_dword(rm, size);
             return;
         }
         let m = Self::mask(size);
@@ -4731,8 +4817,12 @@ impl Cpu {
             }
             _ => {
                 let base = self.rm_addr(rm).unwrap();
-                let byte = base.wrapping_add(bit / 8);
-                let b = bit % 8;
+                // A register offset is signed: a negative one addresses bytes
+                // below the operand.
+                let shift = 64 - u32::from(size) * 8;
+                let offset = ((bit << shift) as i64) >> shift;
+                let byte = base.wrapping_add((offset >> 3) as u64);
+                let b = (offset & 7) as u64;
                 let v = self.rd(byte, 1);
                 self.set(flag::CF, (v >> b) & 1 != 0);
                 let nv = match op {
@@ -4757,7 +4847,11 @@ impl Cpu {
         let r = acc.wrapping_sub(dst);
         self.flags_arith(acc, dst, r, size, true);
         if acc == dst {
-            let src = self.r[reg] & Self::mask(size);
+            let src = if size == 1 {
+                self.reg8(reg)
+            } else {
+                self.r[reg] & Self::mask(size)
+            };
             self.store_rm(rm, size, src);
         } else {
             self.store_rm(Rm::Reg(RAX), size, dst);
@@ -4834,7 +4928,11 @@ impl Cpu {
     fn xadd(&mut self, rex: u8, size: u8) {
         let (reg, rm) = self.modrm(rex);
         let dst = self.load_rm(rm, size) & Self::mask(size);
-        let src = self.r[reg] & Self::mask(size);
+        let src = if size == 1 {
+            self.reg8(reg)
+        } else {
+            self.r[reg] & Self::mask(size)
+        };
         let sum = dst.wrapping_add(src);
         self.flags_arith(dst, src, sum, size, false);
         self.store_rm(Rm::Reg(reg), size, dst);
@@ -6197,5 +6295,179 @@ mod tests {
             0xf4, // hlt
         ];
         assert_eq!(run(&code).reg(3), 0x1234);
+    }
+
+    // The tests below pin behaviour measured against a host processor (issue
+    // #162): each expected value is what an x86-64 processor produced for the
+    // same bytes, and each failed before its fix.
+
+    #[test]
+    fn a_false_32_bit_cmov_clears_the_upper_half() {
+        let code = [
+            0x48, 0xba, 0x01, 0, 0, 0, 0, 0, 0, 0x80, // mov rdx, 0x8000000000000001
+            0x31, 0xc0, // xor eax, eax (ZF = 1)
+            0x0f, 0x45, 0xd0, // cmovne edx, eax (not taken)
+            0xf4,
+        ];
+        assert_eq!(run(&code).reg(2), 1);
+    }
+
+    #[test]
+    fn a_32_bit_shift_by_zero_clears_the_upper_half() {
+        let code = [
+            0x48, 0xc7, 0xc0, 0x00, 0x00, 0x00, 0x80, // mov rax, 0xffffffff80000000
+            0x48, 0xc7, 0xc3, 0x00, 0x00, 0x00, 0x80, // mov rbx, 0xffffffff80000000
+            0xc1, 0xe8, 0x00, // shr eax, 0
+            0x0f, 0xa4, 0xc3, 0x20, // shld ebx, eax, 32 (the count masks to 0)
+            0xf4,
+        ];
+        let cpu = run(&code);
+        assert_eq!(cpu.reg(0), 0x8000_0000);
+        assert_eq!(cpu.reg(3), 0x8000_0000);
+    }
+
+    #[test]
+    fn adc_and_sbb_carry_into_the_auxiliary_flag() {
+        // stc ; mov al,0x0f ; adc al,0 ; hlt
+        let cpu = run(&[0xf9, 0xb0, 0x0f, 0x14, 0x00, 0xf4]);
+        assert_eq!(cpu.reg(0) & 0xff, 0x10);
+        assert!(
+            cpu.rflags() & flag::AF != 0,
+            "0x0f + 0 + carry carries out of bit 3"
+        );
+        // stc ; mov al,0x10 ; sbb al,0 ; hlt
+        let cpu = run(&[0xf9, 0xb0, 0x10, 0x1c, 0x00, 0xf4]);
+        assert_eq!(cpu.reg(0) & 0xff, 0x0f);
+        assert!(
+            cpu.rflags() & flag::AF != 0,
+            "0x10 - 0 - borrow borrows from bit 4"
+        );
+    }
+
+    #[test]
+    fn popcnt_clears_the_auxiliary_flag() {
+        // mov al,0x0f ; add al,1 (AF = 1) ; popcnt eax,eax ; hlt
+        let cpu = run(&[0xb0, 0x0f, 0x04, 0x01, 0xf3, 0x0f, 0xb8, 0xc0, 0xf4]);
+        assert_eq!(cpu.reg(0), 1);
+        assert!(cpu.rflags() & flag::AF == 0);
+    }
+
+    #[test]
+    fn narrow_rotates_and_shifts_take_counts_past_the_width() {
+        // mov al,0x81 ; rol al,9 ; hlt — nine is one, mod eight.
+        let cpu = run(&[0xb0, 0x81, 0xc0, 0xc0, 0x09, 0xf4]);
+        assert_eq!(cpu.reg(0) & 0xff, 0x03);
+        assert!(cpu.rflags() & flag::CF != 0);
+        // mov ax,0x8001 ; ror ax,17 ; hlt
+        let cpu = run(&[0x66, 0xb8, 0x01, 0x80, 0x66, 0xc1, 0xc8, 0x11, 0xf4]);
+        assert_eq!(cpu.reg(0) & 0xffff, 0xc000);
+        assert!(cpu.rflags() & flag::CF != 0);
+        // mov al,0xff ; rol al,8 ; hlt — a full turn leaves the value.
+        let cpu = run(&[0xb0, 0xff, 0xc0, 0xc0, 0x08, 0xf4]);
+        assert_eq!(cpu.reg(0) & 0xff, 0xff);
+        // mov al,0x80 ; sar al,9 ; hlt — every bit out is the sign.
+        let cpu = run(&[0xb0, 0x80, 0xc0, 0xf8, 0x09, 0xf4]);
+        assert_eq!(cpu.reg(0) & 0xff, 0xff);
+        assert!(cpu.rflags() & flag::CF != 0);
+        // mov al,0xff ; shl al,9 ; hlt — nothing is left, and nothing overflows.
+        let cpu = run(&[0xb0, 0xff, 0xc0, 0xe0, 0x09, 0xf4]);
+        assert_eq!(cpu.reg(0) & 0xff, 0);
+        assert!(cpu.rflags() & flag::CF == 0);
+    }
+
+    #[test]
+    fn bit_test_offsets_wrap_and_reach_backwards() {
+        let code = [
+            0x66, 0xc7, 0x04, 0x25, 0x00, 0x08, 0, 0, 0x10, 0x00, // mov word [0x800], 0x10
+            0x66, 0x0f, 0xba, 0x24, 0x25, 0x00, 0x08, 0, 0, 0x24, // bt word [0x800], 36
+            0xf4,
+        ];
+        assert!(
+            run(&code).rflags() & flag::CF != 0,
+            "36 is bit 4 of a 16-bit operand"
+        );
+        let code = [
+            0xc6, 0x04, 0x25, 0xff, 0x07, 0, 0, 0x80, // mov byte [0x7ff], 0x80
+            0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov rax, -1
+            0x48, 0x0f, 0xa3, 0x04, 0x25, 0x00, 0x08, 0, 0, // bt [0x800], rax
+            0xf4,
+        ];
+        assert!(
+            run(&code).rflags() & flag::CF != 0,
+            "bit -1 is the top bit of the byte below"
+        );
+    }
+
+    #[test]
+    fn byte_xadd_and_cmpxchg_read_the_high_byte_registers() {
+        let code = [
+            0xb9, 0x00, 0x01, 0, 0, // mov ecx, 0x100 (ch = 1)
+            0xba, 0x80, 0, 0, 0, // mov edx, 0x80
+            0xbd, 0x52, 0, 0, 0, // mov ebp, 0x52 (bpl, which is not the operand)
+            0x0f, 0xc0, 0xea, // xadd dl, ch
+            0xf4,
+        ];
+        let cpu = run(&code);
+        assert_eq!(cpu.reg(2) & 0xff, 0x81);
+        assert_eq!(cpu.reg(1), 0x8000, "ch takes the old dl");
+        let code = [
+            0x31, 0xc0, // xor eax, eax
+            0x31, 0xc9, // xor ecx, ecx
+            0xbd, 0xff, 0, 0, 0, // mov ebp, 0xff
+            0x0f, 0xb0, 0xed, // cmpxchg ch, ch
+            0xf4,
+        ];
+        assert_eq!(run(&code).reg(1), 0, "ch is stored to ch, not bpl");
+    }
+
+    #[test]
+    fn sahf_and_lahf_move_the_low_flags_through_ah() {
+        // mov ah,0xd5 ; sahf ; mov ah,0 ; lahf ; hlt
+        let cpu = run(&[0xb4, 0xd5, 0x9e, 0xb4, 0x00, 0x9f, 0xf4]);
+        assert_eq!(cpu.rflags() & 0xd5, 0xd5);
+        assert_eq!((cpu.reg(0) >> 8) & 0xff, 0xd7, "bit 1 reads as 1");
+    }
+
+    /// No-execute (SDM Vol 3A, 4.6): with `EFER.NXE` set, a fetch from a page
+    /// with bit 63 set faults, and the error code carries I/D (4.7). Data access
+    /// to the same page is untouched, and so is a fetch with NXE clear.
+    #[test]
+    fn a_no_execute_page_refuses_a_fetch() {
+        let mut cpu = Cpu::new(256 * 1024);
+        let put = |cpu: &mut Cpu, at: usize, e: u64| {
+            cpu.ram[at..at + 8].copy_from_slice(&e.to_le_bytes());
+        };
+        put(&mut cpu, 0x1000, 0x2000 | 0b11);
+        put(&mut cpu, 0x2000, 0x3000 | 0b11);
+        put(&mut cpu, 0x3000, 0x4000 | 0b11);
+        put(&mut cpu, 0x4000, 0x6000 | 0b11 | 1 << 63); // VA 0: present, no-execute
+        cpu.cr3 = 0x1000;
+        cpu.cr4 = 1 << 5;
+        cpu.efer = 1 << 8 | EFER_NXE;
+        cpu.cr0 = 1 << 31;
+        cpu.cpl = 0;
+
+        let _ = cpu.rd(0x10, 4);
+        assert!(cpu.fault.is_none(), "reading a no-execute page is allowed");
+        let _ = cpu.translate_fetch(0x10, false);
+        let fault = cpu
+            .fault
+            .take()
+            .expect("a fetch from a no-execute page faults");
+        assert_eq!(fault.error, PF_ERR_PRESENT | PF_ERR_FETCH);
+
+        let _ = cpu.translate_fetch(0x1010, false);
+        let fault = cpu
+            .fault
+            .take()
+            .expect("a fetch from an unmapped page faults");
+        assert_eq!(fault.error, PF_ERR_FETCH, "not present, and a fetch");
+
+        cpu.efer = 1 << 8;
+        let _ = cpu.translate_fetch(0x10, false);
+        assert!(
+            cpu.fault.is_none(),
+            "with NXE clear the bit forbids nothing"
+        );
     }
 }
