@@ -631,6 +631,10 @@ pub struct MmuStats {
 }
 
 /// The x86-64 long-mode integer core.
+///
+/// `repr(C)`: compiled blocks ([`jit`]) read the registers, `rip` and `rflags`
+/// at fixed offsets from its start.
+#[repr(C)]
 pub struct Cpu {
     /// The 16 general-purpose registers (`rax`,`rcx`,`rdx`,`rbx`,`rsp`,`rbp`,
     /// `rsi`,`rdi`,`r8`..`r15`).
@@ -6270,6 +6274,10 @@ enum StringOp {
 // (`alu`, `load_rm`, `store_rm`, `push`, `pop`, `cond`), and covers only the
 // commonest instructions. Anything else is recorded as "not here" and goes to
 // `step`. It is a cache and nothing more: a machine runs the same with it off.
+
+#[path = "x64_jit.rs"]
+#[allow(dead_code)]
+mod jit;
 
 /// Records in the cache; a power of two.
 const FAST_SLOTS: usize = 1 << 14;

@@ -37,3 +37,7 @@ cc44-trace = ["std"]
 # `#[panic_handler]`/`#[global_allocator]` must never enter a normal std lib link). Absorbs the former
 # `hologram-emulator-codemodule` crate.
 codemodule = ["dep:dlmalloc"]
+
+[dev-dependencies]
+# Runs the x86-64 compiler tier's WebAssembly beside the interpreter, in tests only.
+wasmi = { version = "=2.0.0-beta.2", default-features = false }
