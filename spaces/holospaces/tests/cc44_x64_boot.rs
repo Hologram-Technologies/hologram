@@ -367,6 +367,96 @@ fn a_suspended_amd64_devcontainer_resumes_byte_identically() {
     );
 }
 
+/// Suspend to names: a real amd64 devcontainer is suspended into a κ-store as a
+/// manifest of BLAKE3 names, then resumed from that manifest and the store
+/// alone. It must end exactly where the machine that was never suspended ends.
+///
+/// The numbers it prints are measurements, not assertions: what one suspend
+/// stores, what a second suspend of the same machine a little later adds, and
+/// what a suspend of a different guest (the `CC-44` kernel and initramfs) adds
+/// to a store that already holds the first.
+#[test]
+#[ignore = "boots real amd64 guests and suspends them into a κ-store (~release)"]
+fn an_amd64_devcontainer_suspended_to_names_resumes_byte_identically() {
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = || {
+        Cpu::boot_linux_disk(
+            512 * 1024 * 1024,
+            &kernel,
+            assemble_cc45_rootfs(),
+            CC45_CMDLINE,
+        )
+    };
+    let mut straight = boot();
+    let mut paused = boot();
+    assert_eq!(
+        straight.run(180_000_000),
+        Halt::OutOfBudget,
+        "still booting"
+    );
+    assert_eq!(paused.run(180_000_000), Halt::OutOfBudget, "still booting");
+
+    let store = MemKappaStore::new();
+    let first = paused
+        .suspend_into(&store)
+        .expect("suspends into the store");
+    let after_first = store.approximate_bytes();
+    eprintln!(
+        "first suspend: manifest {} bytes, store {} bytes in {} blobs (a whole snapshot is {} bytes)",
+        first.len(),
+        after_first,
+        store.approximate_count(),
+        paused.snapshot().len()
+    );
+
+    assert_eq!(straight.run(20_000_000), Halt::OutOfBudget, "still booting");
+    assert_eq!(paused.run(20_000_000), Halt::OutOfBudget, "still booting");
+    let second = paused.suspend_into(&store).expect("suspends again");
+    let after_second = store.approximate_bytes();
+    eprintln!(
+        "second suspend, 20 million instructions later: manifest {} bytes, store grew by {} bytes",
+        second.len(),
+        after_second - after_first
+    );
+
+    // A different guest, into the same store.
+    let mut other = Cpu::boot_linux(256 * 1024 * 1024, &vmlinux_elf(), "console=ttyS0");
+    let _ = other.run(120_000_000);
+    let alone = MemKappaStore::new();
+    let _ = other.suspend_into(&alone).expect("suspends alone");
+    let _ = other
+        .suspend_into(&store)
+        .expect("suspends beside the first");
+    eprintln!(
+        "a different guest: {} bytes on its own, {} bytes added to the store that held the first",
+        alone.approximate_bytes(),
+        store.approximate_bytes() - after_second
+    );
+
+    let mut resumed = Cpu::resume_from(&second, Box::new(store)).expect("resumes from its names");
+    assert!(
+        resumed.snapshot() == paused.snapshot(),
+        "the machine named is the machine suspended"
+    );
+    let end = straight.run(40_000_000_000);
+    assert_eq!(resumed.run(40_000_000_000), end);
+    assert_eq!(end, Halt::Halted, "the guest powered off");
+    let console = String::from_utf8_lossy(straight.console()).into_owned();
+    assert!(
+        console.contains("CC45-COMPUTE:500500"),
+        "the devcontainer ran its binary"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(resumed.console()),
+        console,
+        "the resumed machine printed what the uninterrupted one printed"
+    );
+    assert!(
+        resumed.snapshot() == straight.snapshot(),
+        "and ended in the same state, byte for byte"
+    );
+}
+
 #[test]
 #[ignore = "boots a real amd64 devcontainer paged from a κ-store (~release) — CC-45 vv suite"]
 fn an_amd64_devcontainer_boots_paged_from_a_kappa_store() {

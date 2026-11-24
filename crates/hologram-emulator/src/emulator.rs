@@ -557,6 +557,40 @@ impl core::fmt::Display for SnapshotError {
 
 impl core::error::Error for SnapshotError {}
 
+/// A machine could not be resumed from a manifest of names and the store that
+/// should hold what they name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResumeError {
+    /// The manifest itself is not one this emulator wrote.
+    Snapshot(SnapshotError),
+    /// A page or sector the manifest names is not in the store.
+    Missing,
+    /// The store returned bytes that are not what their name names.
+    Mismatch,
+    /// The store failed.
+    Store(hologram_space::StoreError),
+}
+
+impl From<SnapshotError> for ResumeError {
+    fn from(e: SnapshotError) -> Self {
+        ResumeError::Snapshot(e)
+    }
+}
+
+impl core::fmt::Display for ResumeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ResumeError::Snapshot(e) => write!(f, "manifest: {e}"),
+            ResumeError::Missing => write!(f, "named content is not in the store"),
+            ResumeError::Mismatch => write!(f, "stored bytes are not what their name names"),
+            ResumeError::Store(e) => write!(f, "store: {e:?}"),
+        }
+    }
+}
+
+impl core::error::Error for ResumeError {}
+
 /// A little-endian cursor over [`Emulator::snapshot`] bytes — the deserialization
 /// dual of the `to_le_bytes` writes `snapshot` performs, in the same order.
 struct SnapshotReader<'a> {
@@ -754,6 +788,96 @@ impl SectorCache {
 }
 
 impl KappaBacking {
+    /// The disk from the content a snapshot carries.
+    fn restore_content(r: &mut SnapshotReader) -> Result<Self, SnapshotError> {
+        // Rebuild the κ-disk by content-addressing the snapshot back into a
+        // fresh store (the substrate; Law L3). `u64::MAX` tags the SPARSE form
+        // (declared sector count + only the occupied sectors), bounded by
+        // content; any other value is a legacy DENSE image length. The sparse
+        // count `n` is validated implicitly — each `(idx, sector)` is read with
+        // `r.bytes`, so a corrupt/oversized `n` fails as `Truncated` rather than
+        // pre-allocating (no `with_capacity(n)` on attacker-controlled `n`).
+        let disk_tag = r.u64()?;
+        let disk = if disk_tag == u64::MAX {
+            let sectors = r.u64()?;
+            let n = r.u64()?;
+            let mut occ: Vec<(u64, [u8; DISK_SECTOR])> = Vec::new();
+            for _ in 0..n {
+                let i = r.u64()?;
+                if i >= sectors {
+                    return Err(SnapshotError::Malformed); // sector outside the disk
+                }
+                let mut s = [0u8; DISK_SECTOR];
+                s.copy_from_slice(r.bytes(DISK_SECTOR)?);
+                occ.push((i, s));
+            }
+            KappaBacking::from_occupancy(Box::new(MemKappaStore::new()), sectors, occ)
+        } else {
+            let disk_len = usize::try_from(disk_tag).map_err(|_| SnapshotError::Malformed)?;
+            KappaBacking::from_image(r.bytes(disk_len)?)
+        };
+        Ok(disk)
+    }
+
+    /// The disk as names: its declared sector count, then the index and the
+    /// BLAKE3 digest of each occupied sector, in index order. Every such sector
+    /// is in `into` when this returns; one already there is not read again.
+    fn names_into(
+        &self,
+        into: &dyn KappaStore,
+        out: &mut Vec<u8>,
+    ) -> Result<(), hologram_space::StoreError> {
+        use hologram_space::StoreError;
+        out.extend_from_slice(&self.sector_count.to_le_bytes());
+        out.extend_from_slice(&(self.index.len() as u64).to_le_bytes());
+        for (i, k) in &self.index {
+            if !into.contains(k) {
+                let bytes = self.store.get(k)?.ok_or(StoreError::BackendFailure(
+                    "κ-disk: a sector is not in its store",
+                ))?;
+                into.put("blake3", bytes.as_ref())?;
+            }
+            let digest =
+                hologram_space::piece::blake3_digest(k).map_err(|_| StoreError::UnknownAxis)?;
+            out.extend_from_slice(&i.to_le_bytes());
+            out.extend_from_slice(&digest);
+        }
+        Ok(())
+    }
+
+    /// The disk from the names [`KappaBacking::names_into`] wrote, over a store
+    /// that holds what they name. No sector is read: the index is the names, and
+    /// a sector is fetched when the guest first reads it.
+    fn from_names(store: Box<dyn KappaStore>, r: &mut SnapshotReader) -> Result<Self, ResumeError> {
+        let sector_count = r.u64()?;
+        let n = r.u64()?;
+        let mut index = BTreeMap::new();
+        let mut next = 0u64;
+        for _ in 0..n {
+            let i = r.u64()?;
+            // Sectors ascend and lie on the disk, as `names_into` writes them.
+            if i < next || i >= sector_count {
+                return Err(SnapshotError::Malformed.into());
+            }
+            next = i + 1;
+            let digest: [u8; 32] = r
+                .bytes(32)?
+                .try_into()
+                .map_err(|_| SnapshotError::Truncated)?;
+            let k = hologram_space::piece::blake3_kappa(&digest);
+            if !store.contains(&k) {
+                return Err(ResumeError::Missing);
+            }
+            index.insert(i, k);
+        }
+        Ok(KappaBacking {
+            store,
+            sector_count,
+            index,
+            read_cache: core::cell::RefCell::new(SectorCache::new()),
+        })
+    }
+
     /// Load a disk image into a fresh in-memory κ-disk.
     fn from_image(image: &[u8]) -> Self {
         Self::from_image_in(Box::new(MemKappaStore::new()), image)
@@ -1068,20 +1192,7 @@ impl VirtioBlk {
     /// occupied sectors. Every machine that carries this device writes it the same
     /// way (Law L4), so a suspended machine of any ISA resumes with its disk.
     fn snapshot_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.status.to_le_bytes());
-        out.extend_from_slice(&self.device_features_sel.to_le_bytes());
-        out.extend_from_slice(&self.driver_features_sel.to_le_bytes());
-        out.extend_from_slice(&self.driver_features[0].to_le_bytes());
-        out.extend_from_slice(&self.driver_features[1].to_le_bytes());
-        out.extend_from_slice(&self.queue_sel.to_le_bytes());
-        out.extend_from_slice(&self.queue_num.to_le_bytes());
-        out.extend_from_slice(&self.queue_ready.to_le_bytes());
-        out.extend_from_slice(&self.desc_addr.to_le_bytes());
-        out.extend_from_slice(&self.avail_addr.to_le_bytes());
-        out.extend_from_slice(&self.used_addr.to_le_bytes());
-        out.extend_from_slice(&self.last_avail.to_le_bytes());
-        out.extend_from_slice(&self.interrupt_status.to_le_bytes());
-        out.push(u8::from(self.irq_pending));
+        self.registers_into(out);
         // The disk content (reconstructed from the κ-disk) — a self-contained
         // snapshot so resume is faithful on any peer. Encoded SPARSELY (declared
         // sector count + only the occupied sectors), bounded by CONTENT not by
@@ -1100,8 +1211,54 @@ impl VirtioBlk {
         }
     }
 
+    /// The transport registers, without the disk.
+    fn registers_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.status.to_le_bytes());
+        out.extend_from_slice(&self.device_features_sel.to_le_bytes());
+        out.extend_from_slice(&self.driver_features_sel.to_le_bytes());
+        out.extend_from_slice(&self.driver_features[0].to_le_bytes());
+        out.extend_from_slice(&self.driver_features[1].to_le_bytes());
+        out.extend_from_slice(&self.queue_sel.to_le_bytes());
+        out.extend_from_slice(&self.queue_num.to_le_bytes());
+        out.extend_from_slice(&self.queue_ready.to_le_bytes());
+        out.extend_from_slice(&self.desc_addr.to_le_bytes());
+        out.extend_from_slice(&self.avail_addr.to_le_bytes());
+        out.extend_from_slice(&self.used_addr.to_le_bytes());
+        out.extend_from_slice(&self.last_avail.to_le_bytes());
+        out.extend_from_slice(&self.interrupt_status.to_le_bytes());
+        out.push(u8::from(self.irq_pending));
+    }
+
+    /// The device as names: its registers, then the disk as the name of each
+    /// occupied sector, with every such sector in `store`.
+    fn names_into(
+        &self,
+        store: &dyn KappaStore,
+        out: &mut Vec<u8>,
+    ) -> Result<(), hologram_space::StoreError> {
+        self.registers_into(out);
+        self.disk.names_into(store, out)
+    }
+
     /// The device from the bytes [`VirtioBlk::snapshot_into`] wrote.
     fn restore(r: &mut SnapshotReader) -> Result<Self, SnapshotError> {
+        Self::restore_with(r, KappaBacking::restore_content)
+    }
+
+    /// The device from the bytes [`VirtioBlk::names_into`] wrote, its disk
+    /// read from `store`, which must hold every sector the manifest names.
+    fn restore_named(
+        r: &mut SnapshotReader,
+        store: Box<dyn KappaStore>,
+    ) -> Result<Self, ResumeError> {
+        Self::restore_with(r, |r| KappaBacking::from_names(store, r))
+    }
+
+    /// The registers, then the disk as `disk` reads it.
+    fn restore_with<E: From<SnapshotError>>(
+        r: &mut SnapshotReader,
+        disk: impl FnOnce(&mut SnapshotReader) -> Result<KappaBacking, E>,
+    ) -> Result<Self, E> {
         let status = r.u32()?;
         let device_features_sel = r.u32()?;
         let driver_features_sel = r.u32()?;
@@ -1115,32 +1272,7 @@ impl VirtioBlk {
         let last_avail = r.u16()?;
         let interrupt_status = r.u32()?;
         let irq_pending = r.u8()? != 0;
-        // Rebuild the κ-disk by content-addressing the snapshot back into a
-        // fresh store (the substrate; Law L3). `u64::MAX` tags the SPARSE form
-        // (declared sector count + only the occupied sectors), bounded by
-        // content; any other value is a legacy DENSE image length. The sparse
-        // count `n` is validated implicitly — each `(idx, sector)` is read with
-        // `r.bytes`, so a corrupt/oversized `n` fails as `Truncated` rather than
-        // pre-allocating (no `with_capacity(n)` on attacker-controlled `n`).
-        let disk_tag = r.u64()?;
-        let disk = if disk_tag == u64::MAX {
-            let sectors = r.u64()?;
-            let n = r.u64()?;
-            let mut occ: Vec<(u64, [u8; DISK_SECTOR])> = Vec::new();
-            for _ in 0..n {
-                let i = r.u64()?;
-                if i >= sectors {
-                    return Err(SnapshotError::Malformed); // sector outside the disk
-                }
-                let mut s = [0u8; DISK_SECTOR];
-                s.copy_from_slice(r.bytes(DISK_SECTOR)?);
-                occ.push((i, s));
-            }
-            KappaBacking::from_occupancy(Box::new(MemKappaStore::new()), sectors, occ)
-        } else {
-            let disk_len = usize::try_from(disk_tag).map_err(|_| SnapshotError::Malformed)?;
-            KappaBacking::from_image(r.bytes(disk_len)?)
-        };
+        let disk = disk(r)?;
         Ok(VirtioBlk {
             disk,
             status,

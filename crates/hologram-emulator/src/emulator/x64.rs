@@ -6125,6 +6125,8 @@ enum StringOp {
 /// The first bytes of an x86-64 snapshot, and the version of its layout.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
 const SNAPSHOT_VERSION: u32 = 1;
+/// The first bytes of a manifest: a snapshot whose RAM and disk are names.
+const MANIFEST_MAGIC: &[u8; 4] = b"HX6M";
 /// RAM is written a page at a time, and a page of zeros is not written.
 const SNAPSHOT_PAGE: usize = 4096;
 /// The `PCID` generation table has one entry per 12-bit PCID.
@@ -6168,6 +6170,110 @@ impl Cpu {
         o.extend_from_slice(SNAPSHOT_MAGIC);
         put32(o, SNAPSHOT_VERSION);
 
+        self.state_into(o);
+
+        match &sys.virtio {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.snapshot_into(o);
+            }
+        }
+        match &sys.virtio9p {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.snapshot_into(o);
+            }
+        }
+
+        put64(o, self.ram.len() as u64);
+        let live = self
+            .ram
+            .chunks(SNAPSHOT_PAGE)
+            .filter(|p| p.iter().any(|b| *b != 0))
+            .count();
+        put64(o, live as u64);
+        for (i, page) in self.ram.chunks(SNAPSHOT_PAGE).enumerate() {
+            if page.iter().any(|b| *b != 0) {
+                put64(o, i as u64);
+                o.extend_from_slice(page);
+            }
+        }
+        out
+    }
+
+    /// A machine from the bytes [`Cpu::snapshot`] gave — resume. It snapshots to
+    /// the same bytes, and from there runs as the suspended machine would have.
+    ///
+    /// # Errors
+    ///
+    /// [`SnapshotError`](super::SnapshotError) when the bytes are not a snapshot
+    /// of this version, are cut short, or do not agree with themselves. Nothing
+    /// is allocated from a length the bytes merely claim.
+    pub fn restore(bytes: &[u8]) -> Result<Self, super::SnapshotError> {
+        use super::SnapshotError::{Malformed, Truncated};
+        let mut r = super::SnapshotReader::new(bytes);
+        if r.bytes(4)? != SNAPSHOT_MAGIC || r.u32()? != SNAPSHOT_VERSION {
+            return Err(Malformed);
+        }
+        let flag = |v: u8| match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Malformed),
+        };
+        let (mut cpu, mut sys) = Self::state_from(&mut r)?;
+
+        sys.virtio = if flag(r.u8()?)? {
+            Some(super::VirtioBlk::restore(&mut r)?)
+        } else {
+            None
+        };
+        sys.virtio9p = if flag(r.u8()?)? {
+            Some(super::Virtio9p::restore(&mut r)?)
+        } else {
+            None
+        };
+        cpu.sys = Some(Box::new(sys));
+
+        let len = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
+        let live = r.u64()?;
+        let pages = len.div_ceil(SNAPSHOT_PAGE) as u64;
+        // Every live page is still to be read, so a claim of more pages than
+        // the bytes that are left can hold is refused before any RAM exists.
+        if live > pages || live > (r.rest().len() / 8) as u64 {
+            return Err(Truncated);
+        }
+        let mut ram = Vec::new();
+        ram.try_reserve_exact(len).map_err(|_| Malformed)?;
+        ram.resize(len, 0u8);
+        let mut next = 0u64;
+        for _ in 0..live {
+            let i = r.u64()?;
+            // Pages ascend and none is all zeros, as `snapshot` writes them.
+            if i < next || i >= pages {
+                return Err(Malformed);
+            }
+            next = i + 1;
+            let at = i as usize * SNAPSHOT_PAGE;
+            let n = SNAPSHOT_PAGE.min(len - at);
+            let page = r.bytes(n)?;
+            if page.iter().all(|b| *b == 0) {
+                return Err(Malformed);
+            }
+            ram[at..at + n].copy_from_slice(page);
+        }
+        if !r.rest().is_empty() {
+            return Err(Malformed);
+        }
+        cpu.ram = ram;
+        Ok(cpu)
+    }
+
+    /// Everything but the devices' media and RAM, in the order both snapshot
+    /// forms share.
+    fn state_into(&self, o: &mut Vec<u8>) {
+        let sys = self.sys();
         for v in self.r {
             put64(o, v);
         }
@@ -6311,52 +6417,11 @@ impl Cpu {
         put64(o, sys.rng);
         put64(o, sys.tdiv);
         put32(o, sys.pci_addr);
-
-        match &sys.virtio {
-            None => put8(o, 0),
-            Some(dev) => {
-                put8(o, 1);
-                dev.snapshot_into(o);
-            }
-        }
-        match &sys.virtio9p {
-            None => put8(o, 0),
-            Some(dev) => {
-                put8(o, 1);
-                dev.snapshot_into(o);
-            }
-        }
-
-        put64(o, self.ram.len() as u64);
-        let live = self
-            .ram
-            .chunks(SNAPSHOT_PAGE)
-            .filter(|p| p.iter().any(|b| *b != 0))
-            .count();
-        put64(o, live as u64);
-        for (i, page) in self.ram.chunks(SNAPSHOT_PAGE).enumerate() {
-            if page.iter().any(|b| *b != 0) {
-                put64(o, i as u64);
-                o.extend_from_slice(page);
-            }
-        }
-        out
     }
 
-    /// A machine from the bytes [`Cpu::snapshot`] gave — resume. It snapshots to
-    /// the same bytes, and from there runs as the suspended machine would have.
-    ///
-    /// # Errors
-    ///
-    /// [`SnapshotError`](super::SnapshotError) when the bytes are not a snapshot
-    /// of this version, are cut short, or do not agree with themselves. Nothing
-    /// is allocated from a length the bytes merely claim.
-    pub fn restore(bytes: &[u8]) -> Result<Self, super::SnapshotError> {
+    /// The dual of [`Cpu::state_into`]: a machine with no RAM and no devices yet.
+    fn state_from(r: &mut super::SnapshotReader) -> Result<(Self, Sys), super::SnapshotError> {
         use super::SnapshotError::{Malformed, Truncated};
-        let mut r = super::SnapshotReader::new(bytes);
-        if r.bytes(4)? != SNAPSHOT_MAGIC || r.u32()? != SNAPSHOT_VERSION {
-            return Err(Malformed);
-        }
         let flag = |v: u8| match v {
             0 => Ok(false),
             1 => Ok(true),
@@ -6450,8 +6515,8 @@ impl Cpu {
             let n = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
             Ok(r.bytes(n)?.to_vec())
         };
-        sys.uart.output = take(&mut r)?;
-        sys.uart.input = take(&mut r)?;
+        sys.uart.output = take(r)?;
+        sys.uart.input = take(r)?;
         sys.uart.in_cursor = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
         if sys.uart.in_cursor > sys.uart.input.len() {
             return Err(Malformed);
@@ -6524,9 +6589,98 @@ impl Cpu {
         sys.rng = r.u64()?;
         sys.tdiv = r.u64()?;
         sys.pci_addr = r.u32()?;
+        Ok((cpu, sys))
+    }
 
+    /// Suspend to names. The manifest this returns holds the machine's state and,
+    /// in place of RAM and the disk, the BLAKE3 name of each non-zero 4 KiB page
+    /// and each occupied sector; the pages and sectors themselves are put in
+    /// `store`. Content the store already holds costs nothing more, so a second
+    /// suspend of the same machine — or of another machine booted from the same
+    /// image — stores only what differs.
+    ///
+    /// The same machine state always gives the same manifest.
+    ///
+    /// # Errors
+    ///
+    /// The store's error, if a page or sector could not be put.
+    pub fn suspend_into(
+        &self,
+        store: &dyn hologram_space::KappaStore,
+    ) -> Result<Vec<u8>, hologram_space::StoreError> {
+        use hologram_space::StoreError;
+        let sys = self.sys();
+        let mut out = Vec::new();
+        let o = &mut out;
+        o.extend_from_slice(MANIFEST_MAGIC);
+        put32(o, SNAPSHOT_VERSION);
+        self.state_into(o);
+        match &sys.virtio {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.names_into(store, o)?;
+            }
+        }
+        match &sys.virtio9p {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.snapshot_into(o);
+            }
+        }
+        put64(o, self.ram.len() as u64);
+        let live = self
+            .ram
+            .chunks(SNAPSHOT_PAGE)
+            .filter(|p| p.iter().any(|b| *b != 0))
+            .count();
+        put64(o, live as u64);
+        for (i, page) in self.ram.chunks(SNAPSHOT_PAGE).enumerate() {
+            if page.iter().any(|b| *b != 0) {
+                let k = store.put("blake3", page)?;
+                let digest = hologram_space::piece::blake3_digest(&k)
+                    .map_err(|_| StoreError::UnknownAxis)?;
+                put64(o, i as u64);
+                o.extend_from_slice(&digest);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resume from the manifest [`Cpu::suspend_into`] gave, over the store it
+    /// suspended into. RAM is read from the store, and every page is hashed again
+    /// and refused unless it is what its name names (Law L5). The disk is not
+    /// read: it is rebuilt as names over the store, which the machine then owns,
+    /// and a sector is fetched when the guest first reads it.
+    ///
+    /// # Errors
+    ///
+    /// [`ResumeError`](super::ResumeError): the manifest is not one this
+    /// emulator wrote, or named content is missing, or is not what its name
+    /// names, or the store failed.
+    pub fn resume_from(
+        manifest: &[u8],
+        store: Box<dyn hologram_space::KappaStore>,
+    ) -> Result<Self, super::ResumeError> {
+        use super::ResumeError;
+        use super::SnapshotError::{Malformed, Truncated};
+        let mut r = super::SnapshotReader::new(manifest);
+        if r.bytes(4)? != MANIFEST_MAGIC || r.u32()? != SNAPSHOT_VERSION {
+            return Err(Malformed.into());
+        }
+        let flag = |v: u8| match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Malformed),
+        };
+        let (mut cpu, mut sys) = Self::state_from(&mut r)?;
+        // The disk takes the store; a machine with no disk leaves it here. Either
+        // way the pages are read from that one store.
+        let mut spare = Some(store);
         sys.virtio = if flag(r.u8()?)? {
-            Some(super::VirtioBlk::restore(&mut r)?)
+            let store = spare.take().expect("the store is taken once");
+            Some(super::VirtioBlk::restore_named(&mut r, store)?)
         } else {
             None
         };
@@ -6535,15 +6689,17 @@ impl Cpu {
         } else {
             None
         };
-        cpu.sys = Some(Box::new(sys));
+        let pages: &dyn hologram_space::KappaStore = match (&sys.virtio, &spare) {
+            (Some(dev), _) => dev.disk.store.as_ref(),
+            (None, Some(store)) => store.as_ref(),
+            (None, None) => unreachable!("the store is taken only by a disk"),
+        };
 
         let len = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
         let live = r.u64()?;
-        let pages = len.div_ceil(SNAPSHOT_PAGE) as u64;
-        // Every live page is still to be read, so a claim of more pages than
-        // the bytes that are left can hold is refused before any RAM exists.
-        if live > pages || live > (r.rest().len() / 8) as u64 {
-            return Err(Truncated);
+        let pages_total = len.div_ceil(SNAPSHOT_PAGE) as u64;
+        if live > pages_total || live > (r.rest().len() / 40) as u64 {
+            return Err(Truncated.into());
         }
         let mut ram = Vec::new();
         ram.try_reserve_exact(len).map_err(|_| Malformed)?;
@@ -6551,23 +6707,32 @@ impl Cpu {
         let mut next = 0u64;
         for _ in 0..live {
             let i = r.u64()?;
-            // Pages ascend and none is all zeros, as `snapshot` writes them.
-            if i < next || i >= pages {
-                return Err(Malformed);
+            if i < next || i >= pages_total {
+                return Err(Malformed.into());
             }
             next = i + 1;
+            let digest: [u8; 32] = r.bytes(32)?.try_into().map_err(|_| Truncated)?;
+            let k = hologram_space::piece::blake3_kappa(&digest);
+            let bytes = pages
+                .get(&k)
+                .map_err(ResumeError::Store)?
+                .ok_or(ResumeError::Missing)?;
+            let page: &[u8] = bytes.as_ref();
             let at = i as usize * SNAPSHOT_PAGE;
             let n = SNAPSHOT_PAGE.min(len - at);
-            let page = r.bytes(n)?;
+            if page.len() != n || hologram_space::kappa::address_bytes(page) != k {
+                return Err(ResumeError::Mismatch);
+            }
             if page.iter().all(|b| *b == 0) {
-                return Err(Malformed);
+                return Err(Malformed.into());
             }
             ram[at..at + n].copy_from_slice(page);
         }
         if !r.rest().is_empty() {
-            return Err(Malformed);
+            return Err(Malformed.into());
         }
         cpu.ram = ram;
+        cpu.sys = Some(Box::new(sys));
         Ok(cpu)
     }
 }
@@ -7023,5 +7188,107 @@ mod tests {
         bytes[n - 16..n - 8].copy_from_slice(&(1u64 << 46).to_le_bytes());
         bytes[n - 8..].copy_from_slice(&(1u64 << 30).to_le_bytes());
         assert!(Cpu::restore(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_machine_suspended_to_names_resumes_as_the_same_machine() {
+        use hologram_space::{KappaStore, MemKappaStore};
+        let mut cpu = Cpu::new(1 << 20);
+        cpu.load_at(0, &busy_program());
+        assert_eq!(cpu.run(1500), Halt::OutOfBudget);
+
+        let store = MemKappaStore::new();
+        let manifest = cpu.suspend_into(&store).expect("suspends");
+        assert!(
+            manifest.len() < cpu.snapshot().len(),
+            "names are smaller than content"
+        );
+        // A second suspend of the same machine puts nothing new in the store.
+        let held = store.approximate_count();
+        assert_eq!(cpu.suspend_into(&store).expect("suspends"), manifest);
+        assert_eq!(store.approximate_count(), held);
+
+        let resumed = Cpu::resume_from(&manifest, Box::new(store)).expect("resumes from its names");
+        assert_eq!(
+            resumed.snapshot(),
+            cpu.snapshot(),
+            "the machine named is the machine suspended"
+        );
+    }
+
+    #[test]
+    fn a_manifest_is_refused_when_its_content_is_missing_or_wrong() {
+        use crate::emulator::ResumeError;
+        use hologram_space::{KappaStore, MemKappaStore, StoreError};
+        let mut cpu = Cpu::new(1 << 16);
+        cpu.load_at(0, &busy_program());
+        let _ = cpu.run(1500);
+        let filled = || {
+            let store = MemKappaStore::new();
+            let manifest = cpu.suspend_into(&store).expect("suspends");
+            (manifest, Box::new(store) as Box<dyn KappaStore>)
+        };
+        let (manifest, _) = filled();
+
+        // The pages are somewhere else.
+        assert_eq!(
+            Cpu::resume_from(&manifest, Box::new(MemKappaStore::new())).err(),
+            Some(ResumeError::Missing)
+        );
+        // A full snapshot is not a manifest, and a manifest is not a snapshot.
+        assert!(Cpu::resume_from(&cpu.snapshot(), filled().1).is_err());
+        assert!(Cpu::restore(&manifest).is_err());
+        for cut in [0, 7, manifest.len() / 2, manifest.len() - 1] {
+            assert!(
+                Cpu::resume_from(&manifest[..cut], filled().1).is_err(),
+                "cut at {cut}"
+            );
+        }
+
+        /// A store that answers every name with the same wrong bytes.
+        struct Liar(MemKappaStore);
+        impl KappaStore for Liar {
+            fn put(&self, a: &str, b: &[u8]) -> Result<hologram_space::KappaLabel71, StoreError> {
+                self.0.put(a, b)
+            }
+            fn get(
+                &self,
+                k: &hologram_space::KappaLabel71,
+            ) -> Result<Option<hologram_space::Bytes>, StoreError> {
+                Ok(self.0.get(k)?.map(|b| {
+                    let mut v = b.as_ref().to_vec();
+                    v[0] ^= 1;
+                    v.into()
+                }))
+            }
+            fn contains(&self, k: &hologram_space::KappaLabel71) -> bool {
+                self.0.contains(k)
+            }
+            fn pin(&self, k: &hologram_space::KappaLabel71) -> Result<(), StoreError> {
+                self.0.pin(k)
+            }
+            fn unpin(&self, k: &hologram_space::KappaLabel71) -> Result<(), StoreError> {
+                self.0.unpin(k)
+            }
+            fn iterate(&self) -> Vec<hologram_space::KappaLabel71> {
+                self.0.iterate()
+            }
+            fn pinned_roots(&self) -> Vec<hologram_space::KappaLabel71> {
+                self.0.pinned_roots()
+            }
+            fn approximate_count(&self) -> usize {
+                self.0.approximate_count()
+            }
+            fn approximate_bytes(&self) -> u64 {
+                self.0.approximate_bytes()
+            }
+        }
+        let liar = Liar(MemKappaStore::new());
+        let manifest = cpu.suspend_into(&liar).expect("suspends");
+        assert_eq!(
+            Cpu::resume_from(&manifest, Box::new(liar)).err(),
+            Some(ResumeError::Mismatch),
+            "a page that is not what its name names is refused"
+        );
     }
 }
