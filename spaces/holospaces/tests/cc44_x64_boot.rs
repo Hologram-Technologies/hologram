@@ -457,6 +457,91 @@ fn an_amd64_devcontainer_suspended_to_names_resumes_byte_identically() {
     );
 }
 
+/// A line typed at an amd64 shell is answered whenever it arrives. The interactive
+/// devcontainer is booted to its prompt and suspended; then, 100 times, it is
+/// resumed, run for a different number of instructions, and typed at. Each time
+/// the shell must answer.
+///
+/// Two interrupt-timing faults showed as exactly this, a typed line that got no
+/// answer at some arrival times: a serial byte that arrived while its line was
+/// masked was never read, and an interrupt taken straight after an `STI` crashed
+/// the shell. They were found on a machine the browser build booted, at about one
+/// arrival time in a hundred. This machine has not been seen to fail without the
+/// fixes, so this test is a check of the property, not the guard for those two
+/// faults: their guards are the unit tests beside the core.
+#[test]
+#[ignore = "boots an interactive amd64 devcontainer and types at it at 100 moments (~release)"]
+fn a_line_typed_at_an_amd64_shell_is_answered_whenever_it_arrives() {
+    use holospaces::assembly::{assemble_ext4_bootable, Layer};
+    use holospaces::machine::DEVCONTAINER_INIT;
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let layer = std::fs::read(cc45_dir().join("rootfs/layer.tar.gz")).expect("cc45 busybox layer");
+    let layers = [Layer {
+        media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
+        blob: &layer,
+    }];
+    let rootfs = assemble_ext4_bootable(&layers, DEVCONTAINER_INIT, 128 * 1024 * 1024)
+        .expect("assemble the interactive amd64 rootfs");
+    // The machine the browser's blank amd64 holospace boots: the same three
+    // virtio devices on the command line, the network and the loopback bridge.
+    let mut cpu = Cpu::boot_linux_disk(
+        512 * 1024 * 1024,
+        &kernel,
+        rootfs,
+        "console=ttyS0 root=/dev/vda rw init=/init ip=dhcp          virtio_mmio.device=0x200@0xd0000000:11          virtio_mmio.device=0x200@0xd0000200:10          virtio_mmio.device=0x200@0xd0000400:12 random.trust_cpu=on",
+    );
+    let (egress, _router) = holospaces::emulator::net::ChannelEgress::new();
+    cpu.attach_net(Box::new(egress));
+    cpu.enable_loopback();
+
+    // To the prompt, answering the shell's one question to its terminal.
+    let mut seen = 0;
+    let mut at_prompt = false;
+    for _ in 0..600 {
+        assert_eq!(
+            cpu.run(2_000_000),
+            Halt::OutOfBudget,
+            "the guest is still up"
+        );
+        let fresh = String::from_utf8_lossy(&cpu.console()[seen..]).into_owned();
+        seen = cpu.console().len();
+        if fresh.contains("\u{1b}[6n") {
+            cpu.feed_console(b"\x1b[1;1R");
+        }
+        if String::from_utf8_lossy(cpu.console()).ends_with("# ") {
+            at_prompt = true;
+            break;
+        }
+    }
+    assert!(at_prompt, "the interactive devcontainer reached its prompt");
+    let _ = cpu.run(8_000_000);
+    let snapshot = cpu.snapshot();
+
+    let mut unanswered = Vec::new();
+    for k in 0..100u64 {
+        let delay = k * 7_919;
+        let mut cpu = Cpu::restore(&snapshot).expect("the snapshot restores");
+        let before = cpu.console().len();
+        let _ = cpu.run(delay);
+        cpu.feed_console(b"echo hi-$((2+3))\n");
+        let mut answered = false;
+        for _ in 0..30 {
+            let _ = cpu.run(1_000_000);
+            if String::from_utf8_lossy(&cpu.console()[before..]).contains("hi-5") {
+                answered = true;
+                break;
+            }
+        }
+        if !answered {
+            unanswered.push(delay);
+        }
+    }
+    assert!(
+        unanswered.is_empty(),
+        "a line typed after these many instructions was never answered: {unanswered:?}"
+    );
+}
+
 #[test]
 #[ignore = "boots a real amd64 devcontainer paged from a κ-store (~release) — CC-45 vv suite"]
 fn an_amd64_devcontainer_boots_paged_from_a_kappa_store() {
