@@ -692,6 +692,11 @@ pub struct Cpu {
     /// one more instruction (SDM Vol 2, STI), so `sti; hlt` and `sti; ret` cannot
     /// be split by an interrupt.
     sti_shadow: bool,
+    /// The decode-once fast path is in use ([`Cpu::set_fast_path`]).
+    fast: bool,
+    /// Its cache of decoded instructions; allocated when first used. Not machine
+    /// state: a record is checked against guest memory every time it is used.
+    fast_cache: Vec<Fast>,
     /// Guest RAM (physical, based at [`RAM_BASE`]).
     ram: Vec<u8>,
     /// A page fault latched mid-instruction by the MMU (a not-present page-table
@@ -836,6 +841,8 @@ impl Cpu {
             cur_seg: None,
             rex_present: false,
             sti_shadow: false,
+            fast: true,
+            fast_cache: Vec::new(),
             ram: vec![0u8; ram_bytes],
             fault: None,
             tlb: vec![
@@ -1650,7 +1657,7 @@ impl Cpu {
                     self.r[RSP],
                 );
             }
-            match self.step() {
+            match self.step_fast() {
                 Ok(()) => self.insns = self.insns.wrapping_add(1),
                 Err(h) => return h,
             }
@@ -6157,6 +6164,701 @@ enum StringOp {
     Cmps,
 }
 
+// ── The decode-once fast path ────────────────────────────────────────────────
+//
+// `step` decodes an instruction every time it runs: prefixes, opcode, ModRM,
+// SIB, displacement and immediate, a byte at a time. Most of what a guest runs
+// it has run before. The fast path decodes an instruction once into a `Fast`
+// record and keeps it; the next time the same bytes are at the same address it
+// goes straight to the work.
+//
+// A record is trusted only against the bytes it was made from: every use
+// compares the instruction's bytes in guest memory with the record's. Nothing
+// has to tell the cache that code changed — a guest that rewrites its code, a
+// page reused for other code, a device writing into RAM all simply stop
+// matching. The cache cannot run stale code.
+//
+// The fast path does the same thing `step` does, through the same helpers
+// (`alu`, `load_rm`, `store_rm`, `push`, `pop`, `cond`), and covers only the
+// commonest instructions. Anything else is recorded as "not here" and goes to
+// `step`. It is a cache and nothing more: a machine runs the same with it off.
+
+/// Records in the cache; a power of two.
+const FAST_SLOTS: usize = 1 << 14;
+
+const K_SLOW: u8 = 0;
+const K_ALU_RM_R: u8 = 1;
+const K_ALU_R_RM: u8 = 2;
+const K_ALU_RM_IMM: u8 = 3;
+const K_ALU_ACC_IMM: u8 = 4;
+const K_TEST_RM_R: u8 = 5;
+const K_MOV_RM_R: u8 = 6;
+const K_MOV_R_RM: u8 = 7;
+const K_LEA: u8 = 8;
+const K_MOV_R_IMM: u8 = 9;
+const K_MOV_RM_IMM: u8 = 10;
+const K_MOVSXD: u8 = 11;
+const K_MOVZX: u8 = 12;
+const K_MOVSX: u8 = 13;
+const K_JCC: u8 = 14;
+const K_JMP: u8 = 15;
+const K_CALL: u8 = 16;
+const K_RET: u8 = 17;
+const K_PUSH: u8 = 18;
+const K_POP: u8 = 19;
+const K_NOP: u8 = 20;
+
+/// The operand is a register.
+const M_REG: u8 = 0;
+/// The operand is memory at `base + (index << scale) + disp`.
+const M_MEM: u8 = 1;
+/// The operand is memory at an address fixed when the instruction was decoded
+/// (RIP-relative), in `target`.
+const M_ABS: u8 = 2;
+/// No register in this position.
+const NONE: u8 = 0xff;
+
+/// One decoded instruction.
+#[derive(Clone, Copy)]
+struct Fast {
+    /// The address it was decoded at; `u64::MAX` in an empty slot.
+    tag: u64,
+    /// Its bytes, and which of sixteen bytes belong to it.
+    raw: [u64; 2],
+    keep: [u64; 2],
+    /// A branch target, or a RIP-relative operand's address.
+    target: u64,
+    disp: i64,
+    imm: u64,
+    len: u8,
+    kind: u8,
+    /// Operand size in bytes.
+    size: u8,
+    /// The ALU operation, the condition code, or the source size of an extension.
+    sub: u8,
+    reg: u8,
+    mode: u8,
+    /// The register operand, or the base of a memory operand.
+    rm: u8,
+    index: u8,
+    scale: u8,
+    /// 0 none, 1 FS, 2 GS.
+    seg: u8,
+    rex: bool,
+    /// The one general register it may write, to put back if it faults.
+    dst: u8,
+}
+
+impl Fast {
+    const EMPTY: Fast = Fast {
+        tag: u64::MAX,
+        raw: [0; 2],
+        keep: [0; 2],
+        target: 0,
+        disp: 0,
+        imm: 0,
+        len: 0,
+        kind: K_SLOW,
+        size: 0,
+        sub: 0,
+        reg: 0,
+        mode: M_REG,
+        rm: 0,
+        index: NONE,
+        scale: 0,
+        seg: 0,
+        rex: false,
+        dst: 0,
+    };
+
+    /// Decode the instruction at `rip` from its first sixteen bytes. Follows
+    /// `Cpu::step` and `Cpu::modrm` exactly, for the instructions it knows;
+    /// anything else comes back as `K_SLOW`.
+    fn decode(rip: u64, b: &[u8; 16]) -> Fast {
+        let mut f = Fast::EMPTY;
+        f.tag = rip;
+        Self::fill(&mut f, rip, b);
+        if f.kind == K_SLOW {
+            // Bound to the opcode alone is not enough to refuse it again safely,
+            // so the whole window is kept: any change sends it back to decode.
+            f.len = 16;
+        }
+        let n = u32::from(f.len);
+        f.keep = [
+            if n >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (8 * n)) - 1
+            },
+            if n >= 16 {
+                u64::MAX
+            } else if n > 8 {
+                (1u64 << (8 * (n - 8))) - 1
+            } else {
+                0
+            },
+        ];
+        f.raw = [
+            u64::from_le_bytes(b[..8].try_into().unwrap()) & f.keep[0],
+            u64::from_le_bytes(b[8..].try_into().unwrap()) & f.keep[1],
+        ];
+        f
+    }
+
+    fn fill(f: &mut Fast, rip: u64, b: &[u8; 16]) {
+        let mut i = 0usize;
+        let mut rex = 0u8;
+        let mut opsz = false;
+        // The same prefix loop as `step`: REX ends it.
+        for _ in 0..15 {
+            if i >= 15 {
+                return;
+            }
+            match b[i] {
+                0x66 => opsz = true,
+                0xf3 | 0xf2 | 0x67 | 0xf0 | 0x2e | 0x36 | 0x3e | 0x26 => {}
+                0x64 => f.seg = 1,
+                0x65 => f.seg = 2,
+                0x40..=0x4f => {
+                    rex = b[i];
+                    f.rex = true;
+                }
+                _ => break,
+            }
+            i += 1;
+            if f.rex {
+                break;
+            }
+        }
+        let size: u8 = if rex & 8 != 0 {
+            8
+        } else if opsz {
+            2
+        } else {
+            4
+        };
+        let op = b[i];
+        i += 1;
+        let rex_b = (rex & 1) << 3;
+
+        // The pieces `fetch` gives, off the byte window; `None` past its end.
+        let take = |at: usize, n: usize| -> Option<u64> {
+            if at + n > 16 {
+                return None;
+            }
+            let mut v = 0u64;
+            for k in 0..n {
+                v |= u64::from(b[at + k]) << (8 * k);
+            }
+            Some(v)
+        };
+        let imm_z = |at: usize, size: u8| -> Option<(u64, usize)> {
+            if size == 2 {
+                Some((take(at, 2)?, 2))
+            } else {
+                let v = take(at, 4)?;
+                Some((if size == 8 { v as i32 as i64 as u64 } else { v }, 4))
+            }
+        };
+
+        // ModRM, as `Cpu::modrm` reads it. Returns the index past it, and
+        // whether the operand is RIP-relative (its address is fixed up below).
+        let modrm = |f: &mut Fast, at: usize| -> Option<(usize, bool)> {
+            let m = *b.get(at)?;
+            let mut at = at + 1;
+            let md = m >> 6;
+            f.reg = ((m >> 3) & 7) | ((rex >> 2) & 1) << 3;
+            let rm_field = m & 7;
+            if md == 3 {
+                f.mode = M_REG;
+                f.rm = rm_field | rex_b;
+                return Some((at, false));
+            }
+            f.mode = M_MEM;
+            f.index = NONE;
+            f.disp = 0;
+            if rm_field == 4 {
+                let sib = *b.get(at)?;
+                at += 1;
+                f.scale = sib >> 6;
+                let index = ((sib >> 3) & 7) | ((rex >> 1) & 1) << 3;
+                if index != 4 {
+                    f.index = index;
+                }
+                if sib & 7 == 5 && md == 0 {
+                    f.rm = NONE;
+                    f.disp = i64::from(take(at, 4)? as i32);
+                    at += 4;
+                } else {
+                    f.rm = (sib & 7) | rex_b;
+                }
+            } else if rm_field == 5 && md == 0 {
+                f.mode = M_ABS;
+                f.disp = i64::from(take(at, 4)? as i32);
+                return Some((at + 4, true));
+            } else {
+                f.rm = rm_field | rex_b;
+            }
+            match md {
+                1 => {
+                    f.disp = f.disp.wrapping_add(i64::from(take(at, 1)? as i8));
+                    at += 1;
+                }
+                2 => {
+                    f.disp = f.disp.wrapping_add(i64::from(take(at, 4)? as i32));
+                    at += 4;
+                }
+                _ => {}
+            }
+            Some((at, false))
+        };
+        // The register a byte-sized register operand really lives in.
+        let backing = |f: &Fast, n: u8, size: u8| -> u8 {
+            if size == 1 && !f.rex && (4..8).contains(&n) {
+                n - 4
+            } else {
+                n
+            }
+        };
+
+        let mut riprel = false;
+        let kind;
+        let end;
+        match op {
+            0x00..=0x3f if op & 7 < 4 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.sub = op >> 3;
+                f.size = if op & 1 == 0 { 1 } else { size };
+                if op & 2 == 0 {
+                    kind = K_ALU_RM_R;
+                    f.dst = if f.mode == M_REG {
+                        backing(f, f.rm, f.size)
+                    } else {
+                        0
+                    };
+                } else {
+                    kind = K_ALU_R_RM;
+                    f.dst = backing(f, f.reg, f.size);
+                }
+            }
+            0x00..=0x3f if op & 7 < 6 => {
+                f.sub = op >> 3;
+                if op & 1 == 0 {
+                    f.size = 1;
+                    let Some(v) = take(i, 1) else { return };
+                    f.imm = v;
+                    end = i + 1;
+                } else {
+                    f.size = size;
+                    let Some((v, n)) = imm_z(i, size) else { return };
+                    f.imm = v;
+                    end = i + n;
+                }
+                kind = K_ALU_ACC_IMM;
+            }
+            0x50..=0x57 => {
+                f.reg = (op - 0x50) | rex_b;
+                kind = K_PUSH;
+                end = i;
+            }
+            0x58..=0x5f => {
+                f.reg = (op - 0x58) | rex_b;
+                f.dst = f.reg;
+                kind = K_POP;
+                end = i;
+            }
+            0x63 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = size;
+                f.dst = f.reg;
+                kind = K_MOVSXD;
+            }
+            0x70..=0x7f => {
+                let Some(v) = take(i, 1) else { return };
+                end = i + 1;
+                f.sub = op - 0x70;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i8 as i64 as u64);
+                kind = K_JCC;
+            }
+            0x80 | 0x81 | 0x83 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.sub = f.reg & 7;
+                f.size = if op == 0x80 { 1 } else { size };
+                match op {
+                    0x80 => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v;
+                        end = at + 1;
+                    }
+                    0x81 => {
+                        let Some((v, n)) = imm_z(at, size) else {
+                            return;
+                        };
+                        f.imm = v;
+                        end = at + n;
+                    }
+                    _ => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v as i8 as i64 as u64;
+                        end = at + 1;
+                    }
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_ALU_RM_IMM;
+            }
+            0x84 | 0x85 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x84 { 1 } else { size };
+                kind = K_TEST_RM_R;
+            }
+            0x88 | 0x89 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x88 { 1 } else { size };
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_MOV_RM_R;
+            }
+            0x8a | 0x8b => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x8a { 1 } else { size };
+                f.dst = backing(f, f.reg, f.size);
+                kind = K_MOV_R_RM;
+            }
+            0x8d => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = size;
+                f.dst = f.reg;
+                kind = K_LEA;
+            }
+            0x90 if rex_b == 0 => {
+                kind = K_NOP;
+                end = i;
+            }
+            0xb0..=0xb7 => {
+                f.reg = (op - 0xb0) | rex_b;
+                f.size = 1;
+                let Some(v) = take(i, 1) else { return };
+                f.imm = v;
+                end = i + 1;
+                f.dst = backing(f, f.reg, 1);
+                kind = K_MOV_R_IMM;
+            }
+            0xb8..=0xbf => {
+                f.reg = (op - 0xb8) | rex_b;
+                f.size = size;
+                let Some(v) = take(i, size as usize) else {
+                    return;
+                };
+                f.imm = v;
+                end = i + size as usize;
+                f.dst = f.reg;
+                kind = K_MOV_R_IMM;
+            }
+            0xc3 => {
+                kind = K_RET;
+                end = i;
+            }
+            0xc6 | 0xc7 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                if op == 0xc6 {
+                    f.size = 1;
+                    let Some(v) = take(at, 1) else { return };
+                    f.imm = v;
+                    end = at + 1;
+                } else {
+                    f.size = size;
+                    let Some((v, n)) = imm_z(at, size) else {
+                        return;
+                    };
+                    f.imm = v;
+                    end = at + n;
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_MOV_RM_IMM;
+            }
+            0xe8 | 0xe9 => {
+                let Some(v) = take(i, 4) else { return };
+                end = i + 4;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i32 as i64 as u64);
+                kind = if op == 0xe8 { K_CALL } else { K_JMP };
+            }
+            0xeb => {
+                let Some(v) = take(i, 1) else { return };
+                end = i + 1;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i8 as i64 as u64);
+                kind = K_JMP;
+            }
+            0x0f => {
+                let Some(&op2) = b.get(i) else { return };
+                i += 1;
+                match op2 {
+                    0x80..=0x8f => {
+                        let Some(v) = take(i, 4) else { return };
+                        end = i + 4;
+                        f.sub = op2 - 0x80;
+                        f.target = rip
+                            .wrapping_add(end as u64)
+                            .wrapping_add(v as i32 as i64 as u64);
+                        kind = K_JCC;
+                    }
+                    0xb6 | 0xb7 | 0xbe | 0xbf => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        f.size = size;
+                        f.sub = if op2 & 1 == 0 { 1 } else { 2 };
+                        f.dst = f.reg;
+                        kind = if op2 < 0xbe { K_MOVZX } else { K_MOVSX };
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        if end > 15 {
+            return;
+        }
+        if riprel {
+            f.target = rip.wrapping_add(end as u64).wrapping_add(f.disp as u64);
+        }
+        f.len = end as u8;
+        f.kind = kind;
+    }
+}
+
+impl Cpu {
+    /// Turn the decode-once fast path on or off. It is a cache: a machine runs
+    /// the same either way, which is what the tests of it check.
+    pub fn set_fast_path(&mut self, on: bool) {
+        self.fast = on;
+    }
+
+    /// One instruction, by the fast path when its record is in the cache and
+    /// still matches the bytes in memory; by [`Cpu::step`] otherwise.
+    fn step_fast(&mut self) -> Result<(), Halt> {
+        if !self.fast {
+            return self.step();
+        }
+        let start = self.rip;
+        // The translation `step` makes for its first byte, with whatever it
+        // fills or faults: the fast path leaves the TLB as `step` would.
+        let user = self.cpl == 3;
+        let p = self.translate_fetch(start, user) as usize;
+        if self.fault.is_some() || start & 0xfff > 0xff0 || p + 16 > self.ram.len() {
+            // A fault, an instruction that may cross its page, or code outside
+            // RAM: `step` does those.
+            return self.step();
+        }
+        // The code-page cache, refreshed as `fetch_u8` refreshes it.
+        if self.paging() {
+            let page = start & !0xfff;
+            let pcid = self.active_pcid();
+            if !(self.ifetch_gen == self.tlb_gen
+                && self.ifetch_tag == page
+                && self.ifetch_pcid as usize == pcid
+                && self.ifetch_pgen == self.pcid_gen[pcid])
+            {
+                self.ifetch_tag = page;
+                self.ifetch_frame = p as u64 & !0xfff;
+                self.ifetch_gen = self.tlb_gen;
+                self.ifetch_pcid = pcid as u16;
+                self.ifetch_pgen = self.pcid_gen[pcid];
+            }
+        }
+        let bytes: &[u8; 16] = self.ram[p..p + 16].try_into().unwrap();
+        let w0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if self.fast_cache.is_empty() {
+            self.fast_cache = vec![Fast::EMPTY; FAST_SLOTS];
+        }
+        let slot = ((start ^ (start >> 14)) as usize) & (FAST_SLOTS - 1);
+        let mut e = self.fast_cache[slot];
+        if !(e.tag == start && w0 & e.keep[0] == e.raw[0] && w1 & e.keep[1] == e.raw[1]) {
+            e = Fast::decode(start, bytes);
+            self.fast_cache[slot] = e;
+        }
+        if e.kind == K_SLOW {
+            return self.step();
+        }
+
+        // What `step` leaves set, and what its helpers read.
+        self.cur_seg = match e.seg {
+            1 => Some(SegId::Fs),
+            2 => Some(SegId::Gs),
+            _ => None,
+        };
+        self.rex_present = e.rex;
+        // All of this instruction that a fault would have to put back.
+        let old_flags = self.rflags;
+        let old_rsp = self.r[RSP];
+        let old_dst = self.r[e.dst as usize];
+        let next = start.wrapping_add(u64::from(e.len));
+        self.rip = next;
+
+        let size = e.size;
+        let reg = e.reg as usize;
+        let rm = match e.mode {
+            M_REG => Rm::Reg(e.rm as usize),
+            M_MEM => {
+                let base = if e.rm == NONE {
+                    0
+                } else {
+                    self.r[e.rm as usize]
+                };
+                let index = if e.index == NONE {
+                    0
+                } else {
+                    self.r[e.index as usize] << e.scale
+                };
+                Rm::Mem(
+                    base.wrapping_add(index)
+                        .wrapping_add(e.disp as u64)
+                        .wrapping_add(self.seg_base()),
+                )
+            }
+            _ => Rm::Mem(e.target.wrapping_add(self.seg_base())),
+        };
+        let reg_value = |cpu: &Cpu| {
+            if size == 1 {
+                cpu.reg8(reg)
+            } else {
+                cpu.r[reg] & Self::mask(size)
+            }
+        };
+        match e.kind {
+            K_ALU_RM_R => {
+                let (a, b) = (self.load_rm(rm, size), reg_value(self));
+                let res = self.alu(e.sub, a, b, size);
+                if e.sub != 7 {
+                    self.store_rm(rm, size, res);
+                }
+            }
+            K_ALU_R_RM => {
+                let (a, b) = (reg_value(self), self.load_rm(rm, size));
+                let res = self.alu(e.sub, a, b, size);
+                if e.sub != 7 {
+                    self.store_rm(Rm::Reg(reg), size, res);
+                }
+            }
+            K_ALU_RM_IMM => {
+                let a = self.load_rm(rm, size);
+                let res = self.alu(e.sub, a, e.imm, size);
+                if e.sub != 7 {
+                    self.store_rm(rm, size, res);
+                }
+            }
+            K_ALU_ACC_IMM => {
+                let a = self.r[RAX] & Self::mask(size);
+                let res = self.alu(e.sub, a, e.imm, size);
+                if e.sub != 7 {
+                    self.store_rm(Rm::Reg(RAX), size, res);
+                }
+            }
+            K_TEST_RM_R => {
+                let (a, b) = (self.load_rm(rm, size), reg_value(self));
+                self.flags_logic(a & b, size);
+            }
+            K_MOV_RM_R => {
+                let v = reg_value(self);
+                self.store_rm(rm, size, v);
+            }
+            K_MOV_R_RM => {
+                let v = self.load_rm(rm, size);
+                self.store_rm(Rm::Reg(reg), size, v);
+            }
+            K_LEA => {
+                if let Rm::Mem(a) = rm {
+                    self.store_rm(Rm::Reg(reg), size, a & Self::mask(size));
+                }
+            }
+            K_MOV_R_IMM => self.store_rm(Rm::Reg(reg), size, e.imm),
+            K_MOV_RM_IMM => self.store_rm(rm, size, e.imm),
+            K_MOVSXD => {
+                let v = self.load_rm(rm, 4) as u32 as i32 as i64 as u64;
+                self.store_rm(Rm::Reg(reg), size, v & Self::mask(size));
+            }
+            K_MOVZX => {
+                let v = self.load_rm(rm, e.sub);
+                self.store_rm(Rm::Reg(reg), size, v);
+            }
+            K_MOVSX => {
+                let v = self.load_rm(rm, e.sub);
+                let v = if e.sub == 1 {
+                    v as i8 as i64 as u64
+                } else {
+                    v as i16 as i64 as u64
+                };
+                self.store_rm(Rm::Reg(reg), size, v & Self::mask(size));
+            }
+            K_JCC => {
+                if self.cond(e.sub) {
+                    self.rip = e.target;
+                }
+            }
+            K_JMP => self.rip = e.target,
+            K_CALL => {
+                self.push(next);
+                self.rip = e.target;
+            }
+            K_RET => {
+                let v = self.pop();
+                self.rip = v;
+            }
+            K_PUSH => {
+                let v = self.r[reg];
+                self.push(v);
+            }
+            K_POP => {
+                let v = self.pop();
+                self.r[reg] = v;
+            }
+            _ => {}
+        }
+        // A page fault inside it: put back what it changed and vector the
+        // fault, as `step` does from its snapshot.
+        if let Some(pf) = self.fault.take() {
+            self.rflags = old_flags;
+            self.r[RSP] = old_rsp;
+            self.r[e.dst as usize] = old_dst;
+            self.rip = start;
+            self.cr2 = pf.addr;
+            self.raise_exception(VEC_PAGE_FAULT, pf.error, true);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6569,5 +7271,81 @@ mod tests {
             pending(&cpu),
             "the byte still waits, so the line is still asserted"
         );
+    }
+
+    /// A program that rewrites one of its own instructions and runs it again.
+    /// The fast path decoded the first form; it must run the second, because a
+    /// decoded record is only ever used against the bytes now in memory.
+    fn self_rewriting_program() -> Vec<u8> {
+        vec![
+            0xb8, 0x01, 0, 0, 0, // 0x00: mov eax, 1 (its immediate is rewritten below)
+            0x83, 0xfb, 0x01, // 0x05: cmp ebx, 1
+            0x74, 0x0f, // 0x08: je 0x19
+            0xc6, 0x04, 0x25, 0x01, 0, 0, 0, 0x02, // 0x0a: mov byte [1], 2
+            0xbb, 0x01, 0, 0, 0, // 0x12: mov ebx, 1
+            0xeb, 0xe7, // 0x17: jmp 0x00
+            0xf4, // 0x19: hlt
+        ]
+    }
+
+    #[test]
+    fn the_fast_path_runs_code_as_it_is_now_not_as_it_was_decoded() {
+        for fast in [false, true] {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &self_rewriting_program());
+            assert_eq!(cpu.run(1000), Halt::Halted);
+            assert_eq!(
+                cpu.reg(0),
+                2,
+                "fast path {fast}: the rewritten instruction ran"
+            );
+            assert_eq!(cpu.insns(), 9, "fast path {fast}");
+        }
+    }
+
+    /// The same program, by the fast path and by `step`, leaves the same
+    /// registers and flags: here over every kind of instruction the fast path
+    /// takes, with byte, word and high-byte registers and each addressing form.
+    #[test]
+    fn the_fast_path_leaves_what_step_leaves() {
+        let code = [
+            0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0, // mov rbx, 0x800
+            0x48, 0xb8, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23,
+            0x01, // mov rax, 0x0123456789abcdef
+            0x48, 0x89, 0x03, // mov [rbx], rax
+            0x66, 0x81, 0x43, 0x02, 0x34, 0x12, // add word [rbx+2], 0x1234
+            0x8a, 0x63, 0x01, // mov ah, [rbx+1]
+            0x00, 0xe0, // add al, ah
+            0x48, 0x8d, 0x4c, 0x43, 0x10, // lea rcx, [rbx+rax*2+0x10]
+            0x48, 0x0f, 0xbe, 0x13, // movsx rdx, byte [rbx]
+            0x0f, 0xb7, 0x73, 0x02, // movzx esi, word [rbx+2]
+            0x48, 0x63, 0x3b, // movsxd rdi, dword [rbx]
+            0x4c, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, // mov r8, [rip+0]
+            0x50, // push rax
+            0x41, 0x59, // pop r9
+            0x48, 0x39, 0xc8, // cmp rax, rcx
+            0x72, 0x02, // jb +2
+            0x31, 0xc0, // xor eax, eax (skipped when the branch is taken)
+            0xe8, 0x01, 0, 0, 0,    // call +1
+            0xf4, // hlt
+            0x48, 0x85, 0xd2, // test rdx, rdx
+            0x34, 0x5a, // xor al, 0x5a
+            0xc3, // ret
+        ];
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            assert_eq!(cpu.run(1000), Halt::Halted, "fast path {fast}");
+            let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+            (
+                regs,
+                cpu.rflags(),
+                cpu.insns(),
+                cpu.ram[0x800..0x810].to_vec(),
+            )
+        };
+        assert_eq!(run(true), run(false));
     }
 }

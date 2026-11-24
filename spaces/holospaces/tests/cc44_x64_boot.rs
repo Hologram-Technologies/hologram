@@ -310,6 +310,76 @@ fn an_amd64_devcontainer_runs_a_stock_linux_amd64_binary() {
 /// `MemKappaStore` stands in). The full image is never held as one `Vec`. Proves
 /// the streamed paged κ-disk boots the x86-64 core identically to the flat-image
 /// boot — the substrate-native, OOM-free path for a real amd64 image.
+/// The decode-once fast path is a cache and nothing more: a real amd64
+/// devcontainer booted with it ends exactly where one booted without it ends.
+/// The console, every register, the instruction count, the MMU's counters and
+/// all of guest RAM are compared, so a fast-path instruction that did anything
+/// `step` would not have done — to a register, a flag, a page table's
+/// Accessed bit, or the TLB — shows here.
+///
+/// The speeds it prints are measurements, not assertions.
+#[test]
+#[ignore = "boots a real amd64 devcontainer twice, with and without the fast path (~release)"]
+fn the_fast_path_boots_an_amd64_devcontainer_exactly_as_step_does() {
+    const RAM: usize = 512 * 1024 * 1024;
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = |fast: bool| {
+        let mut cpu = Cpu::boot_linux_disk(RAM, &kernel, assemble_cc45_rootfs(), CC45_CMDLINE);
+        cpu.set_fast_path(fast);
+        let started = std::time::Instant::now();
+        let halt = cpu.run(40_000_000_000);
+        let seconds = started.elapsed().as_secs_f64();
+        eprintln!(
+            "fast path {}: {} instructions in {seconds:.1} s, {:.1} million a second",
+            if fast { "on" } else { "off" },
+            cpu.insns(),
+            cpu.insns() as f64 / seconds / 1e6
+        );
+        (cpu, halt)
+    };
+    let (slow, slow_halt) = boot(false);
+    let (fast, fast_halt) = boot(true);
+
+    assert_eq!(slow_halt, Halt::Halted, "the guest powered off");
+    assert_eq!(fast_halt, slow_halt);
+    let console = String::from_utf8_lossy(slow.console()).into_owned();
+    assert!(
+        console.contains("CC45-COMPUTE:500500"),
+        "the devcontainer ran its binary"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(fast.console()),
+        console,
+        "the same console"
+    );
+    assert_eq!(
+        fast.insns(),
+        slow.insns(),
+        "the same number of instructions"
+    );
+    assert_eq!(fast.rip(), slow.rip());
+    assert_eq!(fast.rflags(), slow.rflags());
+    for n in 0..16 {
+        assert_eq!(fast.reg(n), slow.reg(n), "register {n}");
+    }
+    assert_eq!(
+        fast.mmu_stats(),
+        slow.mmu_stats(),
+        "the same faults and TLB fills"
+    );
+    for vector in 0..=255u8 {
+        assert_eq!(
+            fast.int_count(vector),
+            slow.int_count(vector),
+            "interrupts on vector {vector}"
+        );
+    }
+    assert!(
+        fast.vv_ram_read(0, RAM) == slow.vv_ram_read(0, RAM),
+        "the same guest RAM, byte for byte"
+    );
+}
+
 #[test]
 #[ignore = "boots a real amd64 devcontainer paged from a κ-store (~release) — CC-45 vv suite"]
 fn an_amd64_devcontainer_boots_paged_from_a_kappa_store() {
