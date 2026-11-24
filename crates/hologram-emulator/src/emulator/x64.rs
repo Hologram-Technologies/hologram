@@ -697,6 +697,9 @@ pub struct Cpu {
     /// Its cache of decoded instructions; allocated when first used. Not machine
     /// state: a record is checked against guest memory every time it is used.
     fast_cache: Vec<Fast>,
+    /// The instruction now running touched a device. Set by the MMIO paths,
+    /// cleared by the fast path before each instruction; see [`Cpu::run_quiet`].
+    noisy: bool,
     /// Guest RAM (physical, based at [`RAM_BASE`]).
     ram: Vec<u8>,
     /// A page fault latched mid-instruction by the MMU (a not-present page-table
@@ -843,6 +846,7 @@ impl Cpu {
             sti_shadow: false,
             fast: true,
             fast_cache: Vec::new(),
+            noisy: false,
             ram: vec![0u8; ram_bytes],
             fault: None,
             tlb: vec![
@@ -1381,6 +1385,24 @@ impl Cpu {
         // translation instead of `size`. Only a page crossing falls back to per-byte.
         let last = addr.wrapping_add(u64::from(size).saturating_sub(1));
         let same_page = (addr >> 12) == (last >> 12);
+        // Ordinary RAM, all of the access inside it: one load, not a byte loop.
+        // (The device windows were answered above, and lie above any RAM that
+        // reaches here only when RAM is smaller than their base.)
+        if same_page && pa < VIRTIO_BLK_BASE {
+            let at = pa as usize;
+            if let Some(bytes) = self.ram.get(at..at + size as usize) {
+                return match size {
+                    1 => u64::from(bytes[0]),
+                    2 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+                    4 => u64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
+                    8 => u64::from_le_bytes(bytes.try_into().unwrap()),
+                    _ => bytes
+                        .iter()
+                        .enumerate()
+                        .fold(0, |v, (i, b)| v | u64::from(*b) << (8 * i)),
+                };
+            }
+        }
         let mut v = 0u64;
         if same_page {
             for i in 0..u64::from(size) {
@@ -1433,8 +1455,15 @@ impl Cpu {
             let _ = std::io::stderr().flush();
         }
         let last = addr.wrapping_add(u64::from(size).saturating_sub(1));
+        // Ordinary RAM, all of the access inside it: one store, not a byte loop.
+        if (addr >> 12) == (last >> 12) && pa < VIRTIO_BLK_BASE {
+            let at = pa as usize;
+            if let Some(bytes) = self.ram.get_mut(at..at + size as usize) {
+                bytes.copy_from_slice(&val.to_le_bytes()[..size as usize]);
+                return;
+            }
+        }
         if (addr >> 12) == (last >> 12) {
-            // Same-page store: contiguous physical bytes, one translation (above).
             for i in 0..u64::from(size) {
                 if let Some(b) = self.ram.get_mut((pa + i) as usize) {
                     *b = (val >> (8 * i)) as u8;
@@ -1571,7 +1600,8 @@ impl Cpu {
 
     /// Run up to `max_steps` instructions; returns why it stopped.
     pub fn run(&mut self, max_steps: u64) -> Halt {
-        for i in 0..max_steps {
+        let mut i = 0u64;
+        while i < max_steps {
             #[cfg(feature = "cc44-trace")]
             if i & 0x3ff_ffff == 0 {
                 use std::io::Write as _;
@@ -1625,6 +1655,8 @@ impl Cpu {
                     sys.raise_irq(4);
                 }
             }
+            // Whether this step looked for an interrupt: after `STI` it does not.
+            let looked = !self.sti_shadow;
             if self.sti_shadow {
                 self.sti_shadow = false;
             } else {
@@ -1657,10 +1689,24 @@ impl Cpu {
                     self.r[RSP],
                 );
             }
-            match self.step_fast() {
-                Ok(()) => self.insns = self.insns.wrapping_add(1),
+            let quiet = match self.step_fast() {
+                Ok(quiet) => {
+                    self.insns = self.insns.wrapping_add(1);
+                    quiet
+                }
                 Err(h) => return h,
-            }
+            };
+            // After a quiet instruction that followed an interrupt check, nothing
+            // the checks above look at has changed: the stretch of quiet
+            // instructions that follows runs without them.
+            let stretch = if quiet && looked {
+                match self.run_quiet(i + 1, max_steps) {
+                    Ok(n) => n,
+                    Err(h) => return h,
+                }
+            } else {
+                0
+            };
             #[cfg(feature = "cc44-trace")]
             if self.rip < 0x1000 && prev_rip >= 0x1000 {
                 use std::io::Write as _;
@@ -1692,8 +1738,44 @@ impl Cpu {
                 );
                 panic!("[cc44-trace] control transferred to low memory (rip<0x1000)");
             }
+            i += 1 + stretch;
         }
         Halt::OutOfBudget
+    }
+
+    /// Run quiet instructions from step `i` until one is not quiet or one of
+    /// the per-step checks of [`Cpu::run`] would have something to do; returns
+    /// how many it ran.
+    ///
+    /// [`Cpu::run`] does five things before every instruction: pumps the
+    /// network every 1024th step, advances the clocks, raises the serial port's
+    /// interrupts, and looks for an interrupt to deliver. A quiet instruction is
+    /// one the fast path ran that touched no device and raised nothing, so after
+    /// it the interrupt controllers, the serial port and `IF` are as they were.
+    /// Then only the clocks still have work, and only every sixteenth step. This
+    /// advances the clocks, and stops before any step where one of the other four
+    /// would act, leaving that step to `run`.
+    fn run_quiet(&mut self, mut i: u64, max_steps: u64) -> Result<u64, Halt> {
+        let from = i;
+        while i < max_steps {
+            let Some(sys) = self.sys.as_mut() else { break };
+            if sys.tdiv.wrapping_add(1) % TICK_DIV == 0
+                || (i & 0x3ff == 0 && sys.virtionet.is_some())
+                || (sys.uart.ier & 0x02 != 0 && !sys.uart.thre_pending)
+                || (sys.uart.ier & 0x01 != 0 && sys.uart.in_cursor < sys.uart.input.len())
+            {
+                break;
+            }
+            sys.tsc = sys.tsc.wrapping_add(TSC_PER_STEP);
+            sys.tdiv = sys.tdiv.wrapping_add(1);
+            let quiet = self.step_fast()?;
+            self.insns = self.insns.wrapping_add(1);
+            i += 1;
+            if !quiet {
+                break;
+            }
+        }
+        Ok(i - from)
     }
 
     // ── ModRM / effective-address decode ──────────────────────────────────────
@@ -2273,6 +2355,7 @@ impl Cpu {
     /// Read a local-APIC register at byte offset `off` (the MMIO window at
     /// [`LAPIC_BASE`]). Only the registers a UP boot reads are modelled.
     fn lapic_read(&mut self, off: u32) -> u32 {
+        self.noisy = true;
         let l = &self.sys().lapic;
         match off {
             0x020 => 0,               // APIC ID (CPU 0)
@@ -2300,6 +2383,7 @@ impl Cpu {
     /// IOREGSEL (`+0x00`) / IOWIN (`+0x10`) — the I/O APIC's indirect register
     /// window (see [`Ioapic`]).
     fn ioapic_read(&mut self, off: u32) -> u32 {
+        self.noisy = true;
         match off {
             0x00 => self.sys().ioapic.ioregsel,
             0x10 => self.sys().ioapic.read(),
@@ -2307,6 +2391,7 @@ impl Cpu {
         }
     }
     fn ioapic_write(&mut self, off: u32, val: u32) {
+        self.noisy = true;
         match off {
             0x00 => self.sys_mut().ioapic.ioregsel = val & 0xff,
             0x10 => self.sys_mut().ioapic.write(val),
@@ -2315,6 +2400,7 @@ impl Cpu {
     }
 
     fn lapic_write(&mut self, off: u32, val: u32) {
+        self.noisy = true;
         // EOI must reach the I/O APIC (Remote IRR), so it can't borrow only `lapic`.
         if off == 0x0b0 {
             self.sys_mut().lapic_eoi();
@@ -2357,6 +2443,7 @@ impl Cpu {
     /// guest-physical `pa` — the x86-64 transport's side of the *same* devbus the
     /// RISC-V and AArch64 cores drive (Law L4; only the MMIO window differs).
     fn mmio_read(&mut self, pa: u64, _width: usize) -> u64 {
+        self.noisy = true;
         if (VIRTIO_BLK_BASE..VIRTIO_BLK_END).contains(&pa) {
             return super::devbus::blk_mmio_read(self.sys().virtio.as_ref(), pa - VIRTIO_BLK_BASE);
         }
@@ -2379,6 +2466,7 @@ impl Cpu {
     /// device-level witness drains the used ring directly (the same way the
     /// AArch64 witness reads the device's reply without taking the SPI).
     fn mmio_write(&mut self, pa: u64, _width: usize, value: u64) {
+        self.noisy = true;
         if (VIRTIO_BLK_BASE..VIRTIO_BLK_END).contains(&pa) {
             self.virtio_blk_write(pa - VIRTIO_BLK_BASE, value as u32);
         } else if (VIRTIO_9P_BASE..VIRTIO_9P_END).contains(&pa) {
@@ -6218,18 +6306,40 @@ const M_ABS: u8 = 2;
 /// No register in this position.
 const NONE: u8 = 0xff;
 
-/// One decoded instruction.
+/// Which of sixteen bytes belong to an instruction of each length.
+const KEEP: [[u64; 2]; 17] = {
+    let mut t = [[0u64; 2]; 17];
+    let mut n = 0;
+    while n <= 16 {
+        t[n][0] = if n >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * n)) - 1
+        };
+        t[n][1] = if n >= 16 {
+            u64::MAX
+        } else if n > 8 {
+            (1u64 << (8 * (n - 8))) - 1
+        } else {
+            0
+        };
+        n += 1;
+    }
+    t
+};
+
+/// One decoded instruction: one cache line, so a lookup touches one.
 #[derive(Clone, Copy)]
+#[repr(C, align(64))]
 struct Fast {
     /// The address it was decoded at; `u64::MAX` in an empty slot.
     tag: u64,
-    /// Its bytes, and which of sixteen bytes belong to it.
+    /// Its bytes; [`KEEP`] says which of the sixteen are its own.
     raw: [u64; 2],
-    keep: [u64; 2],
     /// A branch target, or a RIP-relative operand's address.
     target: u64,
-    disp: i64,
     imm: u64,
+    disp: i32,
     len: u8,
     kind: u8,
     /// Operand size in bytes.
@@ -6253,10 +6363,9 @@ impl Fast {
     const EMPTY: Fast = Fast {
         tag: u64::MAX,
         raw: [0; 2],
-        keep: [0; 2],
         target: 0,
-        disp: 0,
         imm: 0,
+        disp: 0,
         len: 0,
         kind: K_SLOW,
         size: 0,
@@ -6283,24 +6392,10 @@ impl Fast {
             // so the whole window is kept: any change sends it back to decode.
             f.len = 16;
         }
-        let n = u32::from(f.len);
-        f.keep = [
-            if n >= 8 {
-                u64::MAX
-            } else {
-                (1u64 << (8 * n)) - 1
-            },
-            if n >= 16 {
-                u64::MAX
-            } else if n > 8 {
-                (1u64 << (8 * (n - 8))) - 1
-            } else {
-                0
-            },
-        ];
+        let keep = KEEP[f.len as usize];
         f.raw = [
-            u64::from_le_bytes(b[..8].try_into().unwrap()) & f.keep[0],
-            u64::from_le_bytes(b[8..].try_into().unwrap()) & f.keep[1],
+            u64::from_le_bytes(b[..8].try_into().unwrap()) & keep[0],
+            u64::from_le_bytes(b[8..].try_into().unwrap()) & keep[1],
         ];
         f
     }
@@ -6387,25 +6482,25 @@ impl Fast {
                 }
                 if sib & 7 == 5 && md == 0 {
                     f.rm = NONE;
-                    f.disp = i64::from(take(at, 4)? as i32);
+                    f.disp = take(at, 4)? as i32;
                     at += 4;
                 } else {
                     f.rm = (sib & 7) | rex_b;
                 }
             } else if rm_field == 5 && md == 0 {
                 f.mode = M_ABS;
-                f.disp = i64::from(take(at, 4)? as i32);
+                f.disp = take(at, 4)? as i32;
                 return Some((at + 4, true));
             } else {
                 f.rm = rm_field | rex_b;
             }
             match md {
                 1 => {
-                    f.disp = f.disp.wrapping_add(i64::from(take(at, 1)? as i8));
+                    f.disp = f.disp.wrapping_add(i32::from(take(at, 1)? as i8));
                     at += 1;
                 }
                 2 => {
-                    f.disp = f.disp.wrapping_add(i64::from(take(at, 4)? as i32));
+                    f.disp = f.disp.wrapping_add(take(at, 4)? as i32);
                     at += 4;
                 }
                 _ => {}
@@ -6650,7 +6745,9 @@ impl Fast {
             return;
         }
         if riprel {
-            f.target = rip.wrapping_add(end as u64).wrapping_add(f.disp as u64);
+            f.target = rip
+                .wrapping_add(end as u64)
+                .wrapping_add(f.disp as i64 as u64);
         }
         f.len = end as u8;
         f.kind = kind;
@@ -6666,23 +6763,48 @@ impl Cpu {
 
     /// One instruction, by the fast path when its record is in the cache and
     /// still matches the bytes in memory; by [`Cpu::step`] otherwise.
-    fn step_fast(&mut self) -> Result<(), Halt> {
+    ///
+    /// `Ok(true)` says the instruction was a quiet one: it took the fast path,
+    /// touched no device and raised nothing. [`Cpu::run`] uses that to know
+    /// nothing an interrupt check looks at can have changed.
+    fn step_fast(&mut self) -> Result<bool, Halt> {
         if !self.fast {
-            return self.step();
+            return self.step().map(|()| false);
         }
+        self.noisy = false;
         let start = self.rip;
-        // The translation `step` makes for its first byte, with whatever it
-        // fills or faults: the fast path leaves the TLB as `step` would.
         let user = self.cpl == 3;
-        let p = self.translate_fetch(start, user) as usize;
+        let page = start & !0xfff;
+        let paging = self.paging();
+        // The translation `step` makes for its first byte. A TLB hit that
+        // permits the fetch changes nothing, so it is answered here; anything
+        // else — a miss to fill, a fault to latch — goes through the one
+        // translator, and the TLB is left as `step` would leave it.
+        let mut p = usize::MAX;
+        if paging && self.fault.is_none() {
+            let pcid = self.active_pcid();
+            let t = &self.tlb[(page >> 12) as usize & (TLB_SETS - 1)];
+            if t.valid
+                && t.tag == page
+                && t.gen == self.tlb_gen
+                && t.pcid as usize == pcid
+                && t.pgen == self.pcid_gen[pcid]
+                && !(user && !t.user_ok)
+                && !(t.no_exec && self.efer & EFER_NXE != 0)
+            {
+                p = (t.frame | (start & 0xfff)) as usize;
+            }
+        }
+        if p == usize::MAX {
+            p = self.translate_fetch(start, user) as usize;
+        }
         if self.fault.is_some() || start & 0xfff > 0xff0 || p + 16 > self.ram.len() {
             // A fault, an instruction that may cross its page, or code outside
             // RAM: `step` does those.
-            return self.step();
+            return self.step().map(|()| false);
         }
         // The code-page cache, refreshed as `fetch_u8` refreshes it.
-        if self.paging() {
-            let page = start & !0xfff;
+        if paging {
             let pcid = self.active_pcid();
             if !(self.ifetch_gen == self.tlb_gen
                 && self.ifetch_tag == page
@@ -6704,12 +6826,13 @@ impl Cpu {
         }
         let slot = ((start ^ (start >> 14)) as usize) & (FAST_SLOTS - 1);
         let mut e = self.fast_cache[slot];
-        if !(e.tag == start && w0 & e.keep[0] == e.raw[0] && w1 & e.keep[1] == e.raw[1]) {
+        let keep = KEEP[e.len as usize];
+        if !(e.tag == start && w0 & keep[0] == e.raw[0] && w1 & keep[1] == e.raw[1]) {
             e = Fast::decode(start, bytes);
             self.fast_cache[slot] = e;
         }
         if e.kind == K_SLOW {
-            return self.step();
+            return self.step().map(|()| false);
         }
 
         // What `step` leaves set, and what its helpers read.
@@ -6743,7 +6866,7 @@ impl Cpu {
                 };
                 Rm::Mem(
                     base.wrapping_add(index)
-                        .wrapping_add(e.disp as u64)
+                        .wrapping_add(e.disp as i64 as u64)
                         .wrapping_add(self.seg_base()),
                 )
             }
@@ -6854,8 +6977,9 @@ impl Cpu {
             self.rip = start;
             self.cr2 = pf.addr;
             self.raise_exception(VEC_PAGE_FAULT, pf.error, true);
+            return Ok(false);
         }
-        Ok(())
+        Ok(!self.noisy)
     }
 }
 
