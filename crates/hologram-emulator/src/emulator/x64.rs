@@ -3478,13 +3478,19 @@ impl Cpu {
                         self.r[RAX] = tsc & 0xffff_ffff;
                         self.r[RDX] = tsc >> 32;
                     }
-                    0x09 | 0x0d | 0x0e | 0x18..=0x1f | 0x77 | 0xae => {
-                        // WBINVD/PREFETCHW/FEMMS/NOP(prefetch/hint)/EMMS/fences+fxsave
-                        // — no architectural effect the integer boot path observes.
+                    0x09 | 0x0d | 0x0e | 0x18..=0x1f | 0x77 => {
+                        // WBINVD/PREFETCHW/FEMMS/NOP(prefetch/hint)/EMMS — no
+                        // architectural effect the integer boot path observes.
                         // 0x0d (PREFETCHW — the kernel patches SLUB's prefetcht0 to it
                         // for the write-prefetch of the freelist) and 0x18..0x1f take a
-                        // ModRM; 0xae usually does too.
-                        if matches!(op2, 0x0d | 0x18..=0x1f | 0xae) {
+                        // ModRM.
+                        //
+                        // 0F AE is NOT here. It was, as a no-op, which hid the real
+                        // FXSAVE/FXRSTOR below: the kernel's context switch then saved
+                        // and restored nothing, and one task's XMM registers were
+                        // another's ("malloc(): unsorted double linked list corrupted",
+                        // at whatever moment a preemption fell inside SSE code).
+                        if matches!(op2, 0x0d | 0x18..=0x1f) {
                             let _ = self.modrm(rex);
                         }
                     }
@@ -7050,6 +7056,29 @@ mod tests {
         bytes[n - 16..n - 8].copy_from_slice(&(1u64 << 46).to_le_bytes());
         bytes[n - 8..].copy_from_slice(&(1u64 << 30).to_le_bytes());
         assert!(Cpu::restore(&bytes).is_err());
+    }
+
+    /// FXSAVE writes the XMM registers to its save area and FXRSTOR reads them
+    /// back (SDM Vol 2). A kernel that sees FXSR in CPUID saves and restores every
+    /// task's SSE state with them at a context switch. The core decoded 0F AE as
+    /// a no-op, so nothing was saved: one task's XMM registers became another's,
+    /// and a guest's heap was corrupted at whatever moment a preemption fell.
+    #[test]
+    fn fxsave_and_fxrstor_carry_the_xmm_registers() {
+        let code = [
+            0x48, 0xc7, 0xc0, 0x05, 0, 0, 0, // mov rax, 5
+            0x66, 0x48, 0x0f, 0x6e, 0xc0, // movq xmm0, rax
+            0x0f, 0xae, 0x04, 0x25, 0x00, 0x08, 0, 0, // fxsave [0x800]
+            0x66, 0x0f, 0xef, 0xc0, // pxor xmm0, xmm0
+            0x0f, 0xae, 0x0c, 0x25, 0x00, 0x08, 0, 0, // fxrstor [0x800]
+            0x66, 0x48, 0x0f, 0x7e, 0xc3, // movq rbx, xmm0
+            0x0f, 0xae, 0xe8, // lfence (the register form is still a fence)
+            0xf4,
+        ];
+        let cpu = run(&code);
+        assert_eq!(cpu.rd_phys(0x800 + 160, 8), 5, "XMM0 is in the save area");
+        assert_eq!(cpu.rd_phys(0x800 + 24, 4), 0x1f80, "and MXCSR");
+        assert_eq!(cpu.reg(3), 5, "FXRSTOR brought XMM0 back");
     }
 
     /// SDM Vol 2, STI: when `STI` sets `IF`, interrupts stay held until after the
