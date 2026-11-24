@@ -380,6 +380,80 @@ fn the_fast_path_boots_an_amd64_devcontainer_exactly_as_step_does() {
     );
 }
 
+/// The compiler tier is an optimisation and nothing more: a real amd64
+/// devcontainer booted with compiled blocks ends exactly where one booted
+/// without them ends. Blocks run across timer count-downs and are handed
+/// memory through their own narrow path, so the clocks, the interrupts taken
+/// and all of guest RAM are compared as well as the registers.
+///
+/// The blocks run here in a WebAssembly interpreter, which is slower than the
+/// interpreter they replace: this checks them, it does not time them.
+#[cfg(feature = "jit-wasmi")]
+#[test]
+#[ignore = "boots a real amd64 devcontainer twice, with and without compiled blocks (~release)"]
+fn compiled_blocks_boot_an_amd64_devcontainer_exactly_as_the_interpreter_does() {
+    const RAM: usize = 512 * 1024 * 1024;
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = |blocks: bool| {
+        let mut cpu = Cpu::boot_linux_disk(RAM, &kernel, assemble_cc45_rootfs(), CC45_CMDLINE);
+        if blocks {
+            cpu.set_block_host(Some(
+                Box::new(holospaces::emulator::x64::WasmiBlocks::new()),
+            ));
+        }
+        let started = std::time::Instant::now();
+        let halt = cpu.run(40_000_000_000);
+        eprintln!(
+            "compiled blocks {}: {} instructions, {} of them in blocks, {:.1} s",
+            if blocks { "on" } else { "off" },
+            cpu.insns(),
+            cpu.block_insns(),
+            started.elapsed().as_secs_f64()
+        );
+        (cpu, halt)
+    };
+    let (plain, plain_halt) = boot(false);
+    let (jit, jit_halt) = boot(true);
+
+    assert_eq!(plain_halt, Halt::Halted, "the guest powered off");
+    assert_eq!(jit_halt, plain_halt);
+    assert!(
+        jit.block_insns() * 4 > jit.insns(),
+        "blocks ran a real share of the boot"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(jit.console()),
+        String::from_utf8_lossy(plain.console()),
+        "the same console"
+    );
+    assert_eq!(
+        jit.insns(),
+        plain.insns(),
+        "the same number of instructions"
+    );
+    assert_eq!(jit.rip(), plain.rip());
+    assert_eq!(jit.rflags(), plain.rflags());
+    for n in 0..16 {
+        assert_eq!(jit.reg(n), plain.reg(n), "register {n}");
+    }
+    assert_eq!(
+        jit.mmu_stats(),
+        plain.mmu_stats(),
+        "the same faults and TLB fills"
+    );
+    for vector in 0..=255u8 {
+        assert_eq!(
+            jit.int_count(vector),
+            plain.int_count(vector),
+            "interrupts on vector {vector}"
+        );
+    }
+    assert!(
+        jit.vv_ram_read(0, RAM) == plain.vv_ram_read(0, RAM),
+        "the same guest RAM, byte for byte"
+    );
+}
+
 #[test]
 #[ignore = "boots a real amd64 devcontainer paged from a κ-store (~release) — CC-45 vv suite"]
 fn an_amd64_devcontainer_boots_paged_from_a_kappa_store() {

@@ -1,40 +1,81 @@
-//! **The x86-64 compiler tier, first part: straight-line register code.**
+//! **The x86-64 compiler tier.**
 //!
 //! The interpreter, even with its decode-once fast path, does bookkeeping for
 //! every guest instruction. This turns a run of guest instructions into one
 //! WebAssembly function, so the host's own compiler makes machine code of it.
 //!
 //! It compiles from the fast path's decoded records ([`Fast`]), not from bytes,
-//! so there is one decoder. A compiled block does what the interpreter does for
-//! the same instructions, and is held to that: the tests run each generated
-//! function in a WebAssembly interpreter beside the x86-64 interpreter and
-//! compare every register and flag.
+//! so there is one decoder. A compiled block does what [`Cpu::step_fast`] does
+//! for the same instructions, and is held to that: the tests run generated
+//! programs with and without it and compare the whole machine.
 //!
 //! **What a block is.** A function `(state: i32) -> i32` over a memory it
-//! imports as `env.memory`. `state` points at the processor's registers in that
-//! memory, laid out as [`Cpu`] lays them out: sixteen 64-bit general registers,
-//! then `rip`, then `rflags`. It returns how many guest instructions it ran.
+//! imports as `env.memory`. `state` points at a [`Cpu`]; the block reads and
+//! writes its sixteen general registers, `rip`, `rflags` and one scratch word,
+//! wherever in the struct the Rust compiler put them. (Fixing the struct's
+//! layout instead was tried, and halved the interpreter's speed.)
+//! It returns how many guest instructions it ran.
+//!
+//! **Memory.** A block reads and writes guest memory through two imports,
+//! `env.rd` and `env.wr`, which answer only the plain case: a translation the
+//! TLB already holds and permits, landing in ordinary RAM inside one page. For
+//! anything else — a TLB miss, a fault, a device — they refuse and change
+//! nothing, and the block stops *before* that instruction, with the registers,
+//! flags and `rip` as they stood. The interpreter then runs it. So a block never
+//! faults, never fills the TLB and never touches a device: it only ever runs
+//! what the run loop calls quiet instructions.
 //!
 //! **Flags.** Most flag results are overwritten before anything reads them. A
 //! block keeps the operands and result of the last flag-setting instruction and
-//! works the flags out once, at its end, as [`Cpu::flags_arith`] and
-//! [`Cpu::flags_logic`] do. One case needs care: a logic instruction leaves AF
-//! alone, so an arithmetic instruction followed by a logic one has its flags
-//! worked out before the logic one replaces it.
+//! works the flags out when something needs them: a conditional jump, or the
+//! block's end. A logic instruction leaves AF alone, so an arithmetic
+//! instruction followed by a logic one has its flags worked out first.
 //!
-//! **What this part covers.** Register-to-register and immediate forms, at 32
-//! and 64 bits, of `MOV`, `ADD`, `OR`, `AND`, `SUB`, `XOR`, `CMP`, `TEST`, the
-//! zero and sign extensions and `NOP`, and `LEA`. No memory operands, no
-//! branches, no `ADC`/`SBB`, no 8- or 16-bit destinations: a block ends before
-//! the first instruction it does not cover. Nothing runs these blocks yet
-//! outside the tests; wiring them into [`Cpu::run`] is the next part.
+//! **What is covered.** `MOV`, `ADD`, `OR`, `AND`, `SUB`, `XOR`, `CMP`, `TEST`,
+//! the zero and sign extensions, `LEA`, `PUSH`, `POP`, `NOP`, and as a block's
+//! last instruction `Jcc`, `JMP`, `CALL` and `RET`. Not covered: `ADC`/`SBB`,
+//! the high-byte registers, and `FS`/`GS` operands; a block ends before the
+//! first instruction it does not cover.
+//!
+//! **Who runs a block.** Something that can instantiate WebAssembly: a
+//! [`BlockHost`]. In a browser that is the page. Here, for the tests, it is a
+//! WebAssembly interpreter ([`wasmi_host`]), which is slower than the x86-64
+//! interpreter it stands in for: it proves the blocks right, not fast.
 
 use super::*;
 
-/// Byte offsets into the state a block is handed. They are [`Cpu`]'s own, and
-/// [`tests::the_state_a_block_reads_is_where_the_cpu_keeps_it`] holds them to it.
-pub(super) const STATE_RIP: u32 = 128;
-pub(super) const STATE_RFLAGS: u32 = 136;
+/// Byte offsets into the state a block is handed: where [`Cpu`] keeps each.
+const STATE_R: u32 = core::mem::offset_of!(Cpu, r) as u32;
+const STATE_RIP: u32 = core::mem::offset_of!(Cpu, rip) as u32;
+const STATE_RFLAGS: u32 = core::mem::offset_of!(Cpu, rflags) as u32;
+/// Where `env.rd` leaves the value it read.
+const STATE_VAL: u32 = core::mem::offset_of!(Cpu, jit_val) as u32;
+/// How many bytes from `state` a block may reach into.
+pub const BLOCK_STATE_BYTES: usize = core::mem::size_of::<Cpu>();
+/// How many 64-bit words of them it reads or writes.
+pub const BLOCK_STATE_WORDS: usize = 19;
+
+/// The most instructions, and bytes of them, in one block.
+const MAX_INSNS: usize = 32;
+const MAX_SPAN: usize = 96;
+/// Blocks remembered; a power of two.
+const SLOTS: usize = 1 << 12;
+/// How many times an address is reached before it is compiled.
+const HOT: u32 = 16;
+const NO_BLOCK: u32 = u32::MAX;
+/// A heat that says compiling was tried here and gave nothing.
+const REFUSED: u32 = u32::MAX;
+
+/// What runs compiled blocks.
+pub trait BlockHost {
+    /// Make a block (a WebAssembly module exporting `block`) runnable. The
+    /// number it returns names it to [`BlockHost::run`].
+    fn install(&mut self, module: &[u8]) -> Option<u32>;
+    /// Run a block over `cpu`: its registers, `rip` and `rflags` are the
+    /// block's state, and its `env.rd` / `env.wr` are [`Cpu::block_read`] and
+    /// [`Cpu::block_write`]. Returns what the block returns.
+    fn run(&mut self, block: u32, cpu: &mut Cpu) -> u32;
+}
 
 /// A compiled run of guest instructions.
 pub(super) struct Block {
@@ -42,8 +83,36 @@ pub(super) struct Block {
     pub bytes: Vec<u8>,
     /// How many guest instructions it runs.
     pub count: u32,
-    /// The address of the instruction after them.
-    pub end: u64,
+    /// How many bytes of guest code they are.
+    pub span: u32,
+    /// Which of them had a REX prefix, lowest bit first.
+    pub rex: u32,
+}
+
+/// A remembered address: how often it was reached, and its block once it has one.
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    tag: u64,
+    heat: u32,
+    block: u32,
+    rex: u32,
+    count: u8,
+    span: u8,
+    /// The guest code the block was compiled from. It is compared with memory
+    /// before every run, so a block cannot run code that has changed.
+    bytes: [u8; MAX_SPAN],
+}
+
+impl Slot {
+    const EMPTY: Slot = Slot {
+        tag: u64::MAX,
+        heat: 0,
+        block: NO_BLOCK,
+        rex: 0,
+        count: 0,
+        span: 0,
+        bytes: [0; MAX_SPAN],
+    };
 }
 
 // The locals of a block's function. 0 is its parameter.
@@ -54,6 +123,11 @@ const L_R: u32 = 3;
 const L_FA: u32 = 4;
 const L_FB: u32 = 5;
 const L_FR: u32 = 6;
+const L_ADDR: u32 = 7;
+
+// The functions a block imports, by index.
+const F_RD: u32 = 0;
+const F_WR: u32 = 1;
 
 /// The flag-setting instruction a block has yet to account for.
 #[derive(Clone, Copy, PartialEq)]
@@ -62,6 +136,16 @@ enum Pending {
     Logic(u8),
     Add(u8),
     Sub(u8),
+}
+
+/// Where in a block the emitter is: what a stop here must put back.
+#[derive(Clone, Copy)]
+struct Here {
+    pending: Pending,
+    /// The address of the instruction being emitted.
+    at: u64,
+    /// How many instructions the block has run before it.
+    done: u32,
 }
 
 /// A function body under construction.
@@ -107,6 +191,10 @@ impl Code {
         self.op(0x42);
         self.sleb(v as i64);
     }
+    fn const32(&mut self, v: u32) {
+        self.op(0x41);
+        self.sleb(i64::from(v as i32));
+    }
     /// `i64.load` / `i64.store` at `state + offset`.
     fn load64(&mut self, offset: u32) {
         self.op(0x29);
@@ -130,6 +218,9 @@ impl Code {
     fn add(&mut self) {
         self.op(0x7c);
     }
+    fn sub(&mut self) {
+        self.op(0x7d);
+    }
     fn shl(&mut self) {
         self.op(0x86);
     }
@@ -147,15 +238,25 @@ impl Code {
     /// Push general register `n`, its low `size` bytes.
     fn reg(&mut self, n: u8, size: u8) {
         self.get(L_STATE);
-        self.load64(u32::from(n) * 8);
+        self.load64(STATE_R + u32::from(n) * 8);
         self.mask(size);
     }
-    /// Store local `from` in general register `n`, whole: a 32-bit result has
-    /// been masked already, and writing it clears the upper half.
-    fn set_reg(&mut self, n: u8, from: u32) {
+    /// Store local `from`, already cut to `size` bytes, in general register `n`
+    /// as [`Cpu::store_rm`] does: a 32-bit write clears the upper half, an 8- or
+    /// 16-bit write leaves the rest of the register.
+    fn set_reg(&mut self, n: u8, size: u8, from: u32) {
         self.get(L_STATE);
-        self.get(from);
-        self.store64(u32::from(n) * 8);
+        if size >= 4 {
+            self.get(from);
+        } else {
+            self.get(L_STATE);
+            self.load64(STATE_R + u32::from(n) * 8);
+            self.const64(!Cpu::mask(size));
+            self.and();
+            self.get(from);
+            self.or();
+        }
+        self.store64(STATE_R + u32::from(n) * 8);
     }
 
     /// Work out the flags of the pending instruction into `rflags`, as
@@ -245,184 +346,378 @@ impl Code {
         }
         self.store64(STATE_RFLAGS);
     }
-}
 
-/// Whether a register operand of `size` bytes is a whole register this part
-/// handles: 32 or 64 bits.
-fn wide(size: u8) -> bool {
-    size == 4 || size == 8
-}
-
-/// Emit one instruction. `false` when this part does not cover it; nothing has
-/// been emitted then.
-fn emit(c: &mut Code, pending: &mut Pending, e: &Fast) -> bool {
-    let size = e.size;
-    // An ALU operation on locals `a` and `b`, leaving the result in `r` and
-    // the instruction pending for its flags.
-    let alu = |c: &mut Code, pending: &mut Pending, sub: u8, size: u8| {
-        let next = match sub {
+    /// With the answer of `env.rd` or `env.wr` on the stack: if it refused,
+    /// leave the block before this instruction.
+    fn stop_unless(&mut self, here: Here) {
+        self.op(0x45); // i32.eqz
+        self.op(0x04); // if
+        self.op(0x40);
+        self.flags(here.pending);
+        self.get(L_STATE);
+        self.const64(here.at);
+        self.store64(STATE_RIP);
+        self.const32(here.done);
+        self.op(0x0f); // return
+        self.op(0x0b); // end
+    }
+    /// Push `size` bytes of guest memory at the address in `L_ADDR`.
+    fn read(&mut self, size: u8, here: Here) {
+        self.get(L_STATE);
+        self.get(L_ADDR);
+        self.const32(u32::from(size));
+        self.op(0x10);
+        self.uleb(u64::from(F_RD));
+        self.stop_unless(here);
+        self.get(L_STATE);
+        self.load64(STATE_VAL);
+    }
+    /// Write the low `size` bytes of local `from` at the address in `L_ADDR`.
+    fn write(&mut self, size: u8, from: u32, here: Here) {
+        self.get(L_STATE);
+        self.get(L_ADDR);
+        self.get(from);
+        self.const32(u32::from(size));
+        self.op(0x10);
+        self.uleb(u64::from(F_WR));
+        self.stop_unless(here);
+    }
+    /// Put the address of a memory operand in `L_ADDR`.
+    fn address(&mut self, e: &Fast) {
+        if e.mode == M_ABS {
+            self.const64(e.target);
+        } else {
+            self.const64(e.disp as i64 as u64);
+            if e.rm != NONE {
+                self.reg(e.rm, 8);
+                self.add();
+            }
+            if e.index != NONE {
+                self.reg(e.index, 8);
+                self.const64(u64::from(e.scale));
+                self.shl();
+                self.add();
+            }
+        }
+        self.set(L_ADDR);
+    }
+    /// Push the r/m operand, `size` bytes of it. A memory operand leaves its
+    /// address in `L_ADDR`.
+    fn load_rm(&mut self, e: &Fast, size: u8, here: Here) {
+        if e.mode == M_REG {
+            self.reg(e.rm, size);
+        } else {
+            self.address(e);
+            self.read(size, here);
+        }
+    }
+    /// Store local `from` in the r/m operand. A memory operand's address is
+    /// already in `L_ADDR`.
+    fn store_rm(&mut self, e: &Fast, size: u8, from: u32, here: Here) {
+        if e.mode == M_REG {
+            self.set_reg(e.rm, size, from);
+        } else {
+            self.write(size, from, here);
+        }
+    }
+    /// From operands in `L_A` and `L_B`, leave an ALU result in `L_R`.
+    fn alu(&mut self, sub: u8, size: u8, pending: Pending) {
+        // A logic instruction leaves AF as the arithmetic one before it set it.
+        if !matches!(sub, 0 | 5 | 7) && matches!(pending, Pending::Add(_) | Pending::Sub(_)) {
+            self.flags(pending);
+        }
+        self.get(L_A);
+        self.get(L_B);
+        match sub {
+            0 => self.add(),
+            1 => self.or(),
+            4 => self.and(),
+            5 | 7 => self.sub(),
+            _ => self.xor(),
+        }
+        self.mask(size);
+        self.set(L_R);
+    }
+    /// The instruction whose result is in `L_R` is done: its flags are pending.
+    fn alu_done(&mut self, sub: u8, size: u8) -> Pending {
+        for (from, to) in [(L_A, L_FA), (L_B, L_FB), (L_R, L_FR)] {
+            self.get(from);
+            self.set(to);
+        }
+        match sub {
             0 => Pending::Add(size),
             5 | 7 => Pending::Sub(size),
             _ => Pending::Logic(size),
+        }
+    }
+    /// Push whether condition `cc` holds, as [`Cpu::cond`] reads it from `rflags`.
+    fn cond(&mut self, cc: u8) {
+        let bit = |c: &mut Code, n: u64| {
+            c.get(L_A);
+            c.const64(n);
+            c.shr_u();
         };
-        // A logic instruction leaves AF as the arithmetic one before it set it.
-        if matches!(next, Pending::Logic(_))
-            && matches!(*pending, Pending::Add(_) | Pending::Sub(_))
-        {
-            c.flags(*pending);
+        self.get(L_STATE);
+        self.load64(STATE_RFLAGS);
+        self.set(L_A);
+        match cc >> 1 {
+            0 => bit(self, 11),
+            1 => bit(self, 0),
+            2 => bit(self, 6),
+            3 => {
+                bit(self, 0);
+                bit(self, 6);
+                self.or();
+            }
+            4 => bit(self, 7),
+            5 => bit(self, 2),
+            n => {
+                bit(self, 7);
+                bit(self, 11);
+                self.xor();
+                if n == 7 {
+                    bit(self, 6);
+                    self.or();
+                }
+            }
         }
-        c.get(L_A);
-        c.get(L_B);
-        match sub {
-            0 => c.add(),
-            1 => c.or(),
-            4 => c.and(),
-            5 | 7 => c.op(0x7d), // i64.sub
-            _ => c.xor(),
-        }
-        c.mask(size);
-        c.set(L_R);
-        for (from, to) in [(L_A, L_FA), (L_B, L_FB), (L_R, L_FR)] {
-            c.get(from);
-            c.set(to);
-        }
-        *pending = next;
-    };
-    let alu_op = |sub: u8| matches!(sub, 0 | 1 | 4 | 5 | 6 | 7);
+        self.const64(u64::from(cc & 1));
+        self.xor();
+        self.const64(1);
+        self.and();
+        self.op(0xa7); // i32.wrap_i64
+    }
+}
+
+/// Whether the instruction is one a block can hold.
+fn covers(e: &Fast) -> bool {
+    // AH, CH, DH or BH: a byte register 4..8 without REX.
+    let high = |n: u8, size: u8| size == 1 && !e.rex && (4..8).contains(&n);
+    let high_rm = |size: u8| e.mode == M_REG && high(e.rm, size);
+    let alu = matches!(e.sub, 0 | 1 | 4 | 5 | 6 | 7);
+    if e.seg != 0 {
+        return false;
+    }
     match e.kind {
-        K_NOP => {}
-        K_MOV_RM_R | K_MOV_R_RM if e.mode == M_REG && wide(size) => {
-            let (to, from) = if e.kind == K_MOV_RM_R {
-                (e.rm, e.reg)
-            } else {
-                (e.reg, e.rm)
-            };
-            c.reg(from, size);
-            c.set(L_R);
-            c.set_reg(to, L_R);
-        }
-        K_MOV_R_IMM if wide(size) => {
-            c.const64(e.imm & Cpu::mask(size));
-            c.set(L_R);
-            c.set_reg(e.reg, L_R);
-        }
-        K_MOV_RM_IMM if e.mode == M_REG && wide(size) => {
-            c.const64(e.imm & Cpu::mask(size));
-            c.set(L_R);
-            c.set_reg(e.rm, L_R);
-        }
-        K_ALU_RM_R | K_ALU_R_RM if e.mode == M_REG && wide(size) && alu_op(e.sub) => {
-            let (a, b) = if e.kind == K_ALU_RM_R {
-                (e.rm, e.reg)
-            } else {
-                (e.reg, e.rm)
-            };
-            c.reg(a, size);
-            c.set(L_A);
-            c.reg(b, size);
-            c.set(L_B);
-            alu(c, pending, e.sub, size);
-            if e.sub != 7 {
-                c.set_reg(a, L_R);
+        K_NOP | K_JCC | K_JMP | K_CALL | K_RET | K_PUSH | K_POP => true,
+        K_ALU_RM_R | K_ALU_R_RM => alu && !high(e.reg, e.size) && !high_rm(e.size),
+        K_ALU_RM_IMM => alu && !high_rm(e.size),
+        K_ALU_ACC_IMM => alu,
+        K_TEST_RM_R | K_MOV_RM_R | K_MOV_R_RM => !high(e.reg, e.size) && !high_rm(e.size),
+        K_MOV_R_IMM => !high(e.reg, e.size),
+        K_MOV_RM_IMM => !high_rm(e.size),
+        K_LEA => e.mode != M_REG,
+        K_MOVZX | K_MOVSX => !high_rm(e.sub),
+        K_MOVSXD => true,
+        _ => false,
+    }
+}
+
+/// Emit one covered instruction. `true` when it ends the block: it set `rip`.
+fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
+    let size = e.size;
+    let at = *here;
+    let next = e.tag.wrapping_add(u64::from(e.len));
+    match e.kind {
+        K_ALU_RM_R | K_ALU_R_RM | K_ALU_RM_IMM | K_ALU_ACC_IMM => {
+            match e.kind {
+                K_ALU_RM_R => {
+                    c.load_rm(e, size, at);
+                    c.set(L_A);
+                    c.reg(e.reg, size);
+                    c.set(L_B);
+                }
+                K_ALU_R_RM => {
+                    c.load_rm(e, size, at);
+                    c.set(L_B);
+                    c.reg(e.reg, size);
+                    c.set(L_A);
+                }
+                K_ALU_RM_IMM => {
+                    c.load_rm(e, size, at);
+                    c.set(L_A);
+                    c.const64(e.imm & Cpu::mask(size));
+                    c.set(L_B);
+                }
+                _ => {
+                    c.reg(RAX as u8, size);
+                    c.set(L_A);
+                    c.const64(e.imm & Cpu::mask(size));
+                    c.set(L_B);
+                }
             }
-        }
-        K_ALU_RM_IMM | K_ALU_ACC_IMM
-            if (e.kind == K_ALU_ACC_IMM || e.mode == M_REG) && wide(size) && alu_op(e.sub) =>
-        {
-            let a = if e.kind == K_ALU_ACC_IMM {
-                RAX as u8
-            } else {
-                e.rm
-            };
-            c.reg(a, size);
-            c.set(L_A);
-            c.const64(e.imm & Cpu::mask(size));
-            c.set(L_B);
-            alu(c, pending, e.sub, size);
+            c.alu(e.sub, size, at.pending);
             if e.sub != 7 {
-                c.set_reg(a, L_R);
+                match e.kind {
+                    K_ALU_RM_R | K_ALU_RM_IMM => c.store_rm(e, size, L_R, at),
+                    K_ALU_R_RM => c.set_reg(e.reg, size, L_R),
+                    _ => c.set_reg(RAX as u8, size, L_R),
+                }
             }
+            here.pending = c.alu_done(e.sub, size);
         }
-        K_TEST_RM_R if e.mode == M_REG && wide(size) => {
-            c.reg(e.rm, size);
+        K_TEST_RM_R => {
+            c.load_rm(e, size, at);
             c.set(L_A);
             c.reg(e.reg, size);
             c.set(L_B);
             // TEST is AND with the result thrown away.
-            alu(c, pending, 4, size);
+            c.alu(4, size, at.pending);
+            here.pending = c.alu_done(4, size);
         }
-        K_LEA if e.mode != M_REG && e.seg == 0 && wide(size) => {
-            if e.mode == M_ABS {
-                c.const64(e.target);
-            } else {
-                c.const64(e.disp as i64 as u64);
-                if e.rm != NONE {
-                    c.reg(e.rm, 8);
-                    c.add();
-                }
-                if e.index != NONE {
-                    c.reg(e.index, 8);
-                    c.const64(u64::from(e.scale));
-                    c.shl();
-                    c.add();
-                }
+        K_MOV_RM_R => {
+            c.reg(e.reg, size);
+            c.set(L_R);
+            if e.mode != M_REG {
+                c.address(e);
             }
+            c.store_rm(e, size, L_R, at);
+        }
+        K_MOV_R_RM => {
+            c.load_rm(e, size, at);
+            c.set(L_R);
+            c.set_reg(e.reg, size, L_R);
+        }
+        K_MOV_R_IMM => {
+            c.const64(e.imm & Cpu::mask(size));
+            c.set(L_R);
+            c.set_reg(e.reg, size, L_R);
+        }
+        K_MOV_RM_IMM => {
+            c.const64(e.imm & Cpu::mask(size));
+            c.set(L_R);
+            if e.mode != M_REG {
+                c.address(e);
+            }
+            c.store_rm(e, size, L_R, at);
+        }
+        K_LEA => {
+            c.address(e);
+            c.get(L_ADDR);
             c.mask(size);
             c.set(L_R);
-            c.set_reg(e.reg, L_R);
+            c.set_reg(e.reg, size, L_R);
         }
-        K_MOVZX | K_MOVSX | K_MOVSXD if e.mode == M_REG && wide(size) => {
+        K_MOVZX | K_MOVSX | K_MOVSXD => {
             let from = if e.kind == K_MOVSXD { 4 } else { e.sub };
-            // A byte source without REX may be AH, CH, DH or BH: not here.
-            if from == 1 && !e.rex && (4..8).contains(&e.rm) {
-                return false;
-            }
-            c.reg(e.rm, from);
+            c.load_rm(e, from, at);
             if e.kind != K_MOVZX {
                 c.op(match from {
                     1 => 0xc2, // i64.extend8_s
                     2 => 0xc3, // i64.extend16_s
                     _ => 0xc4, // i64.extend32_s
                 });
-                c.mask(size);
             }
+            c.mask(size);
             c.set(L_R);
-            c.set_reg(e.reg, L_R);
+            c.set_reg(e.reg, size, L_R);
         }
-        _ => return false,
+        K_PUSH => {
+            c.reg(e.reg, 8);
+            c.set(L_R);
+            c.reg(RSP as u8, 8);
+            c.const64(8);
+            c.sub();
+            c.set(L_ADDR);
+            c.write(8, L_R, at);
+            c.set_reg(RSP as u8, 8, L_ADDR);
+        }
+        K_POP | K_RET => {
+            c.reg(RSP as u8, 8);
+            c.set(L_ADDR);
+            c.read(8, at);
+            c.set(L_R);
+            c.get(L_ADDR);
+            c.const64(8);
+            c.add();
+            c.set(L_ADDR);
+            c.set_reg(RSP as u8, 8, L_ADDR);
+            if e.kind == K_POP {
+                c.set_reg(e.reg, 8, L_R);
+            } else {
+                c.get(L_STATE);
+                c.get(L_R);
+                c.store64(STATE_RIP);
+                return true;
+            }
+        }
+        K_CALL => {
+            c.const64(next);
+            c.set(L_R);
+            c.reg(RSP as u8, 8);
+            c.const64(8);
+            c.sub();
+            c.set(L_ADDR);
+            c.write(8, L_R, at);
+            c.set_reg(RSP as u8, 8, L_ADDR);
+            c.get(L_STATE);
+            c.const64(e.target);
+            c.store64(STATE_RIP);
+            return true;
+        }
+        K_JMP => {
+            c.get(L_STATE);
+            c.const64(e.target);
+            c.store64(STATE_RIP);
+            return true;
+        }
+        K_JCC => {
+            // The condition reads the flags: they are worked out now.
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            c.get(L_STATE);
+            c.const64(e.target);
+            c.const64(next);
+            c.cond(e.sub);
+            c.op(0x1b); // select
+            c.store64(STATE_RIP);
+            return true;
+        }
+        _ => {}
     }
-    true
+    false
 }
 
-/// Compile the longest run of instructions at the start of `records` that this
-/// part covers. `None` when it does not cover the first.
+/// Compile the longest run of instructions at the start of `records` that a
+/// block can hold. `None` when it cannot hold the first.
 pub(super) fn compile(records: &[Fast]) -> Option<Block> {
+    let first = records.first()?;
     let mut c = Code { b: Vec::new() };
-    let mut pending = Pending::None;
-    let mut count = 0u32;
-    let mut end = 0u64;
-    for e in records {
-        if !emit(&mut c, &mut pending, e) {
+    let mut here = Here {
+        pending: Pending::None,
+        at: first.tag,
+        done: 0,
+    };
+    let (mut span, mut rex, mut ended) = (0u32, 0u32, false);
+    for e in records.iter().take(MAX_INSNS) {
+        if !covers(e) || span as usize + e.len as usize > MAX_SPAN {
             break;
         }
-        count += 1;
-        end = e.tag.wrapping_add(u64::from(e.len));
+        here.at = e.tag;
+        ended = emit(&mut c, &mut here, e);
+        rex |= u32::from(e.rex) << here.done;
+        here.done += 1;
+        span += u32::from(e.len);
+        if ended {
+            break;
+        }
     }
-    if count == 0 {
+    if here.done == 0 {
         return None;
     }
-    c.flags(pending);
-    c.get(L_STATE);
-    c.const64(end);
-    c.store64(STATE_RIP);
-    c.op(0x41); // i32.const
-    c.sleb(i64::from(count));
+    c.flags(here.pending);
+    if !ended {
+        c.get(L_STATE);
+        c.const64(first.tag.wrapping_add(u64::from(span)));
+        c.store64(STATE_RIP);
+    }
+    c.const32(here.done);
     c.op(0x0b); // end
 
     // The module around the one function.
     let mut body = Code { b: Vec::new() };
     body.uleb(1); // one run of locals:
-    body.uleb(6); //   six
+    body.uleb(7); //   seven
     body.op(0x7e); //  i64
     body.b.extend_from_slice(&c.b);
 
@@ -433,25 +728,38 @@ pub(super) fn compile(records: &[Fast]) -> Option<Block> {
         m.uleb(content.len() as u64);
         m.b.extend_from_slice(content);
     };
-    // Types: (i32) -> i32.
-    section(&mut m, 1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
-    // Imports: env.memory, at least no pages.
-    let mut imports = Code { b: vec![1] };
-    for name in ["env", "memory"] {
+    // Types: the block, `rd` and `wr`.
+    section(
+        &mut m,
+        1,
+        &[
+            3, // three
+            0x60, 1, 0x7f, 1, 0x7f, // (i32) -> i32
+            0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i32) -> i32
+            0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i64, i32) -> i32
+        ],
+    );
+    // Imports: env.memory (at least no pages), env.rd, env.wr.
+    let mut imports = Code { b: vec![3] };
+    for (name, kind) in [
+        ("memory", &[0x02u8, 0x00, 0x00][..]),
+        ("rd", &[0x00, 1]),
+        ("wr", &[0x00, 2]),
+    ] {
+        imports.uleb(3);
+        imports.b.extend_from_slice(b"env");
         imports.uleb(name.len() as u64);
         imports.b.extend_from_slice(name.as_bytes());
+        imports.b.extend_from_slice(kind);
     }
-    imports.b.extend_from_slice(&[0x02, 0x00, 0x00]);
     section(&mut m, 2, &imports.b);
-    // Functions: one, of type 0.
+    // Functions: one, of type 0. It is function 2, after the two imports.
     section(&mut m, 3, &[1, 0]);
-    // Exports: "block" is function 0.
     let mut exports = Code { b: vec![1] };
     exports.uleb(5);
     exports.b.extend_from_slice(b"block");
-    exports.b.extend_from_slice(&[0x00, 0x00]);
+    exports.b.extend_from_slice(&[0x00, 0x02]);
     section(&mut m, 7, &exports.b);
-    // Code: one body.
     let mut code = Code { b: vec![1] };
     code.uleb(body.b.len() as u64);
     code.b.extend_from_slice(&body.b);
@@ -459,13 +767,473 @@ pub(super) fn compile(records: &[Fast]) -> Option<Block> {
 
     Some(Block {
         bytes: m.b,
-        count,
-        end,
+        count: here.done,
+        span,
+        rex,
     })
+}
+
+impl Cpu {
+    /// Give the machine something that runs compiled blocks, or take it away.
+    /// Like the fast path it is an optimisation only: a machine runs the same
+    /// with or without it.
+    pub fn set_block_host(&mut self, host: Option<Box<dyn BlockHost>>) {
+        self.blocks = host;
+        self.jit_cache = Vec::new();
+    }
+
+    /// How many guest instructions compiled blocks have run.
+    pub fn block_insns(&self) -> u64 {
+        self.jit_insns
+    }
+
+    /// The state a block reads and writes — the registers, `rip`, `rflags`
+    /// and the scratch word — as words and where from `state` each is. A
+    /// [`BlockHost`] that cannot share the machine's own memory with its blocks
+    /// copies these in before a run and hands them back after it.
+    pub fn block_state(&self) -> [(usize, u64); BLOCK_STATE_WORDS] {
+        let mut out = [(0usize, 0u64); BLOCK_STATE_WORDS];
+        for (n, r) in self.r.iter().enumerate() {
+            out[n] = (STATE_R as usize + n * 8, *r);
+        }
+        out[16] = (STATE_RIP as usize, self.rip);
+        out[17] = (STATE_RFLAGS as usize, self.rflags);
+        out[18] = (STATE_VAL as usize, self.jit_val);
+        out
+    }
+
+    /// Put back the state a block left: the words of [`Cpu::block_state`], in
+    /// its order.
+    pub fn set_block_state(&mut self, words: &[u64; BLOCK_STATE_WORDS]) {
+        self.r.copy_from_slice(&words[..16]);
+        self.rip = words[16];
+        self.rflags = words[17];
+    }
+
+    /// Where `size` bytes at `addr` are in RAM, when reaching them changes
+    /// nothing: the TLB already holds a translation that permits the access,
+    /// and they are ordinary RAM inside one page.
+    fn quiet_ram(&self, addr: u64, size: u32, write: bool) -> Option<usize> {
+        if self.fault.is_some() || !matches!(size, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        if (addr & 0xfff) + u64::from(size) > 0x1000 {
+            return None;
+        }
+        let pa = if self.paging() {
+            let pcid = self.active_pcid();
+            let page = addr & !0xfff;
+            let t = &self.tlb[(page >> 12) as usize & (TLB_SETS - 1)];
+            let user = self.cpl == 3;
+            let hit = t.valid
+                && t.tag == page
+                && t.gen == self.tlb_gen
+                && t.pcid as usize == pcid
+                && t.pgen == self.pcid_gen[pcid];
+            if !hit
+                || (user && !t.user_ok)
+                || (write && !t.writable && (user || self.cr0 & CR0_WP != 0))
+            {
+                return None;
+            }
+            t.frame | (addr & 0xfff)
+        } else {
+            addr
+        };
+        let end = pa.checked_add(u64::from(size))?;
+        if end > VIRTIO_BLK_BASE || end > self.ram.len() as u64 {
+            return None;
+        }
+        Some(pa as usize)
+    }
+
+    /// A block's `env.rd`: `size` bytes of guest memory at `addr`, or `None`
+    /// when reading them is more than a plain load. `None` changes nothing.
+    pub fn block_read(&mut self, addr: u64, size: u32) -> Option<u64> {
+        let at = self.quiet_ram(addr, size, false)?;
+        let mut word = [0u8; 8];
+        word[..size as usize].copy_from_slice(&self.ram[at..at + size as usize]);
+        let value = u64::from_le_bytes(word);
+        self.jit_val = value;
+        Some(value)
+    }
+
+    /// A block's `env.wr`: store the low `size` bytes of `value` at `addr`.
+    /// `false` when that is more than a plain store, and then nothing changed.
+    pub fn block_write(&mut self, addr: u64, size: u32, value: u64) -> bool {
+        let Some(at) = self.quiet_ram(addr, size, true) else {
+            return false;
+        };
+        // A store into the running block's own code: the interpreter does that
+        // one, and the block is found changed before it runs again.
+        let (code, span) = self.jit_span;
+        if at < code + span && code < at + size as usize {
+            return false;
+        }
+        self.ram[at..at + size as usize].copy_from_slice(&value.to_le_bytes()[..size as usize]);
+        true
+    }
+
+    /// How many quiet instructions may run from step `i` before one of the
+    /// per-step checks of [`Cpu::run`] would have something to do.
+    ///
+    /// [`Cpu::run_quiet`] stops at every sixteenth step, where the timers count
+    /// down. A block may run across those steps as long as no timer can expire
+    /// at one of them: counting a timer down without it expiring raises nothing,
+    /// and nothing can read the count in between, because reading it is not a
+    /// quiet instruction. [`Cpu::skip_quiet`] does the counting afterwards.
+    pub(super) fn quiet_room(&self, i: u64, max_steps: u64) -> u64 {
+        let mut room = max_steps - i;
+        let Some(sys) = self.sys.as_ref() else {
+            return room;
+        };
+        if (sys.uart.ier & 0x02 != 0 && !sys.uart.thre_pending)
+            || (sys.uart.ier & 0x01 != 0 && sys.uart.in_cursor < sys.uart.input.len())
+        {
+            return 0;
+        }
+        if sys.virtionet.is_some() {
+            if i & 0x3ff == 0 {
+                return 0;
+            }
+            room = room.min(0x400 - (i & 0x3ff));
+        }
+        // Count-downs until the first timer that is armed expires.
+        let pit = (sys.pit.enabled && sys.pit.reload != 0).then(|| {
+            u64::from(if sys.pit.counter == 0 {
+                u32::from(sys.pit.reload)
+            } else {
+                sys.pit.counter
+            })
+        });
+        let apic = (sys.lapic.enabled() && sys.lapic.current_count != 0)
+            .then(|| u64::from(sys.lapic.current_count));
+        let safe = [pit, apic]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(1 << 16, |n| n.saturating_sub(1).min(1 << 16));
+        // The step that brings `tdiv` to a multiple of `TICK_DIV` counts down;
+        // `safe` of those may pass.
+        let to_next = TICK_DIV - sys.tdiv % TICK_DIV;
+        room.min(to_next + TICK_DIV * safe - 1)
+    }
+
+    /// Account for `n` quiet instructions a block ran: the clocks, as `n` calls
+    /// of [`Cpu::sys_tick`] would have left them.
+    pub(super) fn skip_quiet(&mut self, n: u64) {
+        self.insns = self.insns.wrapping_add(n);
+        self.jit_insns = self.jit_insns.wrapping_add(n);
+        let Some(sys) = self.sys.as_mut() else {
+            return;
+        };
+        sys.tsc = sys.tsc.wrapping_add(TSC_PER_STEP.wrapping_mul(n));
+        let crossed = (sys.tdiv % TICK_DIV + n) / TICK_DIV;
+        sys.tdiv = sys.tdiv.wrapping_add(n);
+        for _ in 0..crossed {
+            self.tick_down_counters();
+        }
+    }
+
+    /// Where the instruction at `start` is in RAM, when fetching it changes
+    /// nothing: the check [`Cpu::step_fast`] makes, without its fallback.
+    fn quiet_fetch(&self, start: u64) -> Option<usize> {
+        if self.fault.is_some() {
+            return None;
+        }
+        if !self.paging() {
+            return usize::try_from(start).ok();
+        }
+        let page = start & !0xfff;
+        let pcid = self.active_pcid();
+        let t = &self.tlb[(page >> 12) as usize & (TLB_SETS - 1)];
+        (t.valid
+            && t.tag == page
+            && t.gen == self.tlb_gen
+            && t.pcid as usize == pcid
+            && t.pgen == self.pcid_gen[pcid]
+            && !(self.cpl == 3 && !t.user_ok)
+            && !(t.no_exec && self.efer & EFER_NXE != 0))
+            .then_some((t.frame | (start & 0xfff)) as usize)
+    }
+
+    /// Decode and compile the code at `start`, which is at `p` in RAM.
+    fn compile_at(&self, start: u64, p: usize) -> Option<Block> {
+        let mut records = Vec::with_capacity(MAX_INSNS);
+        let mut off = 0usize;
+        while records.len() < MAX_INSNS && off < MAX_SPAN {
+            let at = start.wrapping_add(off as u64);
+            // Where the fast path would not take an instruction, no block does.
+            if at & 0xfff > 0xff0 || p + off + 16 > self.ram.len() {
+                break;
+            }
+            let bytes: &[u8; 16] = self.ram[p + off..p + off + 16].try_into().unwrap();
+            let e = Fast::decode(at, bytes);
+            if e.kind == K_SLOW {
+                break;
+            }
+            off += e.len as usize;
+            records.push(e);
+            if matches!(e.kind, K_JCC | K_JMP | K_CALL | K_RET) {
+                break;
+            }
+        }
+        compile(&records)
+    }
+
+    /// Run the compiled block at `rip`, if there is one and it is at most
+    /// `room` instructions; returns how many instructions ran. An address
+    /// reached often enough is compiled here first.
+    pub(super) fn run_block(&mut self, room: u64) -> u64 {
+        if self.blocks.is_none() || !self.fast {
+            return 0;
+        }
+        let start = self.rip;
+        if self.jit_cache.is_empty() {
+            self.jit_cache = vec![Slot::EMPTY; SLOTS];
+        }
+        let at = ((start ^ (start >> 12)) as usize) & (SLOTS - 1);
+        if self.jit_cache[at].tag != start {
+            self.jit_cache[at] = Slot {
+                tag: start,
+                heat: 1,
+                ..Slot::EMPTY
+            };
+            return 0;
+        }
+        if self.jit_cache[at].block == NO_BLOCK {
+            let heat = self.jit_cache[at].heat;
+            if heat == REFUSED {
+                return 0;
+            }
+            if heat + 1 < HOT {
+                self.jit_cache[at].heat = heat + 1;
+                return 0;
+            }
+            let Some(p) = self.quiet_fetch(start) else {
+                return 0;
+            };
+            if p + 16 > self.ram.len() {
+                return 0;
+            }
+            let made = self.compile_at(start, p).and_then(|b| {
+                let name = self.blocks.as_mut()?.install(&b.bytes)?;
+                Some((b, name))
+            });
+            let Some((b, name)) = made else {
+                self.jit_cache[at].heat = REFUSED;
+                return 0;
+            };
+            let span = b.span as usize;
+            let mut bytes = [0u8; MAX_SPAN];
+            bytes[..span].copy_from_slice(&self.ram[p..p + span]);
+            self.jit_cache[at] = Slot {
+                tag: start,
+                heat: HOT,
+                block: name,
+                rex: b.rex,
+                count: b.count as u8,
+                span: b.span as u8,
+                bytes,
+            };
+        }
+        let slot = &self.jit_cache[at];
+        let (name, count, span, rex) = (slot.block, slot.count, slot.span as usize, slot.rex);
+        if u64::from(count) > room {
+            return 0;
+        }
+        let Some(p) = self.quiet_fetch(start) else {
+            return 0;
+        };
+        if p + span > self.ram.len() {
+            return 0;
+        }
+        if self.ram[p..p + span] != slot.bytes[..span] {
+            // The code changed: forget the block.
+            self.jit_cache[at].tag = u64::MAX;
+            return 0;
+        }
+        // The code-page cache, refreshed as `step_fast` refreshes it.
+        if self.paging() {
+            let page = start & !0xfff;
+            let pcid = self.active_pcid();
+            if !(self.ifetch_gen == self.tlb_gen
+                && self.ifetch_tag == page
+                && self.ifetch_pcid as usize == pcid
+                && self.ifetch_pgen == self.pcid_gen[pcid])
+            {
+                self.ifetch_tag = page;
+                self.ifetch_frame = p as u64 & !0xfff;
+                self.ifetch_gen = self.tlb_gen;
+                self.ifetch_pcid = pcid as u16;
+                self.ifetch_pgen = self.pcid_gen[pcid];
+            }
+        }
+        self.jit_span = (p, span);
+        let Some(mut host) = self.blocks.take() else {
+            return 0;
+        };
+        let ran = host.run(name, self).min(u32::from(count));
+        self.blocks = Some(host);
+        self.jit_span = (0, 0);
+        if ran > 0 {
+            // What `step_fast` leaves set after the last of them.
+            self.cur_seg = None;
+            self.rex_present = rex >> (ran - 1) & 1 == 1;
+            self.noisy = false;
+        }
+        u64::from(ran)
+    }
+}
+
+/// A [`BlockHost`] over a WebAssembly interpreter. It is slower than the
+/// x86-64 interpreter whose work it takes over: it is here to check compiled
+/// blocks against that interpreter, on any host, not to speed anything up.
+#[cfg(any(test, feature = "jit-wasmi"))]
+pub mod wasmi_host {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module, Store, TypedFunc};
+
+    /// Where in the interpreter's memory a block's state is kept.
+    const STATE_AT: usize = 64;
+
+    /// Compiled blocks, run by `wasmi`.
+    pub struct WasmiBlocks {
+        engine: Engine,
+        /// The machine a block is running for, while one runs.
+        store: Store<*mut Cpu>,
+        linker: Linker<*mut Cpu>,
+        memory: Memory,
+        blocks: Vec<TypedFunc<i32, i32>>,
+        /// Modules already installed, by their bytes.
+        known: BTreeMap<Vec<u8>, u32>,
+    }
+
+    impl WasmiBlocks {
+        /// An empty host.
+        pub fn new() -> Self {
+            let engine = Engine::default();
+            let mut store: Store<*mut Cpu> = Store::new(&engine, core::ptr::null_mut());
+            let pages = (STATE_AT + BLOCK_STATE_BYTES).div_ceil(0x10000) as u32;
+            let memory = Memory::new(&mut store, MemoryType::new(pages, None))
+                .expect("memory for one machine's state");
+            let mut linker: Linker<*mut Cpu> = Linker::new(&engine);
+            linker
+                .define("env", "memory", memory)
+                .expect("defines the memory");
+            linker
+                .func_wrap(
+                    "env",
+                    "rd",
+                    move |mut caller: Caller<'_, *mut Cpu>, state: i32, addr: i64, size: i32| {
+                        // SAFETY: `run` stores a pointer to the `Cpu` it holds
+                        // exclusively for exactly as long as the block runs.
+                        let cpu = unsafe { &mut **caller.data() };
+                        match cpu.block_read(addr as u64, size as u32) {
+                            Some(value) => {
+                                let at = state as usize + STATE_VAL as usize;
+                                memory
+                                    .write(&mut caller, at, &value.to_le_bytes())
+                                    .expect("the state is in memory");
+                                1i32
+                            }
+                            None => 0,
+                        }
+                    },
+                )
+                .expect("defines rd");
+            linker
+                .func_wrap(
+                    "env",
+                    "wr",
+                    |caller: Caller<'_, *mut Cpu>,
+                     _state: i32,
+                     addr: i64,
+                     value: i64,
+                     size: i32| {
+                        // SAFETY: as for `rd`.
+                        let cpu = unsafe { &mut **caller.data() };
+                        i32::from(cpu.block_write(addr as u64, size as u32, value as u64))
+                    },
+                )
+                .expect("defines wr");
+            Self {
+                engine,
+                store,
+                linker,
+                memory,
+                blocks: Vec::new(),
+                known: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl Default for WasmiBlocks {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl BlockHost for WasmiBlocks {
+        fn install(&mut self, module: &[u8]) -> Option<u32> {
+            if let Some(&name) = self.known.get(module) {
+                return Some(name);
+            }
+            let parsed = Module::new(&self.engine, module).ok()?;
+            let instance = self
+                .linker
+                .instantiate_and_start(&mut self.store, &parsed)
+                .ok()?;
+            let block = instance
+                .get_typed_func::<i32, i32>(&self.store, "block")
+                .ok()?;
+            let name = self.blocks.len() as u32;
+            self.blocks.push(block);
+            self.known.insert(module.to_vec(), name);
+            Some(name)
+        }
+
+        fn run(&mut self, block: u32, cpu: &mut Cpu) -> u32 {
+            let Some(&f) = self.blocks.get(block as usize) else {
+                return 0;
+            };
+            let mut state = cpu.block_state();
+            for (at, word) in state {
+                if self
+                    .memory
+                    .write(&mut self.store, STATE_AT + at, &word.to_le_bytes())
+                    .is_err()
+                {
+                    return 0;
+                }
+            }
+            *self.store.data_mut() = cpu as *mut Cpu;
+            let ran = f.call(&mut self.store, STATE_AT as i32);
+            *self.store.data_mut() = core::ptr::null_mut();
+            // A trap leaves the state as it was handed over: nothing ran.
+            let Ok(ran) = ran else { return 0 };
+            let mut words = [0u64; BLOCK_STATE_WORDS];
+            for ((at, _), word) in state.iter_mut().zip(words.iter_mut()) {
+                let mut bytes = [0u8; 8];
+                if self
+                    .memory
+                    .read(&self.store, STATE_AT + *at, &mut bytes)
+                    .is_err()
+                {
+                    return 0;
+                }
+                *word = u64::from_le_bytes(bytes);
+            }
+            cpu.set_block_state(&words);
+            ran as u32
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::wasmi_host::WasmiBlocks;
     use super::*;
 
     struct Rng(u64);
@@ -478,6 +1246,9 @@ mod tests {
         }
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n
+        }
+        fn pick(&mut self, from: &[u8]) -> u8 {
+            from[self.below(from.len() as u64) as usize]
         }
         fn value(&mut self) -> u64 {
             const EDGES: [u64; 8] = [
@@ -499,226 +1270,339 @@ mod tests {
         }
     }
 
-    /// One instruction this part covers, as bytes.
-    fn instruction(rng: &mut Rng) -> Vec<u8> {
-        let wide = rng.below(2) == 1;
-        let (r, b, x) = (rng.below(2) as u8, rng.below(2) as u8, rng.below(2) as u8);
-        let reg = rng.below(8) as u8;
-        let rm = rng.below(8) as u8;
-        let rex = |r: u8, x: u8, b: u8| -> Option<u8> {
-            let v = 0x40 | (wide as u8) << 3 | r << 2 | x << 1 | b;
-            (v != 0x40 || rng_bit(reg, rm)).then_some(v)
+    // Where a generated program keeps things.
+    const CODE: u64 = 0x1000;
+    const DATA: u64 = 0x8000;
+    const STACK: u64 = 0xf000;
+    const RAM: usize = 0x10000;
+    /// Registers a generated instruction may write: not rsp, not the data
+    /// pointers rsi and rdi, not the loop counter r15.
+    const FREE: [u8; 11] = [0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 13];
+    const ALU: [u8; 6] = [0, 1, 4, 5, 6, 7];
+
+    /// One instruction a block can hold, as bytes, writing only [`FREE`]
+    /// registers and memory near [`DATA`].
+    fn instruction(rng: &mut Rng, out: &mut Vec<u8>) {
+        // The operand size: 8, 16, 32 or 64 bits.
+        let width = rng.below(4);
+        let reg = rng.pick(&FREE);
+        let other = rng.pick(&FREE);
+        let alu = rng.pick(&ALU);
+        let imm = (rng.value() as u32).to_le_bytes();
+        // A register r/m, or memory: [rsi|rdi + disp32], sometimes far outside
+        // RAM or across a page's end, so that a block has to stop and hand over.
+        let memory = rng.below(2) == 0;
+        let (md_rm, tail): (u8, Vec<u8>) = if memory {
+            let disp: u32 = match rng.below(12) {
+                0 => 0x7000_0000,
+                1 => 0xffc - rng.below(8) as u32,
+                _ => rng.below(0x400) as u32,
+            };
+            (0x80 | (6 + rng.below(2) as u8), disp.to_le_bytes().to_vec())
+        } else {
+            (0xc0 | (other & 7), Vec::new())
         };
-        // Whether to emit a REX of 0x40, which changes nothing here.
-        fn rng_bit(a: u8, b: u8) -> bool {
-            (a ^ b) & 1 == 1
-        }
-        let modrm = 0xc0 | reg << 3 | rm;
-        let alu = [0u8, 1, 4, 5, 6, 7][rng.below(6) as usize];
-        let mut out = Vec::new();
-        let mut put = |prefix: Option<u8>, bytes: &[u8]| {
-            out.extend(prefix);
-            out.extend_from_slice(bytes);
-        };
-        let imm32 = (rng.value() as u32).to_le_bytes();
-        match rng.below(14) {
-            0 => put(rex(r, 0, b), &[alu << 3 | 1, modrm]),
-            1 => put(rex(r, 0, b), &[alu << 3 | 3, modrm]),
-            2 => put(
-                rex(0, 0, b),
-                &[
-                    0x81,
-                    0xc0 | alu << 3 | rm,
-                    imm32[0],
-                    imm32[1],
-                    imm32[2],
-                    imm32[3],
-                ],
-            ),
-            3 => put(rex(0, 0, b), &[0x83, 0xc0 | alu << 3 | rm, imm32[0]]),
-            4 => put(
-                rex(0, 0, 0),
-                &[alu << 3 | 5, imm32[0], imm32[1], imm32[2], imm32[3]],
-            ),
-            5 => put(rex(r, 0, b), &[0x85, modrm]),
-            6 => put(rex(r, 0, b), &[0x89, modrm]),
-            7 => put(rex(r, 0, b), &[0x8b, modrm]),
-            8 => {
-                // MOV r, imm: 32 bits, or with REX.W all 64.
-                let v = rng.value().to_le_bytes();
-                let n = if wide { 8 } else { 4 };
-                let mut bytes = vec![0xb8 | rm];
-                bytes.extend_from_slice(&v[..n]);
-                put(rex(0, 0, b), &bytes);
+        let rm_ext = if memory { 0 } else { other >> 3 };
+        // Prefixes, then the opcode with its low bit clear for a byte operand.
+        let lead = |out: &mut Vec<u8>, r: u8, b: u8, width: u64| {
+            if width == 1 {
+                out.push(0x66);
             }
-            9 => put(
-                rex(0, 0, b),
-                &[0xc7, 0xc0 | rm, imm32[0], imm32[1], imm32[2], imm32[3]],
-            ),
+            // Always REX: a byte register is then never AH, CH, DH or BH.
+            out.push(0x40 | u8::from(width == 3) << 3 | (r >> 3) << 2 | b);
+        };
+        let sized = |op: u8, width: u64| if width == 0 { op & !1 } else { op };
+        let imm_len = |width: u64| [1usize, 2, 4, 4][width as usize];
+        match rng.below(16) {
+            0 | 1 => {
+                lead(out, reg, rm_ext, width);
+                out.extend([sized(alu << 3 | 1, width), md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            2 | 3 => {
+                lead(out, reg, rm_ext, width);
+                out.extend([sized(alu << 3 | 3, width), md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            4 => {
+                lead(out, 0, rm_ext, width);
+                out.extend([sized(0x81, width), md_rm | alu << 3]);
+                out.extend(&tail);
+                out.extend(&imm[..imm_len(width)]);
+            }
+            5 if width != 0 => {
+                lead(out, 0, rm_ext, width);
+                out.extend([0x83, md_rm | alu << 3]);
+                out.extend(&tail);
+                out.push(imm[0]);
+            }
+            6 => {
+                // An ALU operation on the accumulator.
+                lead(out, 0, 0, width);
+                out.push(sized(alu << 3 | 5, width));
+                out.extend(&imm[..imm_len(width)]);
+            }
+            7 => {
+                lead(out, reg, rm_ext, width);
+                out.extend([sized(0x85, width), md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            8 => {
+                lead(out, reg, rm_ext, width);
+                out.extend([sized(0x89, width), md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            9 => {
+                lead(out, reg, rm_ext, width);
+                out.extend([sized(0x8b, width), md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
             10 => {
-                // LEA: a base (never rbp or r13, whose mod-0 forms mean something
-                // else) and a displacement, or with a SIB an index and scale too.
-                let base = [0u8, 1, 2, 3, 6, 7][rng.below(6) as usize];
-                if rng.below(2) == 0 {
-                    put(rex(r, 0, b), &[0x8d, 0x40 | reg << 3 | base, imm32[0]]);
-                } else {
-                    let index = [0u8, 1, 2, 3, 5, 6, 7][rng.below(7) as usize];
-                    let scale = rng.below(4) as u8;
-                    put(
-                        rex(r, x, b),
-                        &[
-                            0x8d,
-                            0x80 | reg << 3 | 4,
-                            scale << 6 | index << 3 | base,
-                            imm32[0],
-                            imm32[1],
-                            imm32[2],
-                            imm32[3],
-                        ],
-                    );
+                // MOV r, imm: with REX.W all 64 bits follow.
+                lead(out, 0, reg >> 3, width);
+                out.push(if width == 0 { 0xb0 } else { 0xb8 } | (reg & 7));
+                let v = rng.value().to_le_bytes();
+                out.extend(&v[..[1usize, 2, 4, 8][width as usize]]);
+            }
+            11 => {
+                lead(out, 0, rm_ext, width);
+                out.extend([sized(0xc7, width), md_rm]);
+                out.extend(&tail);
+                out.extend(&imm[..imm_len(width)]);
+            }
+            12 => {
+                // LEA with a base, an index and a scale.
+                let width = width.max(1);
+                let index = rng.pick(&[0u8, 1, 2, 3, 5, 6, 7]);
+                lead(out, reg, rng.below(2) as u8, width);
+                out.extend([
+                    0x8d,
+                    0x84 | (reg & 7) << 3,
+                    (rng.below(4) as u8) << 6 | index << 3 | rng.below(4) as u8,
+                ]);
+                out.extend(&imm);
+            }
+            13 => {
+                // The byte and word extensions.
+                let width = width.max(1);
+                lead(out, reg, rm_ext, width);
+                out.extend([
+                    0x0f,
+                    rng.pick(&[0xb6, 0xb7, 0xbe, 0xbf]),
+                    md_rm | (reg & 7) << 3,
+                ]);
+                out.extend(&tail);
+            }
+            14 => {
+                // MOVSXD.
+                lead(out, reg, rm_ext, 2 + rng.below(2));
+                out.extend([0x63, md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            _ => {
+                // PUSH one register, POP into a free one.
+                let from = rng.below(16) as u8;
+                out.extend([0x40 | from >> 3, 0x50 | (from & 7)]);
+                out.extend([0x40 | reg >> 3, 0x58 | (reg & 7)]);
+            }
+        }
+    }
+
+    /// A program: a loop of generated instructions with forward conditional
+    /// jumps and calls among them, then `HLT`.
+    fn program(rng: &mut Rng) -> Vec<u8> {
+        let mut code = Vec::new();
+        // A function at the start, jumped over: a few instructions and RET.
+        let mut function = Vec::new();
+        for _ in 0..rng.below(4) {
+            instruction(rng, &mut function);
+        }
+        function.push(0xc3);
+        code.push(0xe9);
+        code.extend((function.len() as u32).to_le_bytes());
+        let function_at = code.len();
+        code.extend(&function);
+        let top = code.len();
+        for _ in 0..4 + rng.below(40) {
+            match rng.below(10) {
+                0 => {
+                    // Jcc over the next instruction.
+                    let mut skipped = Vec::new();
+                    instruction(rng, &mut skipped);
+                    code.extend([0x0f, 0x80 | rng.below(16) as u8]);
+                    code.extend((skipped.len() as u32).to_le_bytes());
+                    code.extend(&skipped);
+                }
+                1 => {
+                    let rel = function_at as i64 - (code.len() as i64 + 5);
+                    code.push(0xe8);
+                    code.extend((rel as i32).to_le_bytes());
+                }
+                2 => {
+                    // JMP short over a byte that is never run.
+                    code.extend([0xeb, 0x01, 0xf4]);
+                }
+                _ => instruction(rng, &mut code),
+            }
+        }
+        // sub r15, 1 ; jnz top ; hlt
+        code.extend([0x49, 0x83, 0xef, 0x01, 0x0f, 0x85]);
+        let rel = top as i64 - (code.len() as i64 + 4);
+        code.extend((rel as i32).to_le_bytes());
+        code.push(0xf4);
+        code
+    }
+
+    fn machine(code: &[u8], seed: u64, laps: u64) -> Cpu {
+        let mut rng = Rng(seed);
+        let mut cpu = Cpu::new(RAM);
+        cpu.load_at(CODE, code);
+        for r in cpu.r.iter_mut() {
+            *r = rng.value();
+        }
+        cpu.r[RSP] = STACK;
+        cpu.r[6] = DATA;
+        cpu.r[7] = DATA + 0x800;
+        cpu.r[15] = laps;
+        for at in (DATA as usize..DATA as usize + 0x2000).step_by(8) {
+            cpu.ram[at..at + 8].copy_from_slice(&rng.value().to_le_bytes());
+        }
+        cpu.rflags = 2;
+        cpu
+    }
+
+    /// Generated programs, each run twice from the same start: by the
+    /// interpreter alone, and with compiled blocks. After every stretch of
+    /// steps the two machines must be the same in every register, every flag
+    /// and every byte of memory, having run the same number of instructions.
+    #[test]
+    fn a_machine_with_compiled_blocks_is_the_machine_without_them() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut compiled, mut total) = (0u64, 0u64);
+        for case in 0..300 {
+            let code = program(&mut rng);
+            let seed = rng.next() | 1;
+            let mut plain = machine(&code, seed, 60);
+            let mut blocks = machine(&code, seed, 60);
+            blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
+            for stretch in 0.. {
+                // Odd-sized stretches, so blocks meet the budget's end.
+                let steps = 1 + rng.below(700);
+                let (a, b) = (plain.run(steps), blocks.run(steps));
+                let what = format!("case {case}, stretch {stretch}, code {code:02x?}");
+                assert_eq!(a, b, "{what}");
+                assert_eq!(plain.insns, blocks.insns, "instructions run: {what}");
+                assert_eq!(plain.r, blocks.r, "registers: {what}");
+                assert_eq!(plain.rip, blocks.rip, "rip: {what}");
+                assert_eq!(plain.rflags, blocks.rflags, "flags: {what}");
+                assert!(plain.ram == blocks.ram, "memory: {what}");
+                assert_eq!(
+                    plain.rex_present, blocks.rex_present,
+                    "the REX note: {what}"
+                );
+                if a != Halt::OutOfBudget || stretch > 400 {
+                    break;
                 }
             }
-            11 => put(
-                rex(r, 0, b),
-                &[0x0f, [0xb7u8, 0xbf][rng.below(2) as usize], modrm],
-            ),
-            12 => {
-                // The byte extensions, always with REX so the source is a low byte.
-                let v = 0x40 | (wide as u8) << 3 | r << 2 | b;
-                put(
-                    Some(v),
-                    &[0x0f, [0xb6u8, 0xbe][rng.below(2) as usize], modrm],
-                );
-            }
-            _ => put(rex(r, 0, b), &[0x63, modrm]),
+            compiled += blocks.block_insns();
+            total += blocks.insns;
         }
-        out
-    }
-
-    /// Run a compiled block over `state` in the WebAssembly interpreter.
-    fn run_block(bytes: &[u8], state: &mut [u8; 144]) -> i32 {
-        use wasmi::{Engine, Linker, Memory, MemoryType, Module, Store};
-        let engine = Engine::default();
-        let module = Module::new(&engine, bytes).expect("the block is a valid module");
-        let mut store = Store::new(&engine, ());
-        let memory = Memory::new(&mut store, MemoryType::new(1, None)).expect("a memory");
-        let mut linker: Linker<()> = Linker::new(&engine);
-        linker
-            .define("env", "memory", memory)
-            .expect("defines the memory");
-        let instance = linker
-            .instantiate_and_start(&mut store, &module)
-            .expect("instantiates");
-        memory
-            .write(&mut store, 64, state)
-            .expect("writes the state");
-        let block = instance
-            .get_typed_func::<i32, i32>(&store, "block")
-            .expect("exports block");
-        let ran = block.call(&mut store, 64).expect("runs");
-        memory.read(&store, 64, state).expect("reads the state");
-        ran
-    }
-
-    #[test]
-    fn the_state_a_block_reads_is_where_the_cpu_keeps_it() {
-        assert_eq!(core::mem::offset_of!(Cpu, r), 0);
-        assert_eq!(core::mem::offset_of!(Cpu, rip), STATE_RIP as usize);
-        assert_eq!(core::mem::offset_of!(Cpu, rflags), STATE_RFLAGS as usize);
-    }
-
-    /// Thousands of generated blocks, each run by the interpreter and as
-    /// compiled WebAssembly from the same registers and flags. They must leave
-    /// the same registers, the same flags and the same instruction pointer.
-    #[test]
-    fn compiled_blocks_leave_what_the_interpreter_leaves() {
-        const AT: u64 = 0x1000;
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let mut compiled_instructions = 0u64;
-        for case in 0..3000 {
-            let wanted = 1 + rng.below(12) as usize;
-            let mut code = Vec::new();
-            let mut starts = Vec::new();
-            for _ in 0..wanted {
-                starts.push(code.len());
-                code.extend(instruction(&mut rng));
-            }
-            let length = code.len();
-            code.extend_from_slice(&[0xf4; 16]);
-
-            let records: Vec<Fast> = starts
-                .iter()
-                .map(|&at| Fast::decode(AT + at as u64, code[at..at + 16].try_into().unwrap()))
-                .collect();
-            let block = compile(&records).unwrap_or_else(|| {
-                panic!("case {case}: nothing compiled of {:02x?}", &code[..length])
-            });
-            assert_eq!(
-                block.count as usize,
-                wanted,
-                "case {case}: every instruction of {:02x?} compiles",
-                &code[..length]
-            );
-            assert_eq!(block.end, AT + length as u64);
-
-            let mut cpu = Cpu::new(64 * 1024);
-            cpu.load_at(AT, &code);
-            for r in cpu.r.iter_mut() {
-                *r = rng.value();
-            }
-            cpu.rflags = (rng.next()
-                & (flag::CF | flag::PF | flag::AF | flag::ZF | flag::SF | flag::OF))
-                | 2;
-            let mut state = [0u8; 144];
-            for (n, r) in cpu.r.iter().enumerate() {
-                state[n * 8..n * 8 + 8].copy_from_slice(&r.to_le_bytes());
-            }
-            state[128..136].copy_from_slice(&cpu.rip.to_le_bytes());
-            state[136..144].copy_from_slice(&cpu.rflags.to_le_bytes());
-
-            assert_eq!(cpu.run(wanted as u64), Halt::OutOfBudget);
-            assert_eq!(run_block(&block.bytes, &mut state), wanted as i32);
-
-            let word = |at: usize| u64::from_le_bytes(state[at..at + 8].try_into().unwrap());
-            for n in 0..16 {
-                assert_eq!(
-                    word(n * 8),
-                    cpu.r[n],
-                    "case {case}: register {n} after {:02x?}",
-                    &code[..length]
-                );
-            }
-            assert_eq!(
-                word(136),
-                cpu.rflags,
-                "case {case}: flags after {:02x?}",
-                &code[..length]
-            );
-            assert_eq!(word(128), cpu.rip, "case {case}: rip");
-            compiled_instructions += wanted as u64;
-        }
-        assert!(compiled_instructions > 15_000);
+        assert!(
+            compiled * 2 > total,
+            "blocks ran {compiled} of {total} instructions"
+        );
     }
 
     #[test]
     fn a_block_ends_before_what_it_does_not_cover() {
-        // add eax, ebx ; mov [rcx], eax ; add eax, ebx
-        let code = [
-            0x01, 0xd8, 0x89, 0x01, 0x01, 0xd8, 0xf4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ];
+        // add eax, ebx ; adc eax, ebx ; add eax, ebx
+        let mut code = vec![0x01, 0xd8, 0x11, 0xd8, 0x01, 0xd8];
+        code.extend([0xf4; 16]);
         let records: Vec<Fast> = [0usize, 2, 4]
             .iter()
             .map(|&at| Fast::decode(at as u64, code[at..at + 16].try_into().unwrap()))
             .collect();
         let block = compile(&records).expect("the first instruction compiles");
-        assert_eq!(
-            (block.count, block.end),
-            (1, 2),
-            "it stops at the store to memory"
-        );
+        assert_eq!((block.count, block.span), (1, 2), "it stops at the ADC");
         assert!(
             compile(&records[1..]).is_none(),
             "and compiles nothing that starts there"
         );
+    }
+
+    /// A program that rewrites an instruction it has already run many times.
+    /// The block compiled from the old bytes must not run the new ones.
+    #[test]
+    fn a_block_does_not_run_code_that_has_changed() {
+        // top: mov eax, 1 ; add ebx, eax ; sub r15, 1 ; jnz top
+        // then, once: store `mov eax, 5` over the first instruction, reload
+        // r15 and go round again.
+        let code = [
+            0xb8, 0x01, 0x00, 0x00, 0x00, // 00 top: mov eax, 1
+            0x01, 0xc3, // 05 add ebx, eax
+            0x49, 0x83, 0xef, 0x01, // 07 sub r15, 1
+            0x0f, 0x85, 0xef, 0xff, 0xff, 0xff, // 0b jnz top
+            0x48, 0x83, 0xfa, 0x00, // 11 cmp rdx, 0
+            0x0f, 0x85, 0x14, 0x00, 0x00, 0x00, // 15 jnz done
+            0xc7, 0x06, 0xb8, 0x05, 0x00, 0x00, // 1b mov dword [rsi], 0x000005b8
+            0x49, 0xc7, 0xc7, 0x40, 0x00, 0x00, 0x00, // 21 mov r15, 64
+            0xba, 0x01, 0x00, 0x00, 0x00, // 28 mov edx, 1
+            0xeb, 0xd1, // 2d jmp top
+            0xf4, // 2f done: hlt
+        ];
+        let build = || {
+            let mut cpu = Cpu::new(RAM);
+            cpu.load_at(CODE, &code);
+            cpu.r[RSP] = STACK;
+            cpu.r[6] = CODE;
+            cpu.r[15] = 64;
+            cpu.rflags = 2;
+            cpu
+        };
+        let (mut plain, mut blocks) = (build(), build());
+        blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
+        assert_eq!(plain.run(10_000), Halt::Halted);
+        assert_eq!(blocks.run(10_000), Halt::Halted);
+        assert_eq!(plain.r[3], 64 + 64 * 5, "the interpreter saw the new code");
+        assert_eq!(blocks.r, plain.r);
+        assert_eq!(blocks.insns, plain.insns);
+        assert!(blocks.block_insns() > 100, "and blocks did run");
+    }
+
+    /// A block that stores into its own next instruction, a new value every
+    /// time round. The instruction after the store must be the one just
+    /// written, as it is for the interpreter.
+    #[test]
+    fn a_block_that_rewrites_itself_runs_what_it_wrote() {
+        let code = [
+            0x88, 0x1e, // 00 top: mov [rsi], bl   (rsi: the immediate below)
+            0xb8, 0x11, 0x00, 0x00, 0x00, // 02 mov eax, 0x11
+            0x01, 0xc1, // 07 add ecx, eax
+            0x83, 0xc3, 0x01, // 09 add ebx, 1
+            0x49, 0x83, 0xef, 0x01, // 0c sub r15, 1
+            0x0f, 0x85, 0xea, 0xff, 0xff, 0xff, // 10 jnz top
+            0xf4, // 16 hlt
+        ];
+        let build = || {
+            let mut cpu = Cpu::new(RAM);
+            cpu.load_at(CODE, &code);
+            cpu.r[RSP] = STACK;
+            cpu.r[6] = CODE + 3;
+            cpu.r[15] = 200;
+            cpu.rflags = 2;
+            cpu
+        };
+        let (mut plain, mut blocks) = (build(), build());
+        blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
+        assert_eq!(plain.run(10_000), Halt::Halted);
+        assert_eq!(blocks.run(10_000), Halt::Halted);
+        assert_eq!(
+            plain.r[1],
+            (0..200).sum::<u64>(),
+            "each lap added its own number"
+        );
+        assert_eq!(blocks.r, plain.r);
+        assert_eq!(blocks.insns, plain.insns);
+        assert!(blocks.block_insns() > 100, "and blocks did run");
     }
 }

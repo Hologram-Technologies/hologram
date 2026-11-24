@@ -631,10 +631,6 @@ pub struct MmuStats {
 }
 
 /// The x86-64 long-mode integer core.
-///
-/// `repr(C)`: compiled blocks ([`jit`]) read the registers, `rip` and `rflags`
-/// at fixed offsets from its start.
-#[repr(C)]
 pub struct Cpu {
     /// The 16 general-purpose registers (`rax`,`rcx`,`rdx`,`rbx`,`rsp`,`rbp`,
     /// `rsi`,`rdi`,`r8`..`r15`).
@@ -643,6 +639,8 @@ pub struct Cpu {
     rip: u64,
     /// The flags register (`RFLAGS`).
     rflags: u64,
+    /// Where a compiled block is handed the value it read from memory.
+    jit_val: u64,
     /// Retired-instruction counter — a monotonic count of guest instructions the
     /// core has executed (informational; the x86-64 analogue of the RISC-V
     /// `INSTRET` CSR).
@@ -701,6 +699,13 @@ pub struct Cpu {
     /// Its cache of decoded instructions; allocated when first used. Not machine
     /// state: a record is checked against guest memory every time it is used.
     fast_cache: Vec<Fast>,
+    /// What runs compiled blocks, when something does; see [`jit`].
+    blocks: Option<Box<dyn jit::BlockHost>>,
+    jit_cache: Vec<jit::Slot>,
+    /// Where in RAM the running block's own code is, and how long.
+    jit_span: (usize, usize),
+    /// Instructions compiled blocks have run.
+    jit_insns: u64,
     /// The instruction now running touched a device. Set by the MMIO paths,
     /// cleared by the fast path before each instruction; see [`Cpu::run_quiet`].
     noisy: bool,
@@ -833,6 +838,7 @@ impl Cpu {
             r: [0; 16],
             rip: RAM_BASE,
             rflags: 0x2, // bit 1 is reserved-1
+            jit_val: 0,
             insns: 0,
             int_counts: Box::new([0; 256]),
             mmu_stats: MmuStats::default(),
@@ -850,6 +856,10 @@ impl Cpu {
             sti_shadow: false,
             fast: true,
             fast_cache: Vec::new(),
+            blocks: None,
+            jit_cache: Vec::new(),
+            jit_span: (0, 0),
+            jit_insns: 0,
             noisy: false,
             ram: vec![0u8; ram_bytes],
             fault: None,
@@ -1762,6 +1772,16 @@ impl Cpu {
     fn run_quiet(&mut self, mut i: u64, max_steps: u64) -> Result<u64, Halt> {
         let from = i;
         while i < max_steps {
+            // A compiled block for the code here, when it fits in what may run
+            // before the next step with something to check.
+            if self.blocks.is_some() {
+                let n = self.run_block(self.quiet_room(i, max_steps));
+                if n > 0 {
+                    self.skip_quiet(n);
+                    i += n;
+                    continue;
+                }
+            }
             let Some(sys) = self.sys.as_mut() else { break };
             if sys.tdiv.wrapping_add(1) % TICK_DIV == 0
                 || (i & 0x3ff == 0 && sys.virtionet.is_some())
@@ -6276,8 +6296,10 @@ enum StringOp {
 // `step`. It is a cache and nothing more: a machine runs the same with it off.
 
 #[path = "x64_jit.rs"]
-#[allow(dead_code)]
 mod jit;
+#[cfg(any(test, feature = "jit-wasmi"))]
+pub use jit::wasmi_host::WasmiBlocks;
+pub use jit::{BlockHost, BLOCK_STATE_BYTES, BLOCK_STATE_WORDS};
 
 /// Records in the cache; a power of two.
 const FAST_SLOTS: usize = 1 << 14;
