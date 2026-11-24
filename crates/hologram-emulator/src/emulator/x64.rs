@@ -2817,6 +2817,10 @@ impl Cpu {
             }
         }
         let op = self.fetch_u8();
+        // The XMM registers are a quarter of a kilobyte, and only the two-byte
+        // opcode map writes them: they are kept for a rollback only then, not
+        // copied on every instruction.
+        let snap_xmm = (op == 0x0f).then_some(self.xmm);
         let size: u8 = if rex & 8 != 0 {
             8
         } else if opsz {
@@ -3707,6 +3711,9 @@ impl Cpu {
         // demand-paging of boot data through `early_top_pgt`).
         if let Some(pf) = self.fault.take() {
             self.restore_snapshot(snap);
+            if let Some(xmm) = snap_xmm {
+                self.xmm = xmm;
+            }
             self.rip = start;
             self.cr2 = pf.addr;
             self.raise_exception(VEC_PAGE_FAULT, pf.error, true);
@@ -3724,7 +3731,6 @@ impl Cpu {
             rflags: self.rflags,
             seg: self.seg,
             cpl: self.cpl,
-            xmm: self.xmm,
         }
     }
 
@@ -3735,7 +3741,6 @@ impl Cpu {
         self.rflags = s.rflags;
         self.seg = s.seg;
         self.cpl = s.cpl;
-        self.xmm = s.xmm;
     }
 }
 
@@ -3749,7 +3754,6 @@ struct RegSnapshot {
     rflags: u64,
     seg: [Seg; 6],
     cpl: u8,
-    xmm: [u128; 16],
 }
 
 // The guest-physical layout the 64-bit boot protocol uses (a low region below
