@@ -47,6 +47,9 @@ pub enum Halt {
     /// An unsupported or malformed instruction was hit (the core does not yet
     /// implement it) — carries the faulting `rip`.
     Undefined(u64),
+    /// A machine resumed with its RAM by name reached a page it could not have,
+    /// or one that was not what its name names — carries the page's index.
+    PageMissing(u64),
 }
 
 /// `RFLAGS` bits the integer core maintains.
@@ -632,6 +635,9 @@ pub struct MmuStats {
 
 #[path = "x64_fpu.rs"]
 mod fpu;
+#[path = "x64_pager.rs"]
+mod pager;
+pub use pager::PageSource;
 
 /// The x86-64 long-mode integer core.
 pub struct Cpu {
@@ -677,6 +683,8 @@ pub struct Cpu {
     xmm: [u128; 16],
     /// The x87 floating-point unit (`x64_fpu.rs`).
     fpu: fpu::Fpu,
+    /// The pages a machine resumed by name is still waiting for (`x64_pager.rs`).
+    pager: Option<Box<pager::Pager>>,
     /// Tests only: which physical pages the processor reached, when sized.
     #[cfg(test)]
     touched: core::cell::RefCell<Vec<u8>>,
@@ -835,6 +843,7 @@ impl Cpu {
             dr: [0; 8],
             xmm: [0; 16],
             fpu: fpu::Fpu::default(),
+            pager: None,
             #[cfg(test)]
             touched: core::cell::RefCell::new(Vec::new()),
             cr0: 0,
@@ -1037,6 +1046,7 @@ impl Cpu {
         // interpreter cost). It holds only successful (present) walks; a miss or a
         // not-present page falls through to the full walk below.
         if !self.paging() {
+            self.ensure_page(vaddr);
             return vaddr;
         }
         let pcid = self.active_pcid();
@@ -1067,6 +1077,7 @@ impl Cpu {
                 from_tlb = true;
                 (e.frame, e.writable, e.user_ok, e.no_exec, None)
             } else {
+                self.ensure_walk(vaddr);
                 match self.walk(vaddr) {
                     Ok((pa, w, u, lf, x)) => {
                         self.mmu_stats.tlb_fills += 1;
@@ -1103,6 +1114,7 @@ impl Cpu {
             // denial sourced from the TLB, re-walk to confirm before faulting (qemu's
             // hardware TLB is always coherent; ours must be made so on the fault edge).
             if from_tlb {
+                self.ensure_walk(vaddr);
                 if let Ok((pa, w, u, lf, x)) = self.walk(vaddr) {
                     self.tlb[set] = TlbEntry {
                         tag: page,
@@ -1241,8 +1253,12 @@ impl Cpu {
     /// them as raw physical offsets would return zero and vector every fault to
     /// `RIP 0`. A non-faulting walk (the CPU's own table access never page-faults
     /// against the kernel's permanently-mapped descriptor tables).
-    fn rd_virt(&self, vaddr: u64, size: u8) -> u64 {
+    fn rd_virt(&mut self, vaddr: u64, size: u8) -> u64 {
+        if self.sys.is_some() {
+            self.ensure_walk(vaddr);
+        }
         let pa = self.sys.as_ref().map_or(vaddr, |_| self.translate(vaddr));
+        self.ensure_page(pa);
         self.rd_phys(pa, size)
     }
 
@@ -1318,7 +1334,14 @@ impl Cpu {
     #[must_use]
     pub fn peek(&self, vaddr: u64, n: usize) -> Vec<u8> {
         (0..n as u64)
-            .map(|i| self.rd_virt(vaddr + i, 1) as u8)
+            .map(|i| {
+                self.rd_phys(
+                    self.sys
+                        .as_ref()
+                        .map_or(vaddr + i, |_| self.translate(vaddr + i)),
+                    1,
+                ) as u8
+            })
             .collect()
     }
 
@@ -1677,6 +1700,9 @@ impl Cpu {
             match self.step() {
                 Ok(()) => self.insns = self.insns.wrapping_add(1),
                 Err(h) => return h,
+            }
+            if let Some(page) = self.pager.as_ref().and_then(|p| p.failed) {
+                return Halt::PageMissing(page);
             }
             #[cfg(feature = "cc44-trace")]
             if self.rip < 0x1000 && prev_rip >= 0x1000 {
@@ -2431,6 +2457,10 @@ impl Cpu {
         super::devbus::GuestRam {
             ram: &mut self.ram,
             base: RAM_BASE,
+            present: self
+                .pager
+                .as_deref_mut()
+                .map(|p| p as &mut dyn super::devbus::Present),
         }
     }
 
@@ -2759,6 +2789,9 @@ impl Cpu {
     /// driver would build in RAM.
     #[doc(hidden)]
     pub fn vv_ram_write(&mut self, pa: u64, bytes: &[u8]) {
+        if let Some(pager) = self.pager.as_mut() {
+            pager.ensure_range(&mut self.ram, pa - RAM_BASE, bytes.len() as u64);
+        }
         let o = (pa - RAM_BASE) as usize;
         self.ram[o..o + bytes.len()].copy_from_slice(bytes);
     }
@@ -4422,7 +4455,7 @@ impl Cpu {
 
     /// The kernel stack for a ring transition: `RSP0` (IST 0) or the indexed IST
     /// entry from the TSS the kernel loaded with `LTR`.
-    fn tss_stack(&self, ist: u64) -> u64 {
+    fn tss_stack(&mut self, ist: u64) -> u64 {
         let base = self.sys().tr_base;
         if base == 0 {
             return 0;
@@ -6229,6 +6262,10 @@ impl Cpu {
     /// The same machine state always gives the same bytes.
     #[must_use]
     pub fn snapshot(&self) -> Vec<u8> {
+        assert!(
+            self.pager.is_none(),
+            "a machine resumed by name is snapshotted after Cpu::materialize"
+        );
         let sys = self.sys();
         let mut out = Vec::new();
         let o = &mut out;
@@ -6678,6 +6715,10 @@ impl Cpu {
         store: &dyn hologram_space::KappaStore,
     ) -> Result<Vec<u8>, hologram_space::StoreError> {
         use hologram_space::StoreError;
+        assert!(
+            self.pager.is_none(),
+            "a machine resumed by name is suspended after Cpu::materialize"
+        );
         let sys = self.sys();
         let mut out = Vec::new();
         let o = &mut out;
@@ -6732,7 +6773,18 @@ impl Cpu {
         manifest: &[u8],
         store: Box<dyn hologram_space::KappaStore>,
     ) -> Result<Self, super::ResumeError> {
+        Ok(Self::resume_named(manifest, store, true)?.0)
+    }
+
+    /// The manifest read back: the machine, and the names of the RAM pages it
+    /// did not read (all of them when `eager` is false, none when true).
+    fn resume_named(
+        manifest: &[u8],
+        store: Box<dyn hologram_space::KappaStore>,
+        eager: bool,
+    ) -> Result<(Self, BTreeMap<u64, [u8; 32]>), super::ResumeError> {
         use super::ResumeError;
+        let mut names = BTreeMap::new();
         use super::SnapshotError::{Malformed, Truncated};
         let mut r = super::SnapshotReader::new(manifest);
         if r.bytes(4)? != MANIFEST_MAGIC || r.u32()? != SNAPSHOT_VERSION {
@@ -6781,6 +6833,10 @@ impl Cpu {
             }
             next = i + 1;
             let digest: [u8; 32] = r.bytes(32)?.try_into().map_err(|_| Truncated)?;
+            if !eager {
+                names.insert(i, digest);
+                continue;
+            }
             let k = hologram_space::piece::blake3_kappa(&digest);
             let bytes = pages
                 .get(&k)
@@ -6802,7 +6858,7 @@ impl Cpu {
         }
         cpu.ram = ram;
         cpu.sys = Some(Box::new(sys));
-        Ok(cpu)
+        Ok((cpu, names))
     }
 }
 
@@ -7226,16 +7282,30 @@ mod tests {
         let path = std::env::var("SNAPSHOT").expect("SNAPSHOT names a snapshot file");
         let bytes = std::fs::read(path).expect("read the snapshot");
         let cpu = Cpu::restore(&bytes).expect("a snapshot");
-        let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
-        let pages: Vec<&[u8]> = cpu.ram.chunks(4096).filter(|p| p.iter().any(|&b| b != 0)).collect();
+        let fnv = |b: &[u8]| {
+            b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+                (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3)
+            })
+        };
+        let pages: Vec<&[u8]> = cpu
+            .ram
+            .chunks(4096)
+            .filter(|p| p.iter().any(|&b| b != 0))
+            .collect();
         let mut ram: HashMap<u64, usize> = HashMap::new();
         for p in &pages {
             *ram.entry(fnv(p)).or_default() += 1;
         }
-        let (sectors, occ) = cpu.sys().virtio.as_ref().map(|d| d.disk.occupied()).unwrap_or((0, Vec::new()));
+        let (sectors, occ) = cpu
+            .sys()
+            .virtio
+            .as_ref()
+            .map(|d| d.disk.occupied())
+            .unwrap_or((0, Vec::new()));
         let mut blocks: HashMap<u64, Vec<u8>> = HashMap::new();
         for (i, s) in &occ {
-            blocks.entry(i / 8).or_insert_with(|| vec![0; 4096])[(*i as usize % 8) * 512..][..512].copy_from_slice(s);
+            blocks.entry(i / 8).or_insert_with(|| vec![0; 4096])[(*i as usize % 8) * 512..][..512]
+                .copy_from_slice(s);
         }
         let disk: HashMap<u64, usize> = blocks.values().fold(HashMap::new(), |mut m, b| {
             *m.entry(fnv(b)).or_default() += 1;
@@ -7258,7 +7328,7 @@ mod tests {
         );
     }
 
-/// How much of a snapshot's RAM a first session reaches: resume it, flush the
+    /// How much of a snapshot's RAM a first session reaches: resume it, flush the
     /// TLB so every page is reached through a translation, idle at the prompt,
     /// then run a few commands. A measurement, printed; `SNAPSHOT` names an
     /// uncompressed snapshot.
@@ -7270,7 +7340,11 @@ mod tests {
         cpu.flush_tlb();
         let pages = cpu.ram.len() / 4096;
         *cpu.touched.borrow_mut() = vec![0; pages];
-        let live: Vec<bool> = cpu.ram.chunks(4096).map(|p| p.iter().any(|&b| b != 0)).collect();
+        let live: Vec<bool> = cpu
+            .ram
+            .chunks(4096)
+            .map(|p| p.iter().any(|&b| b != 0))
+            .collect();
         let count = |cpu: &Cpu| {
             let t = cpu.touched.borrow();
             let all = t.iter().filter(|&&x| x == 1).count();
@@ -7283,13 +7357,93 @@ mod tests {
         };
         let _ = cpu.run(50_000_000);
         report("idle at the prompt, 50 M instructions", &cpu);
-        for line in ["ls /", "cat /etc/alpine-release; uname -a", "apk --version; apk info | head -3", "echo $((6*7)) > /tmp/x; cat /tmp/x; ps | head -5"] {
+        for line in [
+            "ls /",
+            "cat /etc/alpine-release; uname -a",
+            "apk --version; apk info | head -3",
+            "echo $((6*7)) > /tmp/x; cat /tmp/x; ps | head -5",
+        ] {
             cpu.feed_console(format!("{line}\n").as_bytes());
             let _ = cpu.run(400_000_000);
             report(&format!("after {line:?}"), &cpu);
         }
         let console = String::from_utf8_lossy(cpu.console()).into_owned();
-        eprintln!("--- console tail:\n{}", &console[console.len().saturating_sub(700)..]);
+        eprintln!(
+            "--- console tail:\n{}",
+            &console[console.len().saturating_sub(700)..]
+        );
+    }
+
+    /// A machine resumed with its RAM by name runs exactly as one resumed with
+    /// all of it: the same first session (idle at the prompt, then commands)
+    /// from the same manifest ends in the same registers, flags, instruction
+    /// count, console and, once the rest is fetched, the same RAM. Prints how
+    /// many pages the lazy one fetched. `SNAPSHOT` names an uncompressed snapshot.
+    #[test]
+    #[ignore = "resumes a snapshot file named by SNAPSHOT twice"]
+    fn a_machine_resumed_by_name_runs_as_one_resumed_whole() {
+        use hologram_space::{KappaStore, MemKappaStore};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        struct Source(MemKappaStore, Arc<AtomicU64>);
+        impl PageSource for Source {
+            fn page(&mut self, _index: u64, digest: &[u8; 32]) -> Option<Vec<u8>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0
+                    .get(&hologram_space::piece::blake3_kappa(digest))
+                    .ok()
+                    .flatten()
+                    .map(|b| b.as_ref().to_vec())
+            }
+        }
+        let path = std::env::var("SNAPSHOT").expect("SNAPSHOT names a snapshot file");
+        let whole = Cpu::restore(&std::fs::read(path).expect("read")).expect("a snapshot");
+        let stores: Vec<MemKappaStore> = (0..3).map(|_| MemKappaStore::new()).collect();
+        let manifest = whole.suspend_into(&stores[0]).expect("names");
+        assert_eq!(whole.suspend_into(&stores[1]).expect("names"), manifest);
+        assert_eq!(whole.suspend_into(&stores[2]).expect("names"), manifest);
+        let mut stores = stores.into_iter();
+        let mut eager =
+            Cpu::resume_from(&manifest, Box::new(stores.next().unwrap())).expect("eager");
+        let fetched = Arc::new(AtomicU64::new(0));
+        let mut lazy = Cpu::resume_lazy(
+            &manifest,
+            Box::new(stores.next().unwrap()),
+            Box::new(Source(stores.next().unwrap(), fetched.clone())),
+        )
+        .expect("lazy");
+        // The lazy resume flushed its TLB; so does the eager one here, so both walk the same.
+        eager.flush_tlb();
+        let total = lazy.absent_pages();
+        let session = |cpu: &mut Cpu| {
+            let mut halts = vec![cpu.run(50_000_000)];
+            for line in [
+                "ls /",
+                "cat /etc/alpine-release; uname -a",
+                "echo $((6*7)) > /tmp/x; cat /tmp/x; ls /workspace",
+            ] {
+                cpu.feed_console(format!("{line}\n").as_bytes());
+                halts.push(cpu.run(400_000_000));
+            }
+            halts
+        };
+        let (he, hl) = (session(&mut eager), session(&mut lazy));
+        let used = fetched.load(Ordering::Relaxed);
+        eprintln!(
+            "lazy: {used} of {total} pages fetched in the session ({} MiB of {} MiB)",
+            used >> 8,
+            total >> 8
+        );
+        assert_eq!(he, hl);
+        assert_eq!(lazy.missing_page(), None);
+        assert_eq!(eager.insns, lazy.insns);
+        assert_eq!(eager.r, lazy.r);
+        assert_eq!((eager.rip, eager.rflags), (lazy.rip, lazy.rflags));
+        assert_eq!(eager.console(), lazy.console());
+        assert!(lazy.materialize());
+        assert_eq!(lazy.absent_pages(), 0);
+        assert!(eager.ram == lazy.ram, "the same RAM, byte for byte");
+        assert_eq!(eager.snapshot(), lazy.snapshot(), "the same machine");
     }
 
     #[test]
