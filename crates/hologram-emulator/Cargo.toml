@@ -17,6 +17,9 @@ spin = { workspace = true }
 # `codemodule` heap (feature-gated): the no_std wasm container's global allocator. Optional so it is
 # absent from every non-codemodule build.
 dlmalloc = { version = "0.2", features = ["global"], optional = true }
+# `jit-wasmi` (feature-gated): runs the x86-64 compiler tier's blocks in a WebAssembly interpreter,
+# for tests that compare them with the x86-64 interpreter.
+wasmi = { version = "=2.0.0-beta.2", default-features = false, optional = true }
 
 # The system-emulator codemodule (ADR-009 execution surface) is built FROM this crate as a wasm32
 # `cdylib` — `scripts/build-emulator.sh` runs `cargo rustc -p hologram-emulator --features codemodule
@@ -37,3 +40,10 @@ cc44-trace = ["std"]
 # `#[panic_handler]`/`#[global_allocator]` must never enter a normal std lib link). Absorbs the former
 # `hologram-emulator-codemodule` crate.
 codemodule = ["dep:dlmalloc"]
+# `jit-wasmi` (off by default, tests only) exposes `WasmiBlocks`, a host for the x86-64 compiler
+# tier's blocks that needs nothing but this crate.
+jit-wasmi = ["dep:wasmi"]
+
+[dev-dependencies]
+# Runs the x86-64 compiler tier's WebAssembly beside the interpreter, in tests only.
+wasmi = { version = "=2.0.0-beta.2", default-features = false }
