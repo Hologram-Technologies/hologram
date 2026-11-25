@@ -677,6 +677,9 @@ pub struct Cpu {
     xmm: [u128; 16],
     /// The x87 floating-point unit (`x64_fpu.rs`).
     fpu: fpu::Fpu,
+    /// Tests only: which physical pages the processor reached, when sized.
+    #[cfg(test)]
+    touched: core::cell::RefCell<Vec<u8>>,
     /// The six segment registers (`ES,CS,SS,DS,FS,GS` — indexed by [`SegId`]).
     /// In long mode the bases are 0 except `FS`/`GS`; `CS.long` selects 64-bit.
     seg: [Seg; 6],
@@ -832,6 +835,8 @@ impl Cpu {
             dr: [0; 8],
             xmm: [0; 16],
             fpu: fpu::Fpu::default(),
+            #[cfg(test)]
+            touched: core::cell::RefCell::new(Vec::new()),
             cr0: 0,
             cr2: 0,
             cr3: 0,
@@ -1113,6 +1118,8 @@ impl Cpu {
                     if !denied(w, u, x) {
                         self.mmu_stats.tlb_revalidations += 1;
                         self.set_accessed_dirty(lf, write);
+                        #[cfg(test)]
+                        self.touch(pa);
                         return (pa & !0xfff) | (vaddr & 0xfff);
                     }
                 }
@@ -1132,7 +1139,16 @@ impl Cpu {
         if let Some(lf) = walk_leaf {
             self.set_accessed_dirty(lf, write);
         }
+        #[cfg(test)]
+        self.touch(frame);
         frame | (vaddr & 0xfff)
+    }
+
+    #[cfg(test)]
+    fn touch(&self, pa: u64) {
+        if let Some(t) = self.touched.borrow_mut().get_mut((pa >> 12) as usize) {
+            *t = 1;
+        }
     }
 
     /// Flush the whole software TLB (bump the global generation) — the architected
@@ -1208,6 +1224,8 @@ impl Cpu {
 
     /// A raw physical read (the page-table walk reads physical memory directly).
     fn rd_phys(&self, addr: u64, size: u8) -> u64 {
+        #[cfg(test)]
+        self.touch(addr);
         let a = addr as usize;
         let mut v = 0u64;
         for i in 0..size as usize {
@@ -7195,6 +7213,83 @@ mod tests {
         let back = Cpu::restore(&bytes).expect("restores");
         assert_eq!(back.ram.len(), 64 << 20);
         assert_eq!(back.ram, cpu.ram);
+    }
+
+    /// What a snapshot is made of: RAM's non-zero pages, the disk's occupied
+    /// sectors as 4 KiB blocks, how many of each are repeats, and how many RAM
+    /// pages are byte for byte a block of the disk (a page cache holding the
+    /// disk). A measurement, printed; `SNAPSHOT` names an uncompressed snapshot.
+    #[test]
+    #[ignore = "measures a snapshot file named by SNAPSHOT"]
+    fn what_a_snapshot_is_made_of() {
+        use std::collections::HashMap;
+        let path = std::env::var("SNAPSHOT").expect("SNAPSHOT names a snapshot file");
+        let bytes = std::fs::read(path).expect("read the snapshot");
+        let cpu = Cpu::restore(&bytes).expect("a snapshot");
+        let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
+        let pages: Vec<&[u8]> = cpu.ram.chunks(4096).filter(|p| p.iter().any(|&b| b != 0)).collect();
+        let mut ram: HashMap<u64, usize> = HashMap::new();
+        for p in &pages {
+            *ram.entry(fnv(p)).or_default() += 1;
+        }
+        let (sectors, occ) = cpu.sys().virtio.as_ref().map(|d| d.disk.occupied()).unwrap_or((0, Vec::new()));
+        let mut blocks: HashMap<u64, Vec<u8>> = HashMap::new();
+        for (i, s) in &occ {
+            blocks.entry(i / 8).or_insert_with(|| vec![0; 4096])[(*i as usize % 8) * 512..][..512].copy_from_slice(s);
+        }
+        let disk: HashMap<u64, usize> = blocks.values().fold(HashMap::new(), |mut m, b| {
+            *m.entry(fnv(b)).or_default() += 1;
+            m
+        });
+        let in_disk = pages.iter().filter(|p| disk.contains_key(&fnv(p))).count();
+        eprintln!(
+            "snapshot {} bytes\nRAM {} MiB: {} non-zero pages ({} MiB), {} distinct\ndisk {} sectors declared: {} occupied 4 KiB blocks ({} MiB), {} distinct\nRAM pages that are a disk block: {} ({} MiB)",
+            bytes.len(),
+            cpu.ram.len() >> 20,
+            pages.len(),
+            pages.len() >> 8,
+            ram.len(),
+            sectors,
+            blocks.len(),
+            blocks.len() >> 8,
+            disk.len(),
+            in_disk,
+            in_disk >> 8,
+        );
+    }
+
+/// How much of a snapshot's RAM a first session reaches: resume it, flush the
+    /// TLB so every page is reached through a translation, idle at the prompt,
+    /// then run a few commands. A measurement, printed; `SNAPSHOT` names an
+    /// uncompressed snapshot.
+    #[test]
+    #[ignore = "measures a snapshot file named by SNAPSHOT"]
+    fn what_a_first_session_touches() {
+        let path = std::env::var("SNAPSHOT").expect("SNAPSHOT names a snapshot file");
+        let mut cpu = Cpu::restore(&std::fs::read(path).expect("read")).expect("a snapshot");
+        cpu.flush_tlb();
+        let pages = cpu.ram.len() / 4096;
+        *cpu.touched.borrow_mut() = vec![0; pages];
+        let live: Vec<bool> = cpu.ram.chunks(4096).map(|p| p.iter().any(|&b| b != 0)).collect();
+        let count = |cpu: &Cpu| {
+            let t = cpu.touched.borrow();
+            let all = t.iter().filter(|&&x| x == 1).count();
+            let nonzero = t.iter().zip(&live).filter(|(&x, &l)| x == 1 && l).count();
+            (all, nonzero)
+        };
+        let report = |what: &str, cpu: &Cpu| {
+            let (all, nonzero) = count(cpu);
+            eprintln!("{what}: {all} pages reached, {nonzero} of them non-zero in the snapshot ({} MiB of {} MiB non-zero)", nonzero >> 8, live.iter().filter(|&&l| l).count() >> 8);
+        };
+        let _ = cpu.run(50_000_000);
+        report("idle at the prompt, 50 M instructions", &cpu);
+        for line in ["ls /", "cat /etc/alpine-release; uname -a", "apk --version; apk info | head -3", "echo $((6*7)) > /tmp/x; cat /tmp/x; ps | head -5"] {
+            cpu.feed_console(format!("{line}\n").as_bytes());
+            let _ = cpu.run(400_000_000);
+            report(&format!("after {line:?}"), &cpu);
+        }
+        let console = String::from_utf8_lossy(cpu.console()).into_owned();
+        eprintln!("--- console tail:\n{}", &console[console.len().saturating_sub(700)..]);
     }
 
     #[test]
