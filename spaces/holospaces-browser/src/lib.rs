@@ -2244,8 +2244,97 @@ impl X64Workspace {
     /// its non-zero pages, the platform devices, the rootfs disk and the workspace
     /// files. The x64 analogue of [`Workspace::suspend`]. The same machine state
     /// always gives the same bytes, so the bytes can be named by their content.
-    pub fn suspend(&self) -> Vec<u8> {
-        self.cpu.snapshot()
+    /// A machine resumed by name first fetches the pages it has not reached.
+    pub fn suspend(&mut self) -> Result<Vec<u8>, JsValue> {
+        if !self.cpu.materialize() {
+            return Err(JsValue::from_str("the machine's RAM could not all be fetched, so it cannot be suspended"));
+        }
+        Ok(self.cpu.snapshot())
+    }
+
+    /// Suspend to names: `[manifest, labels, pieces]`, where the manifest holds
+    /// the machine's state and, in place of RAM and the disk, the BLAKE3 name of
+    /// every non-zero 4 KiB page and every occupied sector; `labels[i]` names
+    /// `pieces[i]`. A build publishes the pieces by name; [`resume_lazy`] takes
+    /// them back one by one as the machine reaches them.
+    ///
+    /// [`resume_lazy`]: X64Workspace::resume_lazy
+    #[wasm_bindgen(js_name = suspendNamed)]
+    pub fn suspend_named(&mut self) -> Result<js_sys::Array, JsValue> {
+        if !self.cpu.materialize() {
+            return Err(JsValue::from_str("the machine's RAM could not all be fetched"));
+        }
+        let store = MemKappaStore::new();
+        let manifest = self.cpu.suspend_into(&store).map_err(js_err)?;
+        let labels = js_sys::Array::new();
+        let pieces = js_sys::Array::new();
+        let mut held = store.iterate();
+        held.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for label in held {
+            if let Some(bytes) = store.get(&label).map_err(js_err)? {
+                labels.push(&JsValue::from_str(label.as_str()));
+                pieces.push(&js_sys::Uint8Array::from(&bytes[..]));
+            }
+        }
+        Ok(js_sys::Array::of3(&js_sys::Uint8Array::from(&manifest[..]), &labels, &pieces))
+    }
+
+    /// Resume from a manifest [`suspend_named`] gave, with nothing of RAM or the
+    /// disk read now. `disk(label)` and `page(index, label)` are the page's own
+    /// functions, called synchronously when the machine first reaches a sector or
+    /// a RAM page, giving its bytes (a `Uint8Array`) or `undefined`; every piece
+    /// is taken only if it is what its name names. The worker usually answers
+    /// from what it already fetched, and pushes pages ahead of need with
+    /// [`provide_page`].
+    ///
+    /// [`suspend_named`]: X64Workspace::suspend_named
+    /// [`provide_page`]: X64Workspace::provide_page
+    #[wasm_bindgen(js_name = resumeLazy)]
+    pub fn resume_lazy(manifest: &[u8], disk: js_sys::Function, page: js_sys::Function) -> Result<X64Workspace, JsValue> {
+        let store = Box::new(PageStore { held: MemKappaStore::new(), fetch: disk });
+        let cpu = x64::Cpu::resume_lazy(manifest, store, Box::new(PagePages { fetch: page })).map_err(js_err)?;
+        Ok(X64Workspace { cpu, halted: false, console_cursor: 0, router: None })
+    }
+
+    /// Install RAM page `index` ahead of need; `false` when it is present already
+    /// or the bytes are not what its name names.
+    #[wasm_bindgen(js_name = providePage)]
+    pub fn provide_page(&mut self, index: f64, bytes: &[u8]) -> bool {
+        self.cpu.provide_page(index as u64, bytes)
+    }
+
+    /// Every piece a machine resumed by name may still fetch, 37 bytes each: a
+    /// kind (0 a 4 KiB RAM page, 1 a 512-byte disk sector), its index (u32,
+    /// little-endian) and its BLAKE3 digest. RAM pages first, in index order,
+    /// then sectors in sector order: one canonical order a build and a page
+    /// both derive, so packs of pieces need no index of their own.
+    #[must_use]
+    pub fn names(&self) -> Vec<u8> {
+        let pages = self.cpu.absent_page_names();
+        let sectors = self.cpu.disk_sector_names();
+        let mut out = Vec::with_capacity((pages.len() + sectors.len()) * 37);
+        for (kind, list) in [(0u8, pages), (1u8, sectors)] {
+            for (i, d) in list {
+                out.push(kind);
+                out.extend_from_slice(&(i as u32).to_le_bytes());
+                out.extend_from_slice(&d);
+            }
+        }
+        out
+    }
+
+    /// How many RAM pages the machine is still waiting for.
+    #[wasm_bindgen(js_name = absentPages)]
+    #[must_use]
+    pub fn absent_pages(&self) -> f64 {
+        self.cpu.absent_pages() as f64
+    }
+
+    /// The RAM page the machine stopped for, having been unable to get it.
+    #[wasm_bindgen(js_name = missingPage)]
+    #[must_use]
+    pub fn missing_page(&self) -> Option<f64> {
+        self.cpu.missing_page().map(|p| p as f64)
     }
 
     /// Resume a machine from the bytes [`suspend`](X64Workspace::suspend) gave,
@@ -2652,5 +2741,83 @@ impl X64Workspace {
     #[must_use]
     pub fn halted(&self) -> bool {
         self.halted
+    }
+}
+
+/// Named content reached through the page: what the machine's disk reads is
+/// fetched by its label from `fetch` (a JavaScript function, label → bytes or
+/// `undefined`), taken only if it is that label, and kept here once it is.
+/// Writes stay here. JavaScript functions are not `Send`; this build runs on
+/// one thread, so the store is never shared across threads.
+struct PageStore {
+    held: MemKappaStore,
+    fetch: js_sys::Function,
+}
+// SAFETY: wasm32 here is single-threaded; the store never crosses a thread.
+unsafe impl Send for PageStore {}
+// SAFETY: as above.
+unsafe impl Sync for PageStore {}
+
+impl KappaStore for PageStore {
+    fn put(&self, axis: &str, bytes: &[u8]) -> Result<hologram_space::KappaLabel71, hologram_space::StoreError> {
+        self.held.put(axis, bytes)
+    }
+    fn get(&self, kappa: &hologram_space::KappaLabel71) -> Result<Option<Bytes>, hologram_space::StoreError> {
+        if let Some(bytes) = self.held.get(kappa)? {
+            return Ok(Some(bytes));
+        }
+        let Ok(value) = self.fetch.call1(&JsValue::NULL, &JsValue::from_str(kappa.as_str())) else {
+            return Ok(None);
+        };
+        if value.is_undefined() || value.is_null() {
+            return Ok(None);
+        }
+        let bytes = js_sys::Uint8Array::new(&value).to_vec();
+        if hologram_space::kappa::address_bytes(&bytes) != *kappa {
+            return Ok(None);
+        }
+        self.held.put("blake3", &bytes)?;
+        self.held.get(kappa)
+    }
+    /// Every name is obtainable here: what is not held is fetched when read, and
+    /// `get` takes it only if it is what its name names (a sector that cannot be
+    /// had stops the machine; it is never read as zeros).
+    fn contains(&self, _kappa: &hologram_space::KappaLabel71) -> bool {
+        true
+    }
+    fn pin(&self, kappa: &hologram_space::KappaLabel71) -> Result<(), hologram_space::StoreError> {
+        self.held.pin(kappa)
+    }
+    fn unpin(&self, kappa: &hologram_space::KappaLabel71) -> Result<(), hologram_space::StoreError> {
+        self.held.unpin(kappa)
+    }
+    fn iterate(&self) -> Vec<hologram_space::KappaLabel71> {
+        self.held.iterate()
+    }
+    fn pinned_roots(&self) -> Vec<hologram_space::KappaLabel71> {
+        self.held.pinned_roots()
+    }
+    fn approximate_count(&self) -> usize {
+        self.held.approximate_count()
+    }
+    fn approximate_bytes(&self) -> u64 {
+        self.held.approximate_bytes()
+    }
+}
+
+/// RAM pages reached through the page: `fetch(index, label)` gives a page's
+/// bytes or `undefined`; the core checks them against the name.
+struct PagePages {
+    fetch: js_sys::Function,
+}
+
+impl x64::PageSource for PagePages {
+    fn page(&mut self, index: u64, digest: &[u8; 32]) -> Option<Vec<u8>> {
+        let label = hologram_space::piece::blake3_kappa(digest);
+        let value = self.fetch.call2(&JsValue::NULL, &JsValue::from_f64(index as f64), &JsValue::from_str(label.as_str())).ok()?;
+        if value.is_undefined() || value.is_null() {
+            return None;
+        }
+        Some(js_sys::Uint8Array::new(&value).to_vec())
     }
 }
