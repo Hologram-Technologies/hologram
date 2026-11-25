@@ -368,12 +368,16 @@ impl Nat {
                     c.fin_sent = true;
                 }
             }
-            // 4. Reap a fully-closed connection, or one idle past the threshold
-            //    (a dead peer / lingering TIME-WAIT) — bounding the table over time.
+            // 4. Reap a fully-closed connection, or a closing one idle past the
+            //    threshold (a lost FIN / lingering TIME-WAIT) — bounding the table
+            //    over time. An open connection is never reaped for being quiet:
+            //    a host that takes long to answer (a router across the network,
+            //    whose wait is counted in polls, not time) is not a dead one.
             self.conns[i].idle = self.conns[i].idle.saturating_add(1);
             let c = &self.conns[i];
             let closed = c.guest_fin && c.fin_sent && c.snd_una == c.snd_nxt;
-            if closed || c.idle >= IDLE_REAP_POLLS {
+            let closing = c.guest_fin || c.fin_sent || status == EgressStatus::Closed;
+            if closed || (closing && c.idle >= IDLE_REAP_POLLS) {
                 egress.close(c.eid);
                 self.conns.remove(i);
                 continue;
@@ -1974,6 +1978,52 @@ mod tests {
         assert_eq!(nat.name_of([10, 0, 2, 9]), None);
         nat.on_guest_frame(&guest_tcp(40000, cdn, 80, 1000, 0, F_SYN, b""), &mut eg);
         assert_eq!(eg.0, Some((String::from("dl-cdn.alpinelinux.org"), 80)));
+    }
+
+    /// A connection whose host is slow to answer stays open however many polls
+    /// pass: the wait is not a dead peer.
+    #[test]
+    fn an_open_connection_waiting_on_its_host_is_not_reaped() {
+        let (mut egress, channel) = ChannelEgress::new();
+        let mut nat = Nat::new();
+        nat.on_guest_frame(
+            &guest_tcp(40000, [10, 0, 2, 9], 80, 1000, 0, F_SYN, b""),
+            &mut egress,
+        );
+        let id = u32::from_be_bytes(channel.drain_outbound()[0][1..5].try_into().unwrap());
+        let mut opened = vec![EGRESS_OP_OPENED];
+        opened.extend_from_slice(&id.to_be_bytes());
+        channel.feed_inbound(&opened);
+        nat.poll(&mut egress);
+        let synack = nat.take_rx().expect("a SYN-ACK");
+        let iss = u32::from_be_bytes(synack[14 + 20 + 4..14 + 20 + 8].try_into().unwrap());
+        nat.on_guest_frame(
+            &guest_tcp(40000, [10, 0, 2, 9], 80, 1001, iss + 1, F_ACK, b""),
+            &mut egress,
+        );
+        nat.on_guest_frame(
+            &guest_tcp(
+                40000,
+                [10, 0, 2, 9],
+                80,
+                1001,
+                iss + 1,
+                F_ACK | F_PSH,
+                b"GET / HTTP/1.1\r\n\r\n",
+            ),
+            &mut egress,
+        );
+        for _ in 0..IDLE_REAP_POLLS + 10 {
+            nat.poll(&mut egress);
+        }
+        assert!(
+            !channel
+                .drain_outbound()
+                .iter()
+                .any(|f| f[0] == EGRESS_OP_CLOSE),
+            "the connection was not closed while its host had not answered"
+        );
+        assert_eq!(nat.conns.len(), 1);
     }
 
     /// The router learns a looked-up name: `OPEN_HOST` carries the port and the name.
