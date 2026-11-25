@@ -227,6 +227,10 @@ const L_REX: u32 = 12;
 const L_E: u32 = 13;
 /// (i32) A shift's last bit out (its CF).
 const L_C: u32 = 14;
+/// (i64) The sixteen general registers, while the function runs.
+const L_G0: u32 = 15;
+/// (i32) The function's answer, while its exit writes the registers back.
+const L_RET: u32 = 31;
 
 /// What a block reports of the last instruction it ran, as `step_fast` would
 /// leave it: bit 0 its REX prefix, bits 1-2 its segment prefix.
@@ -268,7 +272,7 @@ fn stop_helper() -> Vec<u8> {
     const FB: u32 = 5;
     const FR: u32 = 6;
     const TOP: u32 = 7;
-    let mut c = Code { b: Vec::new() };
+    let mut c = Code::new();
     c.uleb(1); // one run of locals:
     c.uleb(1); //   one i64, the sign bit's place
     c.op(0x7e);
@@ -428,11 +432,41 @@ struct Here {
 /// A function body under construction.
 struct Code {
     b: Vec<u8>,
+    /// How many `block`, `loop` and `if` are open here: a way out of the
+    /// function is a branch to its exit block, this many labels out.
+    depth: u32,
+    /// The general registers the function reads or writes, and writes (bit n
+    /// for register n): it loads the first into locals at its start, and stores
+    /// the second back on its way out.
+    used: u16,
+    written: u16,
 }
 
 impl Code {
+    fn new() -> Code {
+        Code {
+            b: Vec::new(),
+            depth: 0,
+            used: 0,
+            written: 0,
+        }
+    }
+    fn with(b: Vec<u8>) -> Code {
+        Code { b, ..Code::new() }
+    }
     fn op(&mut self, o: u8) {
+        match o {
+            0x02..=0x04 => self.depth += 1,                    // block, loop, if
+            0x0b => self.depth = self.depth.saturating_sub(1), // end
+            _ => {}
+        }
         self.b.push(o);
+    }
+    /// Leave the function with the i32 on the stack as its answer: through
+    /// its exit block, which writes the registers back.
+    fn exit(&mut self) {
+        self.op(0x0c); // br
+        self.uleb(u64::from(self.depth - 1));
     }
     fn uleb(&mut self, mut v: u64) {
         loop {
@@ -455,6 +489,11 @@ impl Code {
             }
             self.b.push(byte | 0x80);
         }
+    }
+    /// `local.set` of an i32 local.
+    fn set32(&mut self, local: u32) {
+        self.op(0x21);
+        self.uleb(u64::from(local));
     }
     fn get(&mut self, local: u32) {
         self.op(0x20);
@@ -514,26 +553,26 @@ impl Code {
     }
     /// Push general register `n`, its low `size` bytes.
     fn reg(&mut self, n: u8, size: u8) {
-        self.get(L_STATE);
-        self.load64(STATE_R + u32::from(n) * 8);
+        self.used |= 1 << n;
+        self.get(L_G0 + u32::from(n));
         self.mask(size);
     }
     /// Store local `from`, already cut to `size` bytes, in general register `n`
     /// as [`Cpu::store_rm`] does: a 32-bit write clears the upper half, an 8- or
     /// 16-bit write leaves the rest of the register.
     fn set_reg(&mut self, n: u8, size: u8, from: u32) {
-        self.get(L_STATE);
+        self.used |= 1 << n;
+        self.written |= 1 << n;
         if size >= 4 {
             self.get(from);
         } else {
-            self.get(L_STATE);
-            self.load64(STATE_R + u32::from(n) * 8);
+            self.get(L_G0 + u32::from(n));
             self.const64(!Cpu::mask(size));
             self.and();
             self.get(from);
             self.or();
         }
-        self.store64(STATE_R + u32::from(n) * 8);
+        self.set(L_G0 + u32::from(n));
     }
 
     /// Work out the flags of the pending instruction into `rflags`, as
@@ -652,7 +691,7 @@ impl Code {
         self.get(L_FR);
         self.op(0x10); // call
         self.uleb(u64::from(F_STOP));
-        self.op(0x0f); // return
+        self.exit();
         self.op(0x0b); // end
     }
     /// `i32.load` at the address on the stack plus `offset`.
@@ -751,7 +790,7 @@ impl Code {
         self.op(0x72); // i32.or
         self.const32(CHAIN);
         self.op(0x72);
-        self.op(0x0f); // return
+        self.exit();
         self.op(0x0b); // end
         self.ret(0, None);
     }
@@ -771,7 +810,7 @@ impl Code {
             None => self.get(L_REX),
         }
         self.op(0x72); // i32.or
-        self.op(0x0f); // return
+        self.exit();
     }
     /// Whether the jtlb holds the page of `L_ADDR` for an access of `size`
     /// bytes inside it (an i32), with the set's address left in `L_E`. `tag`
@@ -1621,7 +1660,9 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     pieces.first()?;
     let k = pieces.len();
     let index = |a: u64| pieces.iter().position(|p| p.start() == a);
-    let mut c = Code { b: Vec::new() };
+    let mut c = Code::new();
+    // Inside the exit block (opened below, around all of this).
+    c.depth = 1;
     c.get(L_ACC);
     c.const32(3);
     c.op(0x76); // i32.shr_u
@@ -1716,18 +1757,43 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     }
     c.op(0x0b); // end of the loop
     c.op(0x00); // unreachable
+    c.op(0x0b); // end of the exit block: its answer is on the stack
+                // The way out: the answer kept, the registers written back.
+    c.set32(L_RET);
+    for n in 0..16u32 {
+        if c.written & 1 << n != 0 {
+            c.get(L_STATE);
+            c.get(L_G0 + n);
+            c.store64(STATE_R + n * 8);
+        }
+    }
+    c.op(0x20); // local.get
+    c.uleb(u64::from(L_RET));
     c.op(0x0b); // end of the function
 
     // The module around the one function.
-    let mut body = Code { b: Vec::new() };
-    body.uleb(2); // two runs of locals:
+    let mut body = Code::new();
+    body.uleb(4); // four runs of locals:
     body.uleb(7); //   seven i64
     body.op(0x7e);
     body.uleb(4); //   four i32
     body.op(0x7f);
+    body.uleb(16); //   the sixteen registers, i64
+    body.op(0x7e);
+    body.uleb(1); //   the answer, i32
+    body.op(0x7f);
+    // The registers it uses, in.
+    for n in 0..16u32 {
+        if c.used & 1 << n != 0 {
+            body.get(L_STATE);
+            body.load64(STATE_R + n * 8);
+            body.set(L_G0 + n);
+        }
+    }
+    body.b.extend_from_slice(&[0x02, 0x7f]); // the exit block, answering an i32
     body.b.extend_from_slice(&c.b);
 
-    let mut m = Code { b: Vec::new() };
+    let mut m = Code::new();
     m.b.extend_from_slice(b"\0asm\x01\0\0\0");
     let section = |m: &mut Code, id: u8, content: &[u8]| {
         m.op(id);
@@ -1749,7 +1815,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     );
     // Imports: env.memory (at least no pages), env.rd, env.wr. (Not the
     // table: V8 gives every instance that imports one its own copy of it.)
-    let mut imports = Code { b: vec![3] };
+    let mut imports = Code::with(vec![3]);
     for (name, kind) in [
         ("memory", &[0x02u8, 0x00, 0x00][..]),
         ("rd", &[0x00, 1]),
@@ -1765,12 +1831,12 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     // Functions: the block (type 0, function 2, after the two imports) and
     // the stop helper (type 3, function 3).
     section(&mut m, 3, &[2, 0, 3]);
-    let mut exports = Code { b: vec![1] };
+    let mut exports = Code::with(vec![1]);
     exports.uleb(5);
     exports.b.extend_from_slice(b"block");
     exports.b.extend_from_slice(&[0x00, 0x02]);
     section(&mut m, 7, &exports.b);
-    let mut code = Code { b: vec![2] };
+    let mut code = Code::with(vec![2]);
     code.uleb(body.b.len() as u64);
     code.b.extend_from_slice(&body.b);
     let helper = stop_helper();
