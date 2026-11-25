@@ -2428,6 +2428,26 @@ impl X64Workspace {
         })
     }
 
+    /// Boot a distribution as it ships: its own `kernel` (the uncompressed ELF
+    /// inside its bzImage), its own `initrd`, and `disk` attached as `/dev/vda`
+    /// as it is — Alpine's official ISO, say, whose init finds its boot media,
+    /// installs its base packages and starts OpenRC. Nothing of holospaces' is
+    /// put between it and the guest; `cmdline` is the distribution's own plus
+    /// this machine's console and the disk's `virtio_mmio.device=`.
+    /// The shared workspace (tag `hsworkspace`) is attached too; a guest that
+    /// declares its device (`virtio_mmio.device=0x200@0xd0000200:10`) can mount it.
+    #[wasm_bindgen(js_name = bootWithInitrd)]
+    pub fn boot_with_initrd(kernel: &[u8], initrd: &[u8], disk: Vec<u8>, cmdline: &str) -> X64Workspace {
+        let mut cpu = x64::Cpu::boot_linux_initrd(512 * 1024 * 1024, kernel, initrd, Some(disk), cmdline);
+        cpu.attach_workspace(&[]);
+        X64Workspace {
+            cpu,
+            halted: false,
+            console_cursor: 0,
+            router: None,
+        }
+    }
+
     /// Boot a devcontainer from an **in-RAM** assembled rootfs (`rootfs`) — the
     /// no-provisioning, no-router path a **blank/bundled** holospace takes: the
     /// deploy ships a small `amd64` layer, the page assembles it here, and this
