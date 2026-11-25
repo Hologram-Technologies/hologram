@@ -79,6 +79,34 @@ pub trait BlockHost {
     fn run(&mut self, block: u32, cpu: &mut Cpu) -> u32;
 }
 
+/// What the compiler tier did, counted, so a host can see where its time goes.
+/// Counters only: no part of the machine, and nothing reads them back.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct BlockStats {
+    /// Blocks entered that ran at least one instruction.
+    pub runs: u64,
+    /// Blocks entered that stopped before their first instruction.
+    pub empty_runs: u64,
+    /// Blocks that stopped before their last instruction.
+    pub stopped_early: u64,
+    /// Blocks compiled and handed to the host.
+    pub compiles: u64,
+    /// Bytes of WebAssembly in them.
+    pub module_bytes: u64,
+    /// Addresses where compiling gave nothing (the first instruction is not covered).
+    pub refused: u64,
+    /// Blocks dropped because their guest code had changed.
+    pub code_changed: u64,
+    /// Blocks not run because they were longer than the room before the next check.
+    pub room_short: u64,
+    /// Blocks not run because their code page was not in the TLB.
+    pub fetch_miss: u64,
+    /// Memory reads and writes blocks asked for, and how many were refused.
+    pub reads: u64,
+    pub writes: u64,
+    pub refused_accesses: u64,
+}
+
 /// A compiled run of guest instructions.
 pub(super) struct Block {
     /// A WebAssembly module exporting `block`.
@@ -795,6 +823,11 @@ impl Cpu {
         self.jit_insns
     }
 
+    /// What the compiler tier did, counted.
+    pub fn block_stats(&self) -> BlockStats {
+        self.jit_stats
+    }
+
     /// The state a block reads and writes — the registers, `rip`, `rflags`
     /// and the scratch word — as words and where from `state` each is. A
     /// [`BlockHost`] that cannot share the machine's own memory with its blocks
@@ -858,7 +891,11 @@ impl Cpu {
     /// A block's `env.rd`: `size` bytes of guest memory at `addr`, or `None`
     /// when reading them is more than a plain load. `None` changes nothing.
     pub fn block_read(&mut self, addr: u64, size: u32) -> Option<u64> {
-        let at = self.quiet_ram(addr, size, false)?;
+        self.jit_stats.reads += 1;
+        let Some(at) = self.quiet_ram(addr, size, false) else {
+            self.jit_stats.refused_accesses += 1;
+            return None;
+        };
         let mut word = [0u8; 8];
         word[..size as usize].copy_from_slice(&self.ram[at..at + size as usize]);
         let value = u64::from_le_bytes(word);
@@ -869,13 +906,16 @@ impl Cpu {
     /// A block's `env.wr`: store the low `size` bytes of `value` at `addr`.
     /// `false` when that is more than a plain store, and then nothing changed.
     pub fn block_write(&mut self, addr: u64, size: u32, value: u64) -> bool {
+        self.jit_stats.writes += 1;
         let Some(at) = self.quiet_ram(addr, size, true) else {
+            self.jit_stats.refused_accesses += 1;
             return false;
         };
         // A store into the running block's own code: the interpreter does that
         // one, and the block is found changed before it runs again.
         let (code, span) = self.jit_span;
         if at < code + span && code < at + size as usize {
+            self.jit_stats.refused_accesses += 1;
             return false;
         }
         self.ram[at..at + size as usize].copy_from_slice(&value.to_le_bytes()[..size as usize]);
@@ -1026,8 +1066,11 @@ impl Cpu {
             }
             let Some(b) = self.compile_at(start, p) else {
                 self.jit_cache[at].heat = REFUSED;
+                self.jit_stats.refused += 1;
                 return 0;
             };
+            self.jit_stats.compiles += 1;
+            self.jit_stats.module_bytes += b.bytes.len() as u64;
             let Some(name) = self.blocks.as_mut().and_then(|h| h.install(&b.bytes)) else {
                 // A host that cannot take a block is no host: every further
                 // attempt would cost a compile and give nothing.
@@ -1050,9 +1093,11 @@ impl Cpu {
         let slot = &self.jit_cache[at];
         let (name, count, span, rex) = (slot.block, slot.count, slot.span as usize, slot.rex);
         if u64::from(count) > room {
+            self.jit_stats.room_short += 1;
             return 0;
         }
         let Some(p) = self.quiet_fetch(start) else {
+            self.jit_stats.fetch_miss += 1;
             return 0;
         };
         if p + span > self.ram.len() {
@@ -1061,6 +1106,7 @@ impl Cpu {
         if self.ram[p..p + span] != slot.bytes[..span] {
             // The code changed: forget the block.
             self.jit_cache[at].tag = u64::MAX;
+            self.jit_stats.code_changed += 1;
             return 0;
         }
         // The code-page cache, refreshed as `step_fast` refreshes it.
@@ -1086,6 +1132,14 @@ impl Cpu {
         let ran = host.run(name, self).min(u32::from(count));
         self.blocks = Some(host);
         self.jit_span = (0, 0);
+        if ran == 0 {
+            self.jit_stats.empty_runs += 1;
+        } else {
+            self.jit_stats.runs += 1;
+            if ran < u32::from(count) {
+                self.jit_stats.stopped_early += 1;
+            }
+        }
         if ran > 0 {
             // What `step_fast` leaves set after the last of them.
             self.cur_seg = None;

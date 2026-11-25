@@ -519,6 +519,69 @@ fn compiled_blocks_boot_an_amd64_devcontainer_exactly_as_the_interpreter_does() 
     );
 }
 
+/// A host that stops at every idle `HLT` (`run_until_idle`) runs the same
+/// machine as one that never stops: the same console, instructions, registers,
+/// faults, interrupts and RAM, byte for byte.
+#[test]
+#[ignore = "boots a real amd64 devcontainer twice, in one run and stopping at every idle halt (~release)"]
+fn stopping_at_idle_halts_boots_an_amd64_devcontainer_exactly_as_one_run_does() {
+    const RAM: usize = 512 * 1024 * 1024;
+    const LIMIT: u64 = 40_000_000_000;
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = || Cpu::boot_linux_disk(RAM, &kernel, assemble_cc45_rootfs(), CC45_CMDLINE);
+
+    let mut whole = boot();
+    let whole_halt = whole.run(LIMIT);
+
+    let mut pieces = boot();
+    let (mut idles, mut runs) = (0u64, 0u64);
+    let pieces_halt = loop {
+        // Chunks of at most 8 million, as the page runs them.
+        let left = LIMIT - pieces.insns();
+        let (halt, idle) = pieces.run_until_idle(left.min(8_000_000));
+        runs += 1;
+        idles += u64::from(idle);
+        if halt != Halt::OutOfBudget || pieces.insns() >= LIMIT {
+            break halt;
+        }
+    };
+    eprintln!(
+        "{} instructions; {runs} runs, {idles} of them ended at an idle halt",
+        pieces.insns()
+    );
+
+    assert_eq!(whole_halt, Halt::Halted, "the guest powered off");
+    assert_eq!(pieces_halt, whole_halt);
+    assert!(idles > 0, "the guest went idle at least once");
+    assert_eq!(
+        String::from_utf8_lossy(pieces.console()),
+        String::from_utf8_lossy(whole.console()),
+        "the same console"
+    );
+    assert_eq!(pieces.insns(), whole.insns(), "the same instructions");
+    assert_eq!(pieces.rip(), whole.rip());
+    assert_eq!(pieces.rflags(), whole.rflags());
+    for n in 0..16 {
+        assert_eq!(pieces.reg(n), whole.reg(n), "register {n}");
+    }
+    assert_eq!(
+        pieces.mmu_stats(),
+        whole.mmu_stats(),
+        "the same faults and TLB fills"
+    );
+    for vector in 0..=255u8 {
+        assert_eq!(
+            pieces.int_count(vector),
+            whole.int_count(vector),
+            "interrupts on vector {vector}"
+        );
+    }
+    assert!(
+        pieces.vv_ram_read(0, RAM) == whole.vv_ram_read(0, RAM),
+        "the same guest RAM, byte for byte"
+    );
+}
+
 #[test]
 #[ignore = "boots a real amd64 devcontainer paged from a κ-store (~release) — CC-45 vv suite"]
 fn an_amd64_devcontainer_boots_paged_from_a_kappa_store() {

@@ -708,6 +708,12 @@ pub struct Cpu {
     jit_insns: u64,
     /// How often an address is reached before it is compiled.
     jit_hot: u32,
+    /// What the compiled blocks did, counted; not machine state.
+    jit_stats: jit::BlockStats,
+    /// [`Cpu::run_until_idle`] is running: an idle `HLT` ends the run.
+    stop_on_idle: bool,
+    /// An idle `HLT` happened while `stop_on_idle` was set.
+    idle_hit: bool,
     /// The instruction now running touched a device. Set by the MMIO paths,
     /// cleared by the fast path before each instruction; see [`Cpu::run_quiet`].
     noisy: bool,
@@ -863,6 +869,9 @@ impl Cpu {
             jit_span: (0, 0),
             jit_insns: 0,
             jit_hot: jit::HOT,
+            jit_stats: jit::BlockStats::default(),
+            stop_on_idle: false,
+            idle_hit: false,
             noisy: false,
             ram: vec![0u8; ram_bytes],
             fault: None,
@@ -1756,8 +1765,39 @@ impl Cpu {
                 panic!("[cc44-trace] control transferred to low memory (rip<0x1000)");
             }
             i += 1 + stretch;
+            // Only under `run_until_idle`: the guest has nothing to do until
+            // time passes or input arrives, so this run ends here.
+            if self.idle_hit {
+                break;
+            }
         }
         Halt::OutOfBudget
+    }
+
+    /// [`Cpu::run`], but it also stops after an idle `HLT`: one with
+    /// interrupts enabled and no console input waiting, where the guest has
+    /// nothing to do until a timer or input wakes it. Returns why it stopped
+    /// and whether that was an idle `HLT`.
+    ///
+    /// Stopping changes nothing in the machine: the `HLT` has run as it would
+    /// have, and the next run continues from it. A host uses this to run a
+    /// busy guest back to back and to rest while it waits. Run in chunks, a
+    /// machine with a network device pumps it at different instructions than
+    /// one run in a single call, as with any chunking of [`Cpu::run`].
+    pub fn run_until_idle(&mut self, max_steps: u64) -> (Halt, bool) {
+        self.stop_on_idle = true;
+        self.idle_hit = false;
+        let halt = self.run(max_steps);
+        self.stop_on_idle = false;
+        let idle = core::mem::take(&mut self.idle_hit);
+        (halt, idle && halt == Halt::OutOfBudget)
+    }
+
+    /// Console input the guest has not read yet.
+    fn input_waiting(&self) -> bool {
+        self.sys
+            .as_ref()
+            .is_some_and(|s| s.uart.in_cursor < s.uart.input.len())
     }
 
     /// Run quiet instructions from step `i` until one is not quiet or one of
@@ -3451,6 +3491,9 @@ impl Cpu {
                 // loop re-check `need_resched` and run a task woken by the timer
                 // IRQ. Resetting `rip` back onto HLT would make `IRET` re-enter the
                 // halt forever, stranding the woken task — the NO_HZ idle deadlock.
+                if self.stop_on_idle && !self.input_waiting() {
+                    self.idle_hit = true;
+                }
                 self.idle_until_interrupt();
             }
             0xfe => {
@@ -6302,7 +6345,7 @@ enum StringOp {
 mod jit;
 #[cfg(any(test, feature = "jit-wasmi"))]
 pub use jit::wasmi_host::WasmiBlocks;
-pub use jit::{BlockHost, BLOCK_STATE_BYTES, BLOCK_STATE_WORDS};
+pub use jit::{BlockHost, BlockStats, BLOCK_STATE_BYTES, BLOCK_STATE_WORDS};
 
 /// Records in the cache; a power of two.
 const FAST_SLOTS: usize = 1 << 14;
@@ -7030,6 +7073,41 @@ mod tests {
             "unexpected halt: {h:?}"
         );
         cpu
+    }
+
+    /// A machine run in pieces that end at each idle `HLT` is the machine
+    /// run in one piece: stopping there changes nothing.
+    #[test]
+    fn stopping_at_an_idle_halt_changes_nothing() {
+        // sti ; top: inc rax ; hlt ; jmp top
+        let code = [0xfb, 0x48, 0xff, 0xc0, 0xf4, 0xeb, 0xfa];
+        let build = || {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.load_at(0, &code);
+            cpu
+        };
+        const STEPS: u64 = 1000;
+        let mut whole = build();
+        assert_eq!(whole.run(STEPS), Halt::OutOfBudget);
+        let mut pieces = build();
+        let mut idles = 0;
+        while pieces.insns < STEPS {
+            let (halt, idle) = pieces.run_until_idle(STEPS - pieces.insns);
+            assert_eq!(halt, Halt::OutOfBudget);
+            if idle {
+                idles += 1;
+            }
+        }
+        assert!(idles > 300, "it stopped at the halts: {idles}");
+        assert_eq!(pieces.insns, whole.insns);
+        assert_eq!(pieces.r, whole.r);
+        assert_eq!(pieces.rip, whole.rip);
+        assert_eq!(pieces.rflags, whole.rflags);
+        assert!(pieces.ram == whole.ram);
+        // And `run` itself never stops early.
+        let mut plain = build();
+        assert_eq!(plain.run(STEPS), Halt::OutOfBudget);
+        assert_eq!(plain.insns, STEPS);
     }
 
     #[test]

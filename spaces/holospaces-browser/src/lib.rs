@@ -2266,12 +2266,36 @@ struct PageBlocks {
     known: std::collections::HashMap<Kappa, u32>,
 }
 
+thread_local! {
+    /// Blocks the page installed, and the milliseconds it spent doing so
+    /// (WebAssembly compile and instantiate). Counters only.
+    static BLOCK_INSTALLS: core::cell::Cell<(u64, f64)> = const { core::cell::Cell::new((0, 0.0)) };
+}
+
+fn now_ms() -> f64 {
+    js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance"))
+        .ok()
+        .and_then(|p| {
+            let now = js_sys::Reflect::get(&p, &JsValue::from_str("now")).ok()?;
+            js_sys::Function::from(now).call0(&p).ok()?.as_f64()
+        })
+        .unwrap_or(0.0)
+}
+
 impl x64::BlockHost for PageBlocks {
     fn install(&mut self, module: &[u8]) -> Option<u32> {
         let label = address(module);
         if let Some(&at) = self.known.get(&label) {
             return Some(at);
         }
+        let started = now_ms();
+        let _timer = Defer(move || {
+            let took = now_ms() - started;
+            BLOCK_INSTALLS.with(|c| {
+                let (n, ms) = c.get();
+                c.set((n + 1, ms + took));
+            });
+        });
         // On wasm32 a function pointer is its index in the function table.
         let at = hx64_install_block(
             module,
@@ -2293,6 +2317,14 @@ impl x64::BlockHost for PageBlocks {
         let f: extern "C" fn(*mut x64::Cpu) -> u32 =
             unsafe { core::mem::transmute(block as usize) };
         f(cpu)
+    }
+}
+
+/// Runs its closure when dropped.
+struct Defer<F: FnMut()>(F);
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -2543,6 +2575,57 @@ impl X64Workspace {
             self.halted = true;
         }
         self.halted
+    }
+
+    /// [`run`](X64Workspace::run), but it also stops early when the guest goes
+    /// idle: it halted with interrupts on and no input waiting, so it has
+    /// nothing to do until time passes or input arrives. Returns 0 when the
+    /// budget ran out with the guest busy, 1 when the guest went idle, 2 once
+    /// the machine has halted. A page runs a busy guest back to back and lets
+    /// an idle one rest. The machine is the same either way.
+    #[wasm_bindgen(js_name = runUntilIdle)]
+    pub fn run_until_idle(&mut self, budget: f64) -> u32 {
+        if self.halted {
+            return 2;
+        }
+        let (halt, idle) = self.cpu.run_until_idle(budget as u64);
+        if !matches!(halt, x64::Halt::OutOfBudget) {
+            self.halted = true;
+            return 2;
+        }
+        u32::from(idle)
+    }
+
+    /// What the compiler tier did, counted, as a JSON object: blocks run and
+    /// how they ended, compiles and their size, memory calls, and the time the
+    /// page spent installing blocks. For measuring; not machine state.
+    #[wasm_bindgen(js_name = blockStats)]
+    #[must_use]
+    pub fn block_stats(&self) -> String {
+        let s = self.cpu.block_stats();
+        let (installs, install_ms) = BLOCK_INSTALLS.with(core::cell::Cell::get);
+        format!(
+            "{{\"runs\":{},\"emptyRuns\":{},\"stoppedEarly\":{},\"compiles\":{},\
+             \"moduleBytes\":{},\"refused\":{},\"codeChanged\":{},\"roomShort\":{},\
+             \"fetchMiss\":{},\"reads\":{},\"writes\":{},\"refusedAccesses\":{},\
+             \"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3}}}",
+            s.runs,
+            s.empty_runs,
+            s.stopped_early,
+            s.compiles,
+            s.module_bytes,
+            s.refused,
+            s.code_changed,
+            s.room_short,
+            s.fetch_miss,
+            s.reads,
+            s.writes,
+            s.refused_accesses,
+            self.cpu.block_insns(),
+            self.cpu.insns(),
+            installs,
+            install_ms
+        )
     }
 
     /// The full console the guest has produced.
