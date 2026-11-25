@@ -65,13 +65,16 @@ const prepare = (heat) =>
 const loop = (loops) =>
   page.evaluate((loops) => {
     const stats = () => (ws.blockStats ? JSON.parse(ws.blockStats()) : null);
+    if (ws.setBlockCensus) ws.setBlockCensus(true);
     const s0 = stats();
     const t0 = performance.now(), n0 = ws.insns();
     ws.feed_input(new TextEncoder().encode(`i=0; while [ $i -lt ${loops} ]; do i=$((i+1)); done; echo LOOP-DONE-$i\n`));
     for (let i = 0; i < 2000 && !ws.terminal().includes("LOOP-DONE-" + loops); i++) ws.run(2_000_000);
     const ms = performance.now() - t0, s1 = stats();
     const diff = s1 && Object.fromEntries(Object.keys(s1).map((k) => [k, +(s1[k] - s0[k]).toFixed(3)]));
-    return { ms, insns: ws.insns() - n0, stats: diff };
+    const census = ws.blockCensus ? JSON.parse(ws.blockCensus()) : [];
+    if (ws.setBlockCensus) ws.setBlockCensus(false);
+    return { ms, insns: ws.insns() - n0, stats: diff, census };
   }, loops);
 
 const summarise = (profile) => {
@@ -99,6 +102,14 @@ for (const heat of [0, HEAT]) {
   const { profile } = await cdp.send("Profiler.stop");
   console.log(`${heat ? `blocks, heat ${heat}` : "interpreter"}: ${(r.ms / 1000).toFixed(2)} s, ${r.insns} instructions, ${(r.insns / r.ms / 1000).toFixed(1)} million a second`);
   if (heat && r.stats) console.log("  counters:", JSON.stringify(r.stats));
+  if (heat && r.census.length) {
+    const total = r.census.reduce((t, [, , n]) => t + n, 0);
+    const why = ["not decoded by the fast path", "decoded, not covered by blocks", "covered, no block ran"];
+    const hex = (op) => (op & 0x8000 ? "fs/gs " : "") + ((op & 0x7fff) > 0xff ? "0f " + ((op & 0xff).toString(16).padStart(2, "0")) : (op & 0xff).toString(16).padStart(2, "0"));
+    const byWhy = [0, 1, 2].map((w) => r.census.filter(([x]) => x === w).reduce((t, [, , n]) => t + n, 0));
+    console.log(`  outside blocks in quiet stretches: ${total} instructions; ` + byWhy.map((n, w) => `${why[w]} ${((100 * n) / total).toFixed(1)}%`).join(", "));
+    for (const [w, op, n] of r.census.slice(0, 25)) console.log(`    ${((100 * n) / total).toFixed(1).padStart(5)}%  ${hex(op).padEnd(10)} ${why[w]}`);
+  }
   console.log("  self time by function:");
   console.log(summarise(profile).join("\n"));
 }

@@ -710,6 +710,9 @@ pub struct Cpu {
     jit_hot: u32,
     /// What the compiled blocks did, counted; not machine state.
     jit_stats: jit::BlockStats,
+    /// When asked for: the instructions run outside compiled blocks in quiet
+    /// stretches, by opcode and why no block took them. Not machine state.
+    jit_census: Option<BTreeMap<(u8, u16), u64>>,
     /// [`Cpu::run_until_idle`] is running: an idle `HLT` ends the run.
     stop_on_idle: bool,
     /// An idle `HLT` happened while `stop_on_idle` was set.
@@ -870,6 +873,7 @@ impl Cpu {
             jit_insns: 0,
             jit_hot: jit::HOT,
             jit_stats: jit::BlockStats::default(),
+            jit_census: None,
             stop_on_idle: false,
             idle_hit: false,
             noisy: false,
@@ -1823,6 +1827,9 @@ impl Cpu {
                     self.skip_quiet(n);
                     i += n;
                     continue;
+                }
+                if self.jit_census.is_some() {
+                    self.census();
                 }
             }
             let Some(sys) = self.sys.as_mut() else { break };
@@ -6812,6 +6819,14 @@ impl Fast {
                         f.dst = f.reg;
                         kind = if op2 < 0xbe { K_MOVZX } else { K_MOVSX };
                     }
+                    // Multi-byte NOP and the hint NOPs (ENDBR64 is F3 0F 1E FA):
+                    // `step` reads the ModRM and does nothing else.
+                    0x18..=0x1f if f.seg == 0 => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        kind = K_NOP;
+                    }
                     _ => return,
                 }
             }
@@ -7556,6 +7571,10 @@ mod tests {
             0x48, 0x0f, 0xbe, 0x13, // movsx rdx, byte [rbx]
             0x0f, 0xb7, 0x73, 0x02, // movzx esi, word [rbx+2]
             0x48, 0x63, 0x3b, // movsxd rdi, dword [rbx]
+            0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+            0x0f, 0x1f, 0x44, 0x00, 0x00, // nop dword [rax+rax+0]
+            0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, // nop word [rax+rax+0]
+            0x0f, 0x1f, 0x05, 0, 0, 0, 0, // nop dword [rip+0]
             0x4c, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, // mov r8, [rip+0]
             0x50, // push rax
             0x41, 0x59, // pop r9

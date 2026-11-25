@@ -73,10 +73,12 @@ pub trait BlockHost {
     /// number it returns names it to [`BlockHost::run`]. `None` says this host
     /// cannot run blocks, and it is not asked again.
     fn install(&mut self, module: &[u8]) -> Option<u32>;
-    /// Run a block over `cpu`: its registers, `rip` and `rflags` are the
-    /// block's state, and its `env.rd` / `env.wr` are [`Cpu::block_read`] and
-    /// [`Cpu::block_write`]. Returns what the block returns.
-    fn run(&mut self, block: u32, cpu: &mut Cpu) -> u32;
+    /// Run a block over `cpu`, allowing it `room` instructions: its
+    /// registers, `rip` and `rflags` are the block's state, and its `env.rd` /
+    /// `env.wr` are [`Cpu::block_read`] and [`Cpu::block_write`]. Returns what
+    /// the block returns: the instructions it ran, shifted left by one, with
+    /// bit 0 saying whether the last of them had a REX prefix.
+    fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32) -> u32;
 }
 
 /// What the compiler tier did, counted, so a host can see where its time goes.
@@ -111,26 +113,28 @@ pub struct BlockStats {
 pub(super) struct Block {
     /// A WebAssembly module exporting `block`.
     pub bytes: Vec<u8>,
-    /// How many guest instructions it runs.
+    /// How many guest instructions its first piece runs.
     pub count: u32,
-    /// How many bytes of guest code they are.
+    /// The guest code it was compiled from: from `lo`, `span` bytes, all in
+    /// one page.
+    pub lo: u64,
     pub span: u32,
-    /// Which of them had a REX prefix, lowest bit first.
-    pub rex: u32,
 }
 
 /// A remembered address: how often it was reached, and its block once it has one.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Slot {
     tag: u64,
     heat: u32,
     block: u32,
-    rex: u32,
+    /// Instructions in the block's first piece.
     count: u8,
-    span: u8,
+    /// Where its guest code starts, from the entry address (it may start
+    /// before it, a loop's head being earlier in the page).
+    back: u16,
     /// The guest code the block was compiled from. It is compared with memory
     /// before every run, so a block cannot run code that has changed.
-    bytes: [u8; MAX_SPAN],
+    bytes: Vec<u8>,
 }
 
 impl Slot {
@@ -138,22 +142,34 @@ impl Slot {
         tag: u64::MAX,
         heat: 0,
         block: NO_BLOCK,
-        rex: 0,
         count: 0,
-        span: 0,
-        bytes: [0; MAX_SPAN],
+        back: 0,
+        bytes: Vec::new(),
     };
 }
 
-// The locals of a block's function. 0 is its parameter.
+// The locals of a block's function. 0 and 1 are its parameters: the state,
+// and how many instructions it may run.
 const L_STATE: u32 = 0;
-const L_A: u32 = 1;
-const L_B: u32 = 2;
-const L_R: u32 = 3;
-const L_FA: u32 = 4;
-const L_FB: u32 = 5;
-const L_FR: u32 = 6;
-const L_ADDR: u32 = 7;
+const L_ROOM: u32 = 1;
+const L_A: u32 = 2;
+const L_B: u32 = 3;
+const L_R: u32 = 4;
+const L_FA: u32 = 5;
+const L_FB: u32 = 6;
+const L_FR: u32 = 7;
+const L_ADDR: u32 = 8;
+/// (i32) Instructions run before the piece now running.
+const L_N: u32 = 9;
+/// (i32) The piece to run next, for the dispatch at the top of the loop.
+const L_PC: u32 = 10;
+/// (i32) Whether the last instruction of the last piece finished had a REX prefix.
+const L_REX: u32 = 11;
+
+/// The most pieces in one region, and the most bytes of the code page from
+/// its first to its last instruction.
+const MAX_PIECES: usize = 32;
+const MAX_REGION_SPAN: u64 = 1024;
 
 // The functions a block imports, by index.
 const F_RD: u32 = 0;
@@ -174,8 +190,11 @@ struct Here {
     pending: Pending,
     /// The address of the instruction being emitted.
     at: u64,
-    /// How many instructions the block has run before it.
+    /// How many instructions of this piece run before it.
     done: u32,
+    /// Whether the instruction before it in this piece had a REX prefix;
+    /// `None` at a piece's first instruction, where `L_REX` says.
+    rex_prev: Option<bool>,
 }
 
 /// A function body under construction.
@@ -387,9 +406,26 @@ impl Code {
         self.get(L_STATE);
         self.const64(here.at);
         self.store64(STATE_RIP);
-        self.const32(here.done);
-        self.op(0x0f); // return
+        self.ret(here.done, here.rex_prev);
         self.op(0x0b); // end
+    }
+    /// Return what the function ran: `(L_N + done) << 1`, with the REX bit of
+    /// the last instruction that ran (`rex`, or `L_REX` when it is not known
+    /// here) in bit 0.
+    fn ret(&mut self, done: u32, rex: Option<bool>) {
+        self.get(L_N);
+        if done > 0 {
+            self.const32(done);
+            self.op(0x6a); // i32.add
+        }
+        self.const32(1);
+        self.op(0x74); // i32.shl
+        match rex {
+            Some(b) => self.const32(u32::from(b)),
+            None => self.get(L_REX),
+        }
+        self.op(0x72); // i32.or
+        self.op(0x0f); // return
     }
     /// Push `size` bytes of guest memory at the address in `L_ADDR`.
     fn read(&mut self, size: u8, here: Here) {
@@ -708,47 +744,170 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
     false
 }
 
+/// A straight run of covered instructions, and where it goes next.
+pub(super) struct Piece {
+    /// Its instructions, decoded, all of them covered.
+    pub recs: Vec<Fast>,
+    /// Where control goes after it: the taken and the fall-through address of
+    /// a closing `Jcc`, the target of a `JMP`, the next address after a piece
+    /// that just stops. Empty after a `CALL` or `RET`, which set `rip` themselves.
+    pub next: Vec<u64>,
+}
+
+impl Piece {
+    /// The covered run at the start of `records`, ending at its first branch;
+    /// `None` when the first instruction is not covered.
+    pub(super) fn from(records: &[Fast]) -> Option<Piece> {
+        let mut recs = Vec::new();
+        let mut span = 0usize;
+        for e in records.iter().take(MAX_INSNS) {
+            if !covers(e) || span + e.len as usize > MAX_SPAN {
+                break;
+            }
+            span += e.len as usize;
+            recs.push(*e);
+            if matches!(e.kind, K_JCC | K_JMP | K_CALL | K_RET) {
+                break;
+            }
+        }
+        let last = *recs.last()?;
+        let after = last.tag.wrapping_add(u64::from(last.len));
+        let next = match last.kind {
+            K_JCC => vec![last.target, after],
+            K_JMP => vec![last.target],
+            K_CALL | K_RET => Vec::new(),
+            _ => vec![after],
+        };
+        Some(Piece { recs, next })
+    }
+    fn start(&self) -> u64 {
+        self.recs[0].tag
+    }
+    fn end(&self) -> u64 {
+        let last = self.recs[self.recs.len() - 1];
+        last.tag.wrapping_add(u64::from(last.len))
+    }
+}
+
 /// Compile the longest run of instructions at the start of `records` that a
-/// block can hold. `None` when it cannot hold the first.
+/// block can hold, as a region of one piece. `None` when it cannot hold the first.
+#[cfg(test)]
 pub(super) fn compile(records: &[Fast]) -> Option<Block> {
-    let first = records.first()?;
+    compile_region(&[Piece::from(records)?])
+}
+
+/// Compile a region: `pieces[0]` is where it is entered; a successor that is
+/// another piece's start runs that piece in the same call, through a loop at
+/// the top of the function, and any other successor ends the call with `rip`
+/// set to it. Before each piece the function checks that the piece fits in
+/// the room it was given, and stops before it if not, so a call runs at most
+/// `room` instructions and stops only between instructions, as the
+/// interpreter would.
+pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
+    let first = pieces.first()?;
+    let k = pieces.len();
+    let index = |a: u64| pieces.iter().position(|p| p.start() == a);
     let mut c = Code { b: Vec::new() };
-    let mut here = Here {
-        pending: Pending::None,
-        at: first.tag,
-        done: 0,
-    };
-    let (mut span, mut rex, mut ended) = (0u32, 0u32, false);
-    for e in records.iter().take(MAX_INSNS) {
-        if !covers(e) || span as usize + e.len as usize > MAX_SPAN {
-            break;
-        }
-        here.at = e.tag;
-        ended = emit(&mut c, &mut here, e);
-        rex |= u32::from(e.rex) << here.done;
-        here.done += 1;
-        span += u32::from(e.len);
-        if ended {
-            break;
-        }
+    c.op(0x03); // loop
+    c.op(0x40);
+    for _ in 0..k {
+        c.op(0x02); // block
+        c.op(0x40);
     }
-    if here.done == 0 {
-        return None;
+    // The dispatch: label j, from here, is the block whose end piece j follows.
+    c.get(L_PC);
+    c.op(0x0e); // br_table
+    c.uleb(k as u64);
+    for j in 0..k {
+        c.uleb(j as u64);
     }
-    c.flags(here.pending);
-    if !ended {
+    c.uleb(0);
+    for (i, piece) in pieces.iter().enumerate() {
+        c.op(0x0b); // end of the block piece `i` follows
+                    // From here the loop is `k - 1 - i` labels out.
+        let to_loop = (k - 1 - i) as u64;
+        let m = piece.recs.len() as u32;
+        // Room for the whole piece, or stop before it.
+        c.get(L_N);
+        c.const32(m);
+        c.op(0x6a); // i32.add
+        c.get(L_ROOM);
+        c.op(0x4b); // i32.gt_u
+        c.op(0x04); // if
+        c.op(0x40);
         c.get(L_STATE);
-        c.const64(first.tag.wrapping_add(u64::from(span)));
+        c.const64(piece.start());
         c.store64(STATE_RIP);
+        c.ret(0, None);
+        c.op(0x0b); // end
+        let mut here = Here {
+            pending: Pending::None,
+            at: piece.start(),
+            done: 0,
+            rex_prev: None,
+        };
+        let last = piece.recs[piece.recs.len() - 1];
+        for e in &piece.recs {
+            here.at = e.tag;
+            // A closing JMP or Jcc is done below, as a move within the region
+            // or a way out of it.
+            if !(core::ptr::eq(e, &piece.recs[piece.recs.len() - 1])
+                && matches!(e.kind, K_JMP | K_JCC))
+            {
+                emit(&mut c, &mut here, e);
+            }
+            here.done += 1;
+            here.rex_prev = Some(e.rex);
+        }
+        c.flags(here.pending);
+        c.get(L_N);
+        c.const32(m);
+        c.op(0x6a);
+        c.set(L_N);
+        c.const32(u32::from(last.rex));
+        c.set(L_REX);
+        // Go to `a`: the piece there, or out with `rip` at it. `depth` labels
+        // of `if` lie between here and the piece's own level.
+        let go = |c: &mut Code, a: u64, depth: u64| match index(a) {
+            Some(j) => {
+                c.const32(j as u32);
+                c.set(L_PC);
+                c.op(0x0c); // br
+                c.uleb(to_loop + depth);
+            }
+            None => {
+                c.get(L_STATE);
+                c.const64(a);
+                c.store64(STATE_RIP);
+                c.ret(0, None);
+            }
+        };
+        match (last.kind, piece.next.as_slice()) {
+            (K_JCC, &[taken, fall]) => {
+                c.cond(last.sub);
+                c.op(0x04); // if
+                c.op(0x40);
+                go(&mut c, taken, 1);
+                c.op(0x05); // else
+                go(&mut c, fall, 1);
+                c.op(0x0b); // end
+            }
+            (_, &[to]) => go(&mut c, to, 0),
+            // A CALL or RET set `rip`.
+            _ => c.ret(0, None),
+        }
     }
-    c.const32(here.done);
-    c.op(0x0b); // end
+    c.op(0x0b); // end of the loop
+    c.op(0x00); // unreachable
+    c.op(0x0b); // end of the function
 
     // The module around the one function.
     let mut body = Code { b: Vec::new() };
-    body.uleb(1); // one run of locals:
-    body.uleb(7); //   seven
-    body.op(0x7e); //  i64
+    body.uleb(2); // two runs of locals:
+    body.uleb(7); //   seven i64
+    body.op(0x7e);
+    body.uleb(3); //   three i32
+    body.op(0x7f);
     body.b.extend_from_slice(&c.b);
 
     let mut m = Code { b: Vec::new() };
@@ -764,7 +923,7 @@ pub(super) fn compile(records: &[Fast]) -> Option<Block> {
         1,
         &[
             3, // three
-            0x60, 1, 0x7f, 1, 0x7f, // (i32) -> i32
+            0x60, 2, 0x7f, 0x7f, 1, 0x7f, // (i32, i32) -> i32
             0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i32) -> i32
             0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i64, i32) -> i32
         ],
@@ -795,11 +954,13 @@ pub(super) fn compile(records: &[Fast]) -> Option<Block> {
     code.b.extend_from_slice(&body.b);
     section(&mut m, 10, &code.b);
 
+    let lo = pieces.iter().map(Piece::start).min()?;
+    let hi = pieces.iter().map(Piece::end).max()?;
     Some(Block {
         bytes: m.b,
-        count: here.done,
-        span,
-        rex,
+        count: first.recs.len() as u32,
+        lo,
+        span: (hi - lo) as u32,
     })
 }
 
@@ -826,6 +987,67 @@ impl Cpu {
     /// What the compiler tier did, counted.
     pub fn block_stats(&self) -> BlockStats {
         self.jit_stats
+    }
+
+    /// Start or stop counting the instructions quiet stretches run outside
+    /// compiled blocks; stopping forgets the counts.
+    pub fn set_block_census(&mut self, on: bool) {
+        self.jit_census = on.then(Default::default);
+    }
+
+    /// The counts: `(why, opcode, times)`, most frequent first. `why` is 0
+    /// when the fast path does not decode the instruction, 1 when it does but
+    /// no block covers it, 2 when a block would cover it but none ran (not hot
+    /// yet, too little room, its code page not in the TLB). `opcode` is the
+    /// first byte after the prefixes, or `0x0f00 | byte` for a two-byte one;
+    /// bit 15 marks an `FS`/`GS` prefix.
+    pub fn block_census(&self) -> Vec<(u8, u16, u64)> {
+        let mut out: Vec<(u8, u16, u64)> = self
+            .jit_census
+            .iter()
+            .flat_map(|m| m.iter().map(|(&(why, op), &n)| (why, op, n)))
+            .collect();
+        out.sort_by_key(|r| core::cmp::Reverse(r.2));
+        out
+    }
+
+    /// Count the instruction at `rip`, which no block is about to run.
+    pub(super) fn census(&mut self) {
+        let Some(p) = self.quiet_fetch(self.rip) else {
+            return;
+        };
+        if p + 16 > self.ram.len() {
+            return;
+        }
+        let bytes: [u8; 16] = self.ram[p..p + 16].try_into().unwrap();
+        let mut i = 0;
+        let mut seg = false;
+        while i < 15 {
+            match bytes[i] {
+                0x64 | 0x65 => seg = true,
+                0x66 | 0x67 | 0xf2 | 0xf3 | 0xf0 | 0x2e | 0x3e | 0x26 | 0x36 | 0x40..=0x4f => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut op = u16::from(bytes[i]);
+        if op == 0x0f {
+            op = 0x0f00 | u16::from(bytes[i + 1]);
+        }
+        if seg {
+            op |= 0x8000;
+        }
+        let e = Fast::decode(self.rip, &bytes);
+        let why = if e.kind == K_SLOW {
+            0
+        } else if !covers(&e) {
+            1
+        } else {
+            2
+        };
+        if let Some(m) = self.jit_census.as_mut() {
+            *m.entry((why, op)).or_insert(0) += 1;
+        }
     }
 
     /// The state a block reads and writes — the registers, `rip`, `rflags`
@@ -1007,26 +1229,60 @@ impl Cpu {
 
     /// Decode and compile the code at `start`, which is at `p` in RAM.
     fn compile_at(&self, start: u64, p: usize) -> Option<Block> {
-        let mut records = Vec::with_capacity(MAX_INSNS);
-        let mut off = 0usize;
-        while records.len() < MAX_INSNS && off < MAX_SPAN {
-            let at = start.wrapping_add(off as u64);
-            // Where the fast path would not take an instruction, no block does.
-            if at & 0xfff > 0xff0 || p + off + 16 > self.ram.len() {
-                break;
+        // The code page, in guest addresses and in RAM.
+        let page = start & !0xfff;
+        let page_p = p - (start & 0xfff) as usize;
+        let piece_at = |a: u64| -> Option<Piece> {
+            let mut records = Vec::with_capacity(MAX_INSNS);
+            let mut off = 0usize;
+            while records.len() < MAX_INSNS && off < MAX_SPAN {
+                let at = a.wrapping_add(off as u64);
+                // Where the fast path would not take an instruction, no block
+                // does; nor does one leave the page.
+                if at & !0xfff != page || at & 0xfff > 0xff0 {
+                    break;
+                }
+                let q = page_p + (at & 0xfff) as usize;
+                if q + 16 > self.ram.len() {
+                    break;
+                }
+                let bytes: &[u8; 16] = self.ram[q..q + 16].try_into().unwrap();
+                let e = Fast::decode(at, bytes);
+                if e.kind == K_SLOW {
+                    break;
+                }
+                off += e.len as usize;
+                records.push(e);
+                if matches!(e.kind, K_JCC | K_JMP | K_CALL | K_RET) {
+                    break;
+                }
             }
-            let bytes: &[u8; 16] = self.ram[p + off..p + off + 16].try_into().unwrap();
-            let e = Fast::decode(at, bytes);
-            if e.kind == K_SLOW {
-                break;
+            Piece::from(&records)
+        };
+        // The pieces reachable from `start` by the branches they end in,
+        // breadth first, within the page and a span of it.
+        let mut pieces = vec![piece_at(start)?];
+        let (mut lo, mut hi) = (pieces[0].start(), pieces[0].end());
+        let mut i = 0;
+        while i < pieces.len() {
+            for a in pieces[i].next.clone() {
+                if pieces.len() >= MAX_PIECES {
+                    break;
+                }
+                if a & !0xfff != page || pieces.iter().any(|q| q.start() == a) {
+                    continue;
+                }
+                let Some(q) = piece_at(a) else { continue };
+                let (l, h) = (lo.min(q.start()), hi.max(q.end()));
+                if h - l > MAX_REGION_SPAN {
+                    continue;
+                }
+                (lo, hi) = (l, h);
+                pieces.push(q);
             }
-            off += e.len as usize;
-            records.push(e);
-            if matches!(e.kind, K_JCC | K_JMP | K_CALL | K_RET) {
-                break;
-            }
+            i += 1;
         }
-        compile(&records)
+        compile_region(&pieces)
     }
 
     /// Run the compiled block at `rip`, if there is one and it is at most
@@ -1077,21 +1333,22 @@ impl Cpu {
                 self.set_block_host(None);
                 return 0;
             };
-            let span = b.span as usize;
-            let mut bytes = [0u8; MAX_SPAN];
-            bytes[..span].copy_from_slice(&self.ram[p..p + span]);
+            // The region's code is all in the page `p` is in.
+            let back = (start - b.lo) as usize;
+            let from = p - back;
+            let bytes = self.ram[from..from + b.span as usize].to_vec();
             self.jit_cache[at] = Slot {
                 tag: start,
                 heat: self.jit_hot,
                 block: name,
-                rex: b.rex,
                 count: b.count as u8,
-                span: b.span as u8,
+                back: back as u16,
                 bytes,
             };
         }
         let slot = &self.jit_cache[at];
-        let (name, count, span, rex) = (slot.block, slot.count, slot.span as usize, slot.rex);
+        let (name, count, back) = (slot.block, slot.count, slot.back as usize);
+        let span = slot.bytes.len();
         if u64::from(count) > room {
             self.jit_stats.room_short += 1;
             return 0;
@@ -1100,10 +1357,11 @@ impl Cpu {
             self.jit_stats.fetch_miss += 1;
             return 0;
         };
-        if p + span > self.ram.len() {
+        let from = p - back;
+        if from + span > self.ram.len() {
             return 0;
         }
-        if self.ram[p..p + span] != slot.bytes[..span] {
+        if self.ram[from..from + span] != slot.bytes[..] {
             // The code changed: forget the block.
             self.jit_cache[at].tag = u64::MAX;
             self.jit_stats.code_changed += 1;
@@ -1125,12 +1383,14 @@ impl Cpu {
                 self.ifetch_pgen = self.pcid_gen[pcid];
             }
         }
-        self.jit_span = (p, span);
+        self.jit_span = (from, span);
         let Some(mut host) = self.blocks.take() else {
             return 0;
         };
-        let ran = host.run(name, self).min(u32::from(count));
+        let room = room.min(u64::from(u32::MAX >> 2)) as u32;
+        let raw = host.run(name, self, room);
         self.blocks = Some(host);
+        let (ran, last_rex) = ((raw >> 1).min(room), raw & 1 == 1);
         self.jit_span = (0, 0);
         if ran == 0 {
             self.jit_stats.empty_runs += 1;
@@ -1143,7 +1403,7 @@ impl Cpu {
         if ran > 0 {
             // What `step_fast` leaves set after the last of them.
             self.cur_seg = None;
-            self.rex_present = rex >> (ran - 1) & 1 == 1;
+            self.rex_present = last_rex;
             self.noisy = false;
         }
         u64::from(ran)
@@ -1161,6 +1421,8 @@ pub mod wasmi_host {
 
     /// Where in the interpreter's memory a block's state is kept.
     const STATE_AT: usize = 64;
+    /// The most instructions one call of a block may run here.
+    const WASMI_ROOM: u32 = 64;
 
     /// Compiled blocks, run by `wasmi`.
     pub struct WasmiBlocks {
@@ -1169,7 +1431,7 @@ pub mod wasmi_host {
         store: Store<*mut Cpu>,
         linker: Linker<*mut Cpu>,
         memory: Memory,
-        blocks: Vec<TypedFunc<i32, i32>>,
+        blocks: Vec<TypedFunc<(i32, i32), i32>>,
         /// Modules already installed, by their bytes.
         known: BTreeMap<Vec<u8>, u32>,
     }
@@ -1250,7 +1512,7 @@ pub mod wasmi_host {
                 .instantiate_and_start(&mut self.store, &parsed)
                 .ok()?;
             let block = instance
-                .get_typed_func::<i32, i32>(&self.store, "block")
+                .get_typed_func::<(i32, i32), i32>(&self.store, "block")
                 .ok()?;
             let name = self.blocks.len() as u32;
             self.blocks.push(block);
@@ -1258,7 +1520,7 @@ pub mod wasmi_host {
             Some(name)
         }
 
-        fn run(&mut self, block: u32, cpu: &mut Cpu) -> u32 {
+        fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32) -> u32 {
             let Some(&f) = self.blocks.get(block as usize) else {
                 return 0;
             };
@@ -1273,7 +1535,12 @@ pub mod wasmi_host {
                 }
             }
             *self.store.data_mut() = cpu as *mut Cpu;
-            let ran = f.call(&mut self.store, STATE_AT as i32);
+            // `wasmi` dispatches by tail calls, which a debug build does not
+            // make jumps of, so its stack grows with every instruction a call
+            // runs. A region that loops would run until `room` is spent; this
+            // host allows each call a few laps, which the machine cannot tell.
+            let room = room.min(WASMI_ROOM);
+            let ran = f.call(&mut self.store, (STATE_AT as i32, room as i32));
             *self.store.data_mut() = core::ptr::null_mut();
             // A trap leaves the state as it was handed over: nothing ran.
             let Ok(ran) = ran else { return 0 };
@@ -1574,6 +1841,61 @@ mod tests {
         assert!(
             compiled * 2 > total,
             "blocks ran {compiled} of {total} instructions"
+        );
+    }
+
+    /// A loop whose body and branches are in one region goes round inside one
+    /// call, as many laps as the room allows, and stops between instructions
+    /// exactly where the interpreter would be after as many.
+    #[test]
+    fn a_loop_runs_round_inside_one_region() {
+        // top: add ebx, eax ; test ebx, 1 ; jz even ; add ecx, 1
+        // even: sub r15, 1 ; jnz top ; hlt
+        let code = [
+            0x01, 0xc3, // 00 top: add ebx, eax
+            0x85, 0xdb, // 02 test ebx, ebx
+            0x0f, 0x84, 0x03, 0x00, 0x00, 0x00, // 04 jz even (0x0d)
+            0x83, 0xc1, 0x01, // 0a add ecx, 1
+            0x49, 0x83, 0xef, 0x01, // 0d even: sub r15, 1
+            0x0f, 0x85, 0xe9, 0xff, 0xff, 0xff, // 11 jnz top
+            0xf4, // 17 hlt
+        ];
+        let build = || {
+            let mut cpu = Cpu::new(RAM);
+            cpu.load_at(CODE, &code);
+            cpu.r[RSP] = STACK;
+            cpu.r[0] = 3;
+            cpu.r[15] = 5000;
+            cpu.rflags = 2;
+            cpu
+        };
+        let (mut plain, mut blocks) = (build(), build());
+        blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
+        let mut rng = Rng(7);
+        loop {
+            let steps = 1 + rng.below(900);
+            let (a, b) = (plain.run(steps), blocks.run(steps));
+            assert_eq!(a, b);
+            assert_eq!(plain.insns, blocks.insns);
+            assert_eq!(plain.r, blocks.r);
+            assert_eq!(plain.rip, blocks.rip);
+            assert_eq!(plain.rflags, blocks.rflags);
+            assert_eq!(plain.rex_present, blocks.rex_present);
+            if a != Halt::OutOfBudget {
+                break;
+            }
+        }
+        let s = blocks.block_stats();
+        assert!(
+            blocks.block_insns() > 15_000,
+            "the loop ran in blocks: {}",
+            blocks.block_insns()
+        );
+        assert!(
+            s.runs * 20 < blocks.block_insns(),
+            "many laps a call: {} calls for {} instructions",
+            s.runs,
+            blocks.block_insns()
         );
     }
 

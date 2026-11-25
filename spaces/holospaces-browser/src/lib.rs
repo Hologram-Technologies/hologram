@@ -2311,12 +2311,12 @@ impl x64::BlockHost for PageBlocks {
         Some(at)
     }
 
-    fn run(&mut self, block: u32, cpu: &mut x64::Cpu) -> u32 {
+    fn run(&mut self, block: u32, cpu: &mut x64::Cpu, room: u32) -> u32 {
         // SAFETY: `block` is a table index `install` returned, where the page put
         // a function of exactly this type.
-        let f: extern "C" fn(*mut x64::Cpu) -> u32 =
+        let f: extern "C" fn(*mut x64::Cpu, u32) -> u32 =
             unsafe { core::mem::transmute(block as usize) };
-        f(cpu)
+        f(cpu, room)
     }
 }
 
@@ -2594,6 +2594,28 @@ impl X64Workspace {
             return 2;
         }
         u32::from(idle)
+    }
+
+    /// Start or stop counting the instructions run outside compiled blocks,
+    /// by opcode and why no block took them. For measuring; not machine state.
+    #[wasm_bindgen(js_name = setBlockCensus)]
+    pub fn set_block_census(&mut self, on: bool) {
+        self.cpu.set_block_census(on);
+    }
+
+    /// The census [`set_block_census`](X64Workspace::set_block_census) keeps,
+    /// as JSON: `[why, opcode, times]` rows, most frequent first (see
+    /// `Cpu::block_census`). For measuring; not machine state.
+    #[wasm_bindgen(js_name = blockCensus)]
+    #[must_use]
+    pub fn block_census(&self) -> String {
+        let rows: Vec<String> = self
+            .cpu
+            .block_census()
+            .iter()
+            .map(|(why, op, n)| format!("[{why},{op},{n}]"))
+            .collect();
+        format!("[{}]", rows.join(","))
     }
 
     /// What the compiler tier did, counted, as a JSON object: blocks run and
