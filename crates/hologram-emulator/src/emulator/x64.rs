@@ -661,6 +661,24 @@ pub struct Cpu {
     /// What the jtlb's entries were made under (`x64_jit`): when it changes,
     /// the epoch moves.
     jtlb_key: (u64, u16, u64, u8, u64),
+    /// Compiled code's dispatch table (`x64_jit`): addresses compiled pages
+    /// are entered at, so one page goes on into the next without the run loop.
+    /// Four words a slot; empty without compiled code.
+    dispatch: Vec<u64>,
+    /// Where `dispatch` starts in memory; 0 without it.
+    dispatch_ptr: u64,
+    /// The dispatch table's epoch, odd: a slot is live only while it carries it.
+    dispatch_epoch: u64,
+    /// The code generation the dispatch table was filled at.
+    dispatch_code_gen: u64,
+    /// A count per TLB set, moved whenever that set is filled or dropped: a
+    /// dispatch slot is live only while its page's set has the count it had.
+    tlb_ver: Vec<u32>,
+    /// Where `tlb_ver` starts in memory; 0 without it.
+    tlb_ver_ptr: u64,
+    /// Where compiled code that goes on into another page leaves which: its
+    /// piece in the low half, its function in the high.
+    jit_chain: u64,
     /// Retired-instruction counter — a monotonic count of guest instructions the
     /// core has executed (informational; the x86-64 analogue of the RISC-V
     /// `INSTRET` CSR).
@@ -888,6 +906,13 @@ impl Cpu {
             jtlb_ptr: 0,
             jtlb_epoch: 1,
             jtlb_key: (u64::MAX, 0, 0, 0, 0),
+            dispatch: Vec::new(),
+            dispatch_ptr: 0,
+            dispatch_epoch: 1,
+            dispatch_code_gen: 0,
+            tlb_ver: Vec::new(),
+            tlb_ver_ptr: 0,
+            jit_chain: 0,
             insns: 0,
             int_counts: Box::new([0; 256]),
             mmu_stats: MmuStats::default(),
@@ -1903,20 +1928,32 @@ impl Cpu {
     /// would act, leaving that step to `run`.
     fn run_quiet(&mut self, mut i: u64, max_steps: u64) -> Result<u64, Halt> {
         let from = i;
+        // Compiled code is looked for only where a piece of it can begin: where
+        // the stretch starts, where a block left off, after the instruction a
+        // block stopped before, and after a jump (`rip` moved back, or further
+        // than one instruction's length). Elsewhere the lookup costs more than
+        // it finds. Where it looks changes nothing the machine does.
+        let mut look = true;
+        let mut after_block = false;
         while i < max_steps {
             // A compiled block for the code here, when it fits in what may run
             // before the next step with something to check.
-            if self.blocks.is_some() {
+            if self.blocks.is_some() && look {
                 let n = self.run_block(self.quiet_room(i, max_steps));
                 if n > 0 {
                     self.skip_quiet(n);
                     i += n;
+                    after_block = true;
                     continue;
                 }
+                // Nothing ran here (a block that stopped before its first
+                // instruction, or none yet): look again after this one.
+                after_block = true;
                 if self.jit_census.is_some() {
                     self.census();
                 }
             }
+            let before = self.rip;
             let Some(sys) = self.sys.as_mut() else { break };
             if sys.tdiv.wrapping_add(1) % TICK_DIV == 0
                 || (i & 0x3ff == 0 && sys.virtionet.is_some())
@@ -1930,6 +1967,8 @@ impl Cpu {
             let quiet = self.step_fast()?;
             self.insns = self.insns.wrapping_add(1);
             i += 1;
+            look = after_block || self.rip.wrapping_sub(before) > 15;
+            after_block = false;
             if !quiet {
                 break;
             }

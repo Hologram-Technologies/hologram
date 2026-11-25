@@ -53,6 +53,19 @@ const STATE_VAL: u32 = core::mem::offset_of!(Cpu, jit_val) as u32;
 /// Where the jtlb is, and its epoch (see [`Cpu::jtlb_fill`]).
 const STATE_JTLB: u32 = core::mem::offset_of!(Cpu, jtlb_ptr) as u32;
 const STATE_JEPOCH: u32 = core::mem::offset_of!(Cpu, jtlb_epoch) as u32;
+/// Where the dispatch table is, its epoch, and the TLB sets' counts.
+const STATE_DISPATCH: u32 = core::mem::offset_of!(Cpu, dispatch_ptr) as u32;
+const STATE_DEPOCH: u32 = core::mem::offset_of!(Cpu, dispatch_epoch) as u32;
+const STATE_TLBVER: u32 = core::mem::offset_of!(Cpu, tlb_ver_ptr) as u32;
+/// Where a block that goes on leaves the function and piece to go on to.
+const STATE_CHAIN: u32 = core::mem::offset_of!(Cpu, jit_chain) as u32;
+/// Set in what a block returns when it goes on into another page: the host
+/// then runs `jit_chain` at once, carrying the rest of the answer.
+pub const CHAIN: u32 = 0x8000_0000;
+/// Slots in the dispatch table; a power of two. Each is 32 bytes: the
+/// address (u64), the epoch and its TLB set's count (u32 each), the piece and
+/// the function's table index (u32 each).
+const DISPATCH_SLOTS: usize = 1024;
 /// Where the `FS` and `GS` bases are, for operands with those prefixes.
 const STATE_FS: u32 = (core::mem::offset_of!(Cpu, seg)
     + SegId::Fs as usize * core::mem::size_of::<Seg>()
@@ -83,12 +96,13 @@ pub trait BlockHost {
     /// number it returns names it to [`BlockHost::run`]. `None` says this host
     /// cannot run blocks, and it is not asked again.
     fn install(&mut self, module: &[u8]) -> Option<u32>;
-    /// Run a block over `cpu` from its piece `entry`, allowing it `room` instructions: its
+    /// Run a block over `cpu` from its piece `entry`, allowing it `room` instructions, with
+    /// `before` (what ran before it in this run, as the block returns it) as its fourth parameter: its
     /// registers, `rip` and `rflags` are the block's state, and its `env.rd` /
     /// `env.wr` are [`Cpu::block_read`] and [`Cpu::block_write`]. Returns what
     /// the block returns: the instructions it ran, shifted left by three, with
     /// the last one's REX prefix in bit 0 and its segment prefix in bits 1-2.
-    fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32, entry: u32) -> u32;
+    fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32, entry: u32, before: u32) -> u32;
 }
 
 /// What the compiler tier did, counted, so a host can see where its time goes.
@@ -119,6 +133,12 @@ pub struct BlockStats {
     pub reads: u64,
     pub writes: u64,
     pub refused_accesses: u64,
+    /// While the census is on: where runs that ran something left to. A piece
+    /// of the same compiled page; an address another compiled page starts
+    /// at; anywhere else (code not compiled, or not yet).
+    pub exits_same_page: u64,
+    pub exits_compiled: u64,
+    pub exits_other: u64,
 }
 
 /// A compiled run of guest instructions.
@@ -178,28 +198,32 @@ pub(super) struct PageCode {
     alive: bool,
 }
 
-// The locals of a block's function. 0, 1 and 2 are its parameters: the
-// state, how many instructions it may run, and the piece to enter at.
+// The locals of a block's function. 0 to 3 are its parameters: the state,
+// how many instructions it may run, the piece to enter at, and what ran before
+// it in this call (the count shifted left by three, with the last one's note).
 const L_STATE: u32 = 0;
 const L_ROOM: u32 = 1;
 /// (i32, the third parameter) The piece to run next, for the dispatch at the
 /// top of the loop: first the entry the caller asks for.
 const L_PC: u32 = 2;
-const L_A: u32 = 3;
-const L_B: u32 = 4;
-const L_R: u32 = 5;
-const L_FA: u32 = 6;
-const L_FB: u32 = 7;
-const L_FR: u32 = 8;
-const L_ADDR: u32 = 9;
+/// (i32, the fourth) What ran before: 0 from the run loop, more from a page
+/// that went on into this one.
+const L_ACC: u32 = 3;
+const L_A: u32 = 4;
+const L_B: u32 = 5;
+const L_R: u32 = 6;
+const L_FA: u32 = 7;
+const L_FB: u32 = 8;
+const L_FR: u32 = 9;
+const L_ADDR: u32 = 10;
 /// (i32) Instructions run before the piece now running.
-const L_N: u32 = 10;
+const L_N: u32 = 11;
 /// (i32) The note ([`note`]) of the last instruction of the last piece finished.
-const L_REX: u32 = 11;
-/// (i32) The jtlb set a memory operand's page falls in.
-const L_E: u32 = 12;
+const L_REX: u32 = 12;
+/// (i32) The jtlb set a memory operand's page falls in; the dispatch slot.
+const L_E: u32 = 13;
 /// (i32) A shift's last bit out (its CF).
-const L_C: u32 = 13;
+const L_C: u32 = 14;
 
 /// What a block reports of the last instruction it ran, as `step_fast` would
 /// leave it: bit 0 its REX prefix, bits 1-2 its segment prefix.
@@ -449,6 +473,97 @@ impl Code {
         self.store64(STATE_RIP);
         self.ret(here.done, here.rex_prev);
         self.op(0x0b); // end
+    }
+    /// `i32.load` at the address on the stack plus `offset`.
+    fn load32(&mut self, offset: u32) {
+        self.op(0x28);
+        self.uleb(2);
+        self.uleb(u64::from(offset));
+    }
+    /// Leave the piece for `to`, or for the `rip` an instruction set: on
+    /// into the compiled page entered there when the dispatch table holds it
+    /// (its function and piece left in `jit_chain`, and [`CHAIN`] set in what
+    /// this returns, so the host runs it at once, carrying what ran), else
+    /// back to the run loop with `rip` at it. A slot is taken only while its epoch is the
+    /// table's and its page's TLB set has not changed since it was filled; a
+    /// machine whose state has no table (an even epoch) never goes on.
+    fn leave(&mut self, to: Option<u64>) {
+        if let Some(a) = to {
+            self.get(L_STATE);
+            self.const64(a);
+            self.store64(STATE_RIP);
+        }
+        self.get(L_STATE);
+        self.load64(STATE_RIP);
+        self.set(L_ADDR);
+        // The slot: dispatch + ((a ^ (a >> 12)) & (DISPATCH_SLOTS - 1)) * 32.
+        self.get(L_STATE);
+        self.load64(STATE_DISPATCH);
+        self.op(0xa7); // i32.wrap_i64
+        self.get(L_ADDR);
+        self.get(L_ADDR);
+        self.const64(12);
+        self.shr_u();
+        self.xor();
+        self.op(0xa7);
+        self.const32((DISPATCH_SLOTS - 1) as u32);
+        self.op(0x71); // i32.and
+        self.const32(5);
+        self.op(0x74); // i32.shl
+        self.op(0x6a); // i32.add
+        self.op(0x22); // local.tee
+        self.uleb(u64::from(L_E));
+        // The address,
+        self.load64(0);
+        self.get(L_ADDR);
+        self.op(0x51); // i64.eq
+                       // the epoch,
+        self.get(L_E);
+        self.load32(8);
+        self.get(L_STATE);
+        self.load32(STATE_DEPOCH);
+        self.op(0x46); // i32.eq
+        self.op(0x71);
+        // the TLB set's count,
+        self.get(L_E);
+        self.load32(12);
+        self.get(L_STATE);
+        self.load64(STATE_TLBVER);
+        self.op(0xa7);
+        self.get(L_ADDR);
+        self.const64(12);
+        self.shr_u();
+        self.op(0xa7);
+        self.const32((TLB_SETS - 1) as u32);
+        self.op(0x71);
+        self.const32(2);
+        self.op(0x74);
+        self.op(0x6a);
+        self.load32(0);
+        self.op(0x46);
+        self.op(0x71);
+        // and a table at all.
+        self.get(L_STATE);
+        self.load32(STATE_DEPOCH);
+        self.const32(1);
+        self.op(0x71);
+        self.op(0x71);
+        self.op(0x04); // if
+        self.op(0x40);
+        self.get(L_STATE);
+        self.get(L_E);
+        self.load64(16);
+        self.store64(STATE_CHAIN);
+        self.get(L_N);
+        self.const32(3);
+        self.op(0x74);
+        self.get(L_REX);
+        self.op(0x72); // i32.or
+        self.const32(CHAIN);
+        self.op(0x72);
+        self.op(0x0f); // return
+        self.op(0x0b); // end
+        self.ret(0, None);
     }
     /// Return what the function ran: `(L_N + done) << 3`, with the note of
     /// the last instruction that ran (`rex`, or `L_REX` when it is not known
@@ -714,7 +829,7 @@ fn covers(e: &Fast) -> bool {
         K_XCHG => !high(e.reg, e.size) && !high_rm(e.size),
         K_GROUP3 => !high_rm(e.size),
         // SHL/SAL, SHR, SAR of 32 or 64 bits (8- and 16-bit counts can pass the width).
-        K_SHIFT => matches!(e.sub, 4..=7) && matches!(e.size, 4 | 8),
+        K_SHIFT => matches!(e.sub, 0 | 1 | 4..=7) && matches!(e.size, 4 | 8),
         _ => false,
     }
 }
@@ -925,6 +1040,96 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 here.pending = c.alu_done(5, size);
             }
         },
+        K_SHIFT if e.sub <= 1 => {
+            // ROL and ROR, as `shift_rotate`: the count is cut to 5 or 6 bits
+            // (so it is below the width); a count of 0 changes nothing but
+            // zero-extends a 32-bit register; otherwise only CF changes (ROL the
+            // result's low bit, ROR its sign), and OF for a count of 1 (the sign
+            // XOR CF for ROL, the top two bits XORed for ROR).
+            let bits = u64::from(size) * 8;
+            let top = bits - 1;
+            if e.imm == SHIFT_BY_CL {
+                c.reg(RCX as u8, 8);
+                c.const64(bits - 1);
+                c.and();
+            } else {
+                c.const64(e.imm & (bits - 1));
+            }
+            c.set(L_B);
+            c.flags(at.pending);
+            c.get(L_B);
+            c.op(0x50); // i64.eqz
+            c.op(0x04); // if
+            c.op(0x40);
+            if e.mode == M_REG && size == 4 {
+                c.reg(e.rm, 4);
+                c.set(L_R);
+                c.set_reg(e.rm, 4, L_R);
+            }
+            c.op(0x05); // else
+            c.load_rm(e, size, at);
+            c.set(L_A);
+            c.get(L_A);
+            if size == 8 {
+                c.get(L_B);
+                c.op(if e.sub == 0 { 0x89 } else { 0x8a }); // i64.rotl / i64.rotr
+            } else {
+                c.op(0xa7); // i32.wrap_i64
+                c.get(L_B);
+                c.op(0xa7);
+                c.op(if e.sub == 0 { 0x77 } else { 0x78 }); // i32.rotl / i32.rotr
+                c.op(0xad); // i64.extend_i32_u
+            }
+            c.set(L_R);
+            c.store_rm(e, size, L_R, at);
+            // CF.
+            c.get(L_STATE);
+            c.get(L_STATE);
+            c.load64(STATE_RFLAGS);
+            c.const64(!flag::CF);
+            c.and();
+            c.get(L_R);
+            if e.sub == 0 {
+                c.const64(1);
+                c.and();
+            } else {
+                c.const64(top);
+                c.shr_u();
+            }
+            c.or();
+            c.store64(STATE_RFLAGS);
+            // OF, for a count of 1 only.
+            c.get(L_B);
+            c.const64(1);
+            c.op(0x51); // i64.eq
+            c.op(0x04);
+            c.op(0x40);
+            c.get(L_STATE);
+            c.get(L_STATE);
+            c.load64(STATE_RFLAGS);
+            c.const64(!flag::OF);
+            c.and();
+            c.get(L_R);
+            c.const64(top);
+            c.shr_u();
+            c.get(L_R);
+            if e.sub == 0 {
+                c.const64(1);
+            } else {
+                c.const64(top - 1);
+                c.shr_u();
+                c.const64(1);
+            }
+            c.and();
+            c.xor();
+            c.const64(11);
+            c.shl();
+            c.or();
+            c.store64(STATE_RFLAGS);
+            c.op(0x0b); // end (count 1)
+            c.op(0x0b); // end (count 0 or not)
+            here.pending = Pending::None;
+        }
         K_SHIFT => {
             // As `shift_rotate`: the count is cut to 5 or 6 bits; a count of 0
             // changes no flag and touches no memory, and only zero-extends a
@@ -1227,6 +1432,14 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     let k = pieces.len();
     let index = |a: u64| pieces.iter().position(|p| p.start() == a);
     let mut c = Code { b: Vec::new() };
+    c.get(L_ACC);
+    c.const32(3);
+    c.op(0x76); // i32.shr_u
+    c.set(L_N);
+    c.get(L_ACC);
+    c.const32(7);
+    c.op(0x71);
+    c.set(L_REX);
     c.op(0x03); // loop
     c.op(0x40);
     for _ in 0..k {
@@ -1294,12 +1507,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
                 c.op(0x0c); // br
                 c.uleb(to_loop + depth);
             }
-            None => {
-                c.get(L_STATE);
-                c.const64(a);
-                c.store64(STATE_RIP);
-                c.ret(0, None);
-            }
+            None => c.leave(Some(a)),
         };
         match (last.kind, piece.next.as_slice()) {
             (K_JCC, &[taken, fall]) => {
@@ -1313,7 +1521,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
             }
             (_, &[to]) => go(&mut c, to, 0),
             // A CALL or RET set `rip`.
-            _ => c.ret(0, None),
+            _ => c.leave(None),
         }
     }
     c.op(0x0b); // end of the loop
@@ -1342,12 +1550,13 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
         1,
         &[
             3, // three
-            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, // (i32, i32, i32) -> i32
+            0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // (i32, i32, i32, i32) -> i32
             0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i32) -> i32
             0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i64, i32) -> i32
         ],
     );
-    // Imports: env.memory (at least no pages), env.rd, env.wr.
+    // Imports: env.memory (at least no pages), env.rd, env.wr. (Not the
+    // table: V8 gives every instance that imports one its own copy of it.)
     let mut imports = Code { b: vec![3] };
     for (name, kind) in [
         ("memory", &[0x02u8, 0x00, 0x00][..]),
@@ -1403,6 +1612,27 @@ impl Cpu {
             0
         };
         self.jtlb_key = (u64::MAX, 0, 0, 0, 0);
+        self.dispatch = if host.is_some() {
+            vec![0; DISPATCH_SLOTS * 4]
+        } else {
+            Vec::new()
+        };
+        self.dispatch_ptr = if host.is_some() {
+            self.dispatch.as_ptr() as u64
+        } else {
+            0
+        };
+        self.tlb_ver = if host.is_some() {
+            vec![0; TLB_SETS]
+        } else {
+            Vec::new()
+        };
+        self.tlb_ver_ptr = if host.is_some() {
+            self.tlb_ver.as_ptr() as u64
+        } else {
+            0
+        };
+        self.dispatch_epoch = 1;
         self.blocks = host;
         self.jit_cache = Vec::new();
         self.jit_pages = Vec::new();
@@ -1618,11 +1848,39 @@ impl Cpu {
         self.jtlb[o + 1] = host.wrapping_sub(page);
     }
 
-    /// Drop the jtlb's entries for TLB set `set`.
+    /// Drop the jtlb's entries for TLB set `set`, and every dispatch slot
+    /// whose page is in it (its count moves).
     pub(super) fn jtlb_drop(&mut self, set: usize) {
         if !self.jtlb.is_empty() {
             self.jtlb[set * 4] = 0;
             self.jtlb[set * 4 + 2] = 0;
+            self.tlb_ver[set] = self.tlb_ver[set].wrapping_add(1);
+        }
+    }
+
+    /// Put `start` in the dispatch table: the run loop has just checked
+    /// everything about entering compiled page function `name` at piece
+    /// `entry` there (the fetch, the code, the room), and while the epoch and
+    /// the page's TLB set stay as they are, entering it from another page is
+    /// the same entry.
+    fn dispatch_fill(&mut self, start: u64, name: u32, entry: u32) {
+        if self.dispatch.is_empty() {
+            return;
+        }
+        let at = ((start ^ (start >> 12)) as usize & (DISPATCH_SLOTS - 1)) * 4;
+        let set = (start >> 12) as usize & (TLB_SETS - 1);
+        self.dispatch[at] = start;
+        self.dispatch[at + 1] =
+            (self.dispatch_epoch & 0xffff_ffff) | u64::from(self.tlb_ver[set]) << 32;
+        self.dispatch[at + 2] = u64::from(entry) | u64::from(name) << 32;
+    }
+
+    /// Drop every dispatch slot: the epoch moves (kept odd; the table is
+    /// cleared when it wraps, so an old slot can never be current again).
+    fn dispatch_bump(&mut self) {
+        self.dispatch_epoch = self.dispatch_epoch.wrapping_add(2) & 0xffff_ffff;
+        if self.dispatch_epoch == 1 {
+            self.dispatch.fill(0);
         }
     }
 
@@ -1653,6 +1911,12 @@ impl Cpu {
         if key != self.jtlb_key {
             self.jtlb_key = key;
             self.jtlb_bump();
+            self.dispatch_bump();
+        }
+        // Code that changed: every page is checked anew through the run loop.
+        if self.code_gen != self.dispatch_code_gen {
+            self.dispatch_code_gen = self.code_gen;
+            self.dispatch_bump();
         }
     }
 
@@ -1850,6 +2114,7 @@ impl Cpu {
         }
         self.jit_stats.compiles += 1;
         self.jit_stats.module_bytes += b.bytes.len() as u64;
+        self.dispatch_bump();
         let Some(name) = self.blocks.as_mut().and_then(|h| h.install(&b.bytes)) else {
             // A host that cannot take a block is no host: every further
             // attempt would cost a compile and give nothing.
@@ -2022,9 +2287,30 @@ impl Cpu {
         };
         let room = room.min(u64::from(u32::MAX >> 2)) as u32;
         self.jtlb_sync();
-        let raw = host.run(name, self, room, u32::from(slot.entry));
+        self.dispatch_fill(start, name, u32::from(slot.entry));
+        let mut raw = host.run(name, self, room, u32::from(slot.entry), 0);
+        // On into the pages it went on to, as long as it goes on.
+        while raw & CHAIN != 0 {
+            let (piece, function) = (self.jit_chain as u32, (self.jit_chain >> 32) as u32);
+            raw = host.run(function, self, room, piece, raw & !CHAIN);
+        }
         self.blocks = Some(host);
         let (ran, last_rex, last_seg) = ((raw >> 3).min(room), raw & 1 == 1, raw >> 1 & 3);
+        if ran > 0 && self.jit_census.is_some() {
+            let r = self.rip;
+            let to = self.jit_cache[((r ^ (r >> 12)) as usize) & (SLOTS - 1)];
+            if self.jit_pages[slot.page as usize]
+                .entries
+                .iter()
+                .any(|e| e.0 == r)
+            {
+                self.jit_stats.exits_same_page += 1;
+            } else if to.tag == r && to.page != NO_BLOCK {
+                self.jit_stats.exits_compiled += 1;
+            } else {
+                self.jit_stats.exits_other += 1;
+            }
+        }
         if ran == 0 {
             self.jit_stats.empty_runs += 1;
         } else {
@@ -2086,7 +2372,7 @@ pub mod wasmi_host {
         store: Store<*mut Cpu>,
         linker: Linker<*mut Cpu>,
         memory: Memory,
-        blocks: Vec<TypedFunc<(i32, i32, i32), i32>>,
+        blocks: Vec<TypedFunc<(i32, i32, i32, i32), i32>>,
         /// Modules already installed, by their bytes.
         known: BTreeMap<Vec<u8>, u32>,
     }
@@ -2167,7 +2453,7 @@ pub mod wasmi_host {
                 .instantiate_and_start(&mut self.store, &parsed)
                 .ok()?;
             let block = instance
-                .get_typed_func::<(i32, i32, i32), i32>(&self.store, "block")
+                .get_typed_func::<(i32, i32, i32, i32), i32>(&self.store, "block")
                 .ok()?;
             let name = self.blocks.len() as u32;
             self.blocks.push(block);
@@ -2175,7 +2461,7 @@ pub mod wasmi_host {
             Some(name)
         }
 
-        fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32, entry: u32) -> u32 {
+        fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32, entry: u32, before: u32) -> u32 {
             let Some(&f) = self.blocks.get(block as usize) else {
                 return 0;
             };
@@ -2197,7 +2483,7 @@ pub mod wasmi_host {
             let room = room.min(WASMI_ROOM);
             let ran = f.call(
                 &mut self.store,
-                (STATE_AT as i32, room as i32, entry as i32),
+                (STATE_AT as i32, room as i32, entry as i32, before as i32),
             );
             *self.store.data_mut() = core::ptr::null_mut();
             // A trap leaves the state as it was handed over: nothing ran.

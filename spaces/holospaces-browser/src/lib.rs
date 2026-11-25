@@ -2311,12 +2311,12 @@ impl x64::BlockHost for PageBlocks {
         Some(at)
     }
 
-    fn run(&mut self, block: u32, cpu: &mut x64::Cpu, room: u32, entry: u32) -> u32 {
+    fn run(&mut self, block: u32, cpu: &mut x64::Cpu, room: u32, entry: u32, before: u32) -> u32 {
         // SAFETY: `block` is a table index `install` returned, where the page put
         // a function of exactly this type.
-        let f: extern "C" fn(*mut x64::Cpu, u32, u32) -> u32 =
+        let f: extern "C" fn(*mut x64::Cpu, u32, u32, u32) -> u32 =
             unsafe { core::mem::transmute(block as usize) };
-        f(cpu, room, entry)
+        f(cpu, room, entry, before)
     }
 }
 
@@ -2767,7 +2767,8 @@ impl X64Workspace {
             "{{\"runs\":{},\"emptyRuns\":{},\"stoppedEarly\":{},\"compiles\":{},\
              \"moduleBytes\":{},\"refused\":{},\"codeChanged\":{},\"roomShort\":{},\
              \"fetchMiss\":{},\"reads\":{},\"writes\":{},\"refusedAccesses\":{},\
-             \"rechecks\":{},\"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3}}}",
+             \"rechecks\":{},\"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3},\
+             \"exitsSamePage\":{},\"exitsCompiled\":{},\"exitsOther\":{}}}",
             s.runs,
             s.empty_runs,
             s.stopped_early,
@@ -2784,7 +2785,10 @@ impl X64Workspace {
             self.cpu.block_insns(),
             self.cpu.insns(),
             installs,
-            install_ms
+            install_ms,
+            s.exits_same_page,
+            s.exits_compiled,
+            s.exits_other
         )
     }
 
