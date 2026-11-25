@@ -2768,7 +2768,7 @@ impl X64Workspace {
              \"moduleBytes\":{},\"refused\":{},\"codeChanged\":{},\"roomShort\":{},\
              \"fetchMiss\":{},\"reads\":{},\"writes\":{},\"refusedAccesses\":{},\
              \"rechecks\":{},\"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3},\
-             \"exitsSamePage\":{},\"exitsCompiled\":{},\"exitsOther\":{}}}",
+             \"exitsSamePage\":{},\"exitsCompiled\":{},\"exitsOther\":{},\"pages\":{}}}",
             s.runs,
             s.empty_runs,
             s.stopped_early,
@@ -2788,7 +2788,8 @@ impl X64Workspace {
             install_ms,
             s.exits_same_page,
             s.exits_compiled,
-            s.exits_other
+            s.exits_other,
+            s.pages
         )
     }
 

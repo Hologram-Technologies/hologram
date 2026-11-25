@@ -57,6 +57,8 @@ const STATE_JEPOCH: u32 = core::mem::offset_of!(Cpu, jtlb_epoch) as u32;
 const STATE_DISPATCH: u32 = core::mem::offset_of!(Cpu, dispatch_ptr) as u32;
 const STATE_DEPOCH: u32 = core::mem::offset_of!(Cpu, dispatch_epoch) as u32;
 const STATE_TLBVER: u32 = core::mem::offset_of!(Cpu, tlb_ver_ptr) as u32;
+/// Where the current privilege level is (a byte).
+const STATE_CPL: u32 = core::mem::offset_of!(Cpu, cpl) as u32;
 /// Where a block that goes on leaves the function and piece to go on to.
 const STATE_CHAIN: u32 = core::mem::offset_of!(Cpu, jit_chain) as u32;
 /// Set in what a block returns when it goes on into another page: the host
@@ -64,8 +66,8 @@ const STATE_CHAIN: u32 = core::mem::offset_of!(Cpu, jit_chain) as u32;
 pub const CHAIN: u32 = 0x8000_0000;
 /// Slots in the dispatch table; a power of two. Each is 32 bytes: the
 /// address (u64), the epoch and its TLB set's count (u32 each), the piece and
-/// the function's table index (u32 each).
-const DISPATCH_SLOTS: usize = 1024;
+/// the function's table index (u32 each), and the CPL it was filled at.
+const DISPATCH_SLOTS: usize = 1 << 14;
 /// Where the `FS` and `GS` bases are, for operands with those prefixes.
 const STATE_FS: u32 = (core::mem::offset_of!(Cpu, seg)
     + SegId::Fs as usize * core::mem::size_of::<Seg>()
@@ -139,6 +141,8 @@ pub struct BlockStats {
     pub exits_same_page: u64,
     pub exits_compiled: u64,
     pub exits_other: u64,
+    /// Distinct pages of guest code compiled (by address and frame).
+    pub pages: u64,
 }
 
 /// A compiled run of guest instructions.
@@ -186,7 +190,6 @@ pub(super) struct PageCode {
     /// The block the host made of it, and the how-manyth compile that is.
     block: u32,
     version: u32,
-    recompiles: u8,
     /// Its pieces' starts and sizes, by piece number.
     entries: Vec<(u64, u8)>,
     /// The guest code it was compiled from, from `lo` in the frame.
@@ -233,10 +236,170 @@ fn note(e: &Fast) -> u32 {
 
 /// The most pieces in one compiled page.
 const MAX_PIECES: usize = 64;
-/// How many times a page's code is compiled again with more entries.
-const MAX_RECOMPILES: u8 = 12;
 
 // The functions a block imports, by index.
+/// The module's stop helper ([`stop_helper`]): function 3, after the
+/// imports and the block.
+const F_STOP: u32 = 3;
+
+/// A pending flag computation as the stop helper takes it: 0 none, 1 a logic
+/// instruction, 2 an addition, 3 a subtraction, with the operand size (1, 2,
+/// 4 or 8 bytes as 0 to 3) in bits 2 and 3.
+fn pending_code(pending: Pending) -> u32 {
+    let (kind, size) = match pending {
+        Pending::None => return 0,
+        Pending::Logic(s) => (1, s),
+        Pending::Add(s) => (2, s),
+        Pending::Sub(s) => (3, s),
+    };
+    kind | (size.trailing_zeros()) << 2
+}
+
+/// The body of the stop helper, `(state, rip, ret, pending, fa, fb, fr) ->
+/// ret`: the pending flags worked out into `rflags` as [`Code::flags`] does
+/// (the size read from `pending` instead of known), `rip` stored, and `ret`
+/// returned. Every stop of a module's blocks calls it.
+fn stop_helper() -> Vec<u8> {
+    const S: u32 = 0;
+    const RIP: u32 = 1;
+    const RET: u32 = 2;
+    const K: u32 = 3;
+    const FA: u32 = 4;
+    const FB: u32 = 5;
+    const FR: u32 = 6;
+    const TOP: u32 = 7;
+    let mut c = Code { b: Vec::new() };
+    c.uleb(1); // one run of locals:
+    c.uleb(1); //   one i64, the sign bit's place
+    c.op(0x7e);
+    // A pending computation at all?
+    c.get(K);
+    c.const32(3);
+    c.op(0x71); // i32.and
+    c.op(0x04); // if
+    c.op(0x40);
+    // top = (8 << size) - 1
+    c.const64(8);
+    c.get(K);
+    c.const32(2);
+    c.op(0x76); // i32.shr_u
+    c.op(0xad); // i64.extend_i32_u
+    c.shl();
+    c.const64(1);
+    c.sub();
+    c.set(TOP);
+    // ZF, SF, PF, CF, OF cleared, and AF when it is arithmetic.
+    c.get(S);
+    c.get(S);
+    c.load64(STATE_RFLAGS);
+    c.const64(!(flag::ZF | flag::SF | flag::PF | flag::CF | flag::OF));
+    c.and();
+    c.const64(!flag::AF);
+    c.const64(u64::MAX);
+    c.get(K);
+    c.const32(3);
+    c.op(0x71);
+    c.const32(1);
+    c.op(0x47); // i32.ne
+    c.op(0x1b); // select
+    c.and();
+    // ZF
+    c.get(FR);
+    c.op(0x50); // i64.eqz
+    c.op(0xad);
+    c.const64(6);
+    c.shl();
+    c.or();
+    // SF
+    c.get(FR);
+    c.get(TOP);
+    c.shr_u();
+    c.const64(7);
+    c.shl();
+    c.or();
+    // PF
+    c.get(FR);
+    c.const64(0xff);
+    c.and();
+    c.op(0x7b); // i64.popcnt
+    c.const64(1);
+    c.and();
+    c.const64(1);
+    c.xor();
+    c.const64(2);
+    c.shl();
+    c.or();
+    c.store64(STATE_RFLAGS);
+    // Arithmetic: AF, CF and OF.
+    c.get(K);
+    c.const32(3);
+    c.op(0x71);
+    c.const32(1);
+    c.op(0x47);
+    c.op(0x04);
+    c.op(0x40);
+    c.get(S);
+    c.get(S);
+    c.load64(STATE_RFLAGS);
+    // AF
+    c.get(FA);
+    c.get(FB);
+    c.xor();
+    c.get(FR);
+    c.xor();
+    c.const64(0x10);
+    c.and();
+    c.or();
+    // CF: a subtraction's a < b, an addition's result < a.
+    c.get(FA);
+    c.get(FB);
+    c.op(0x54); // i64.lt_u
+    c.get(FR);
+    c.get(FA);
+    c.op(0x54);
+    c.get(K);
+    c.const32(3);
+    c.op(0x71);
+    c.const32(3);
+    c.op(0x46); // i32.eq
+    c.op(0x1b); // select
+    c.op(0xad);
+    c.or();
+    // OF
+    c.get(FA);
+    c.get(FB);
+    c.xor();
+    c.const64(0);
+    c.const64(u64::MAX);
+    c.get(K);
+    c.const32(3);
+    c.op(0x71);
+    c.const32(3);
+    c.op(0x46);
+    c.op(0x1b);
+    c.xor();
+    c.get(FA);
+    c.get(FR);
+    c.xor();
+    c.and();
+    c.get(TOP);
+    c.shr_u();
+    c.const64(1);
+    c.and();
+    c.const64(11);
+    c.shl();
+    c.or();
+    c.store64(STATE_RFLAGS);
+    c.op(0x0b); // end (arithmetic)
+    c.op(0x0b); // end (pending)
+    c.get(S);
+    c.get(RIP);
+    c.store64(STATE_RIP);
+    c.get(RET);
+    c.op(0x0b); // end of the function
+    c.b
+}
+
 const F_RD: u32 = 0;
 const F_WR: u32 = 1;
 
@@ -463,15 +626,33 @@ impl Code {
 
     /// With the answer of `env.rd` or `env.wr` on the stack: if it refused,
     /// leave the block before this instruction.
+    ///
+    /// The stop itself is the module's stop helper ([`stop_helper`]): this
+    /// passes it the state, the address to stop at, what to return, which
+    /// flags are pending, and their operands, so each stop site is a call.
     fn stop_unless(&mut self, here: Here) {
         self.op(0x45); // i32.eqz
         self.op(0x04); // if
         self.op(0x40);
-        self.flags(here.pending);
         self.get(L_STATE);
         self.const64(here.at);
-        self.store64(STATE_RIP);
-        self.ret(here.done, here.rex_prev);
+        self.get(L_N);
+        self.const32(here.done);
+        self.op(0x6a); // i32.add
+        self.const32(3);
+        self.op(0x74); // i32.shl
+        match here.rex_prev {
+            Some(b) => self.const32(b),
+            None => self.get(L_REX),
+        }
+        self.op(0x72); // i32.or
+        self.const32(pending_code(here.pending));
+        self.get(L_FA);
+        self.get(L_FB);
+        self.get(L_FR);
+        self.op(0x10); // call
+        self.uleb(u64::from(F_STOP));
+        self.op(0x0f); // return
         self.op(0x0b); // end
     }
     /// `i32.load` at the address on the stack plus `offset`.
@@ -541,6 +722,15 @@ impl Code {
         self.op(0x6a);
         self.load32(0);
         self.op(0x46);
+        self.op(0x71);
+        // the CPL,
+        self.get(L_E);
+        self.load32(24);
+        self.get(L_STATE);
+        self.op(0x2d); // i32.load8_u
+        self.uleb(0);
+        self.uleb(u64::from(STATE_CPL));
+        self.op(0x46); // i32.eq
         self.op(0x71);
         // and a table at all.
         self.get(L_STATE);
@@ -1549,10 +1739,12 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
         &mut m,
         1,
         &[
-            3, // three
+            4, // four
             0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // (i32, i32, i32, i32) -> i32
             0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i32) -> i32
             0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i64, i32) -> i32
+            // The stop helper: (i32, i64, i32, i32, i64, i64, i64) -> i32
+            0x60, 7, 0x7f, 0x7e, 0x7f, 0x7f, 0x7e, 0x7e, 0x7e, 1, 0x7f,
         ],
     );
     // Imports: env.memory (at least no pages), env.rd, env.wr. (Not the
@@ -1570,16 +1762,20 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
         imports.b.extend_from_slice(kind);
     }
     section(&mut m, 2, &imports.b);
-    // Functions: one, of type 0. It is function 2, after the two imports.
-    section(&mut m, 3, &[1, 0]);
+    // Functions: the block (type 0, function 2, after the two imports) and
+    // the stop helper (type 3, function 3).
+    section(&mut m, 3, &[2, 0, 3]);
     let mut exports = Code { b: vec![1] };
     exports.uleb(5);
     exports.b.extend_from_slice(b"block");
     exports.b.extend_from_slice(&[0x00, 0x02]);
     section(&mut m, 7, &exports.b);
-    let mut code = Code { b: vec![1] };
+    let mut code = Code { b: vec![2] };
     code.uleb(body.b.len() as u64);
     code.b.extend_from_slice(&body.b);
+    let helper = stop_helper();
+    code.uleb(helper.len() as u64);
+    code.b.extend_from_slice(&helper);
     section(&mut m, 10, &code.b);
 
     let lo = pieces.iter().map(Piece::start).min()?;
@@ -1653,7 +1849,10 @@ impl Cpu {
 
     /// What the compiler tier did, counted.
     pub fn block_stats(&self) -> BlockStats {
-        self.jit_stats
+        BlockStats {
+            pages: self.jit_page_index.len() as u64,
+            ..self.jit_stats
+        }
     }
 
     /// Start or stop counting the instructions quiet stretches run outside
@@ -1873,6 +2072,7 @@ impl Cpu {
         self.dispatch[at + 1] =
             (self.dispatch_epoch & 0xffff_ffff) | u64::from(self.tlb_ver[set]) << 32;
         self.dispatch[at + 2] = u64::from(entry) | u64::from(name) << 32;
+        self.dispatch[at + 3] = u64::from(self.cpl);
     }
 
     /// Drop every dispatch slot: the epoch moves (kept odd; the table is
@@ -1911,6 +2111,17 @@ impl Cpu {
         if key != self.jtlb_key {
             self.jtlb_key = key;
             self.jtlb_bump();
+        }
+        // The dispatch table's slots each carry their CPL, so a system call
+        // and its return (which change only that) leave them.
+        let dkey = (
+            self.tlb_gen,
+            pcid as u16,
+            self.pcid_gen[pcid],
+            self.paging(),
+        );
+        if dkey != self.dispatch_key {
+            self.dispatch_key = dkey;
             self.dispatch_bump();
         }
         // Code that changed: every page is checked anew through the run loop.
@@ -2007,7 +2218,12 @@ impl Cpu {
     /// addresses in it), with the page at `frame` in RAM: the pieces reachable
     /// from them by the branches they end in, and the return addresses of
     /// the calls they make.
-    fn compile_page(&self, roots: &[u64], frame: usize) -> Option<Block> {
+    fn compile_page(
+        &self,
+        roots: &[u64],
+        frame: usize,
+        held: &alloc::collections::BTreeSet<u64>,
+    ) -> Option<Block> {
         let page = roots.first()? & !0xfff;
         let piece_at = |a: u64| -> Option<Piece> {
             let mut records = Vec::with_capacity(MAX_INSNS);
@@ -2043,7 +2259,12 @@ impl Cpu {
         while i < todo.len() && pieces.len() < MAX_PIECES {
             let a = todo[i];
             i += 1;
-            if a & !0xfff != page || pieces.iter().any(|q| q.start() == a) {
+            // A piece another module of this page already holds is left to it:
+            // going there leaves this module, and goes on into that one.
+            if a & !0xfff != page
+                || pieces.iter().any(|q| q.start() == a)
+                || (!roots.contains(&a) && held.contains(&a))
+            {
                 continue;
             }
             let Some(q) = piece_at(a) else { continue };
@@ -2085,27 +2306,21 @@ impl Cpu {
     fn compile_entry(&mut self, start: u64, p: usize) -> bool {
         let frame = p & !0xfff;
         let key = (start & !0xfff, frame);
-        // The page's newest module, while it may grow.
-        let mut old = self.jit_page_index.get(&key).and_then(|ids| {
-            let id = *ids.last()?;
-            let page = &self.jit_pages[id as usize];
-            (page.recompiles < MAX_RECOMPILES && page.entries.len() < MAX_PIECES / 2).then_some(id)
-        });
-        let mut b = None;
-        if let Some(id) = old {
-            let mut roots = vec![start];
-            roots.extend(self.jit_pages[id as usize].entries.iter().map(|e| e.0));
-            b = self.compile_page(&roots, frame).filter(|b| {
-                // Every entry it had must still be one, or start afresh.
-                roots.iter().all(|r| b.entries.iter().any(|e| e.0 == *r))
-            });
-            if b.is_none() {
-                old = None;
-            }
-        }
-        if b.is_none() {
-            b = self.compile_page(&[start], frame);
-        }
+        // A module of its own, never a recompile of one the page has: it holds
+        // the pieces from `start` that no module of this page holds yet, and
+        // goes on into those that do. Each piece is then compiled once, where
+        // compiling the whole page again for every new entry compiled the same
+        // code over and over (on apk add, 24 compiles a page).
+        let held: alloc::collections::BTreeSet<u64> = self
+            .jit_page_index
+            .get(&key)
+            .map(|ids| {
+                ids.iter()
+                    .flat_map(|&id| self.jit_pages[id as usize].entries.iter().map(|e| e.0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let b = self.compile_page(&[start], frame, &held);
         let Some(b) = b else {
             return false;
         };
@@ -2114,7 +2329,6 @@ impl Cpu {
         }
         self.jit_stats.compiles += 1;
         self.jit_stats.module_bytes += b.bytes.len() as u64;
-        self.dispatch_bump();
         let Some(name) = self.blocks.as_mut().and_then(|h| h.install(&b.bytes)) else {
             // A host that cannot take a block is no host: every further
             // attempt would cost a compile and give nothing.
@@ -2136,29 +2350,15 @@ impl Cpu {
             frame,
             block: name,
             version: 0,
-            recompiles: 0,
             entries: b.entries,
             lo,
             bytes,
             gen: self.code_gen,
             alive: true,
         };
-        match old {
-            Some(id) => {
-                let was = &self.jit_pages[id as usize];
-                let (version, recompiles) = (was.version + 1, was.recompiles + 1);
-                self.jit_pages[id as usize] = PageCode {
-                    version,
-                    recompiles,
-                    ..page
-                };
-            }
-            None => {
-                let id = self.jit_pages.len() as u32;
-                self.jit_page_index.entry(key).or_default().push(id);
-                self.jit_pages.push(page);
-            }
-        }
+        let id = self.jit_pages.len() as u32;
+        self.jit_page_index.entry(key).or_default().push(id);
+        self.jit_pages.push(page);
         true
     }
 
@@ -2382,7 +2582,13 @@ pub mod wasmi_host {
         pub fn new() -> Self {
             let engine = Engine::default();
             let mut store: Store<*mut Cpu> = Store::new(&engine, core::ptr::null_mut());
-            let pages = (STATE_AT + BLOCK_STATE_BYTES).div_ceil(0x10000) as u32;
+            // The state, and room past it for what blocks read through the
+            // pointers this host leaves at 0 (the jtlb and the dispatch table),
+            // which it never fills, so such reads stay in bounds and miss.
+            let pages = (STATE_AT + BLOCK_STATE_BYTES)
+                .max(DISPATCH_SLOTS * 32 + 64)
+                .max(TLB_SETS * 32 + 64)
+                .div_ceil(0x10000) as u32;
             let memory = Memory::new(&mut store, MemoryType::new(pages, None))
                 .expect("memory for one machine's state");
             let mut linker: Linker<*mut Cpu> = Linker::new(&engine);
@@ -2999,6 +3205,59 @@ mod tests {
             compile(&records[1..]).is_none(),
             "and compiles nothing that starts there"
         );
+    }
+
+    /// A block that stops at a refused access leaves the flags as the
+    /// interpreter would have them before that instruction: every kind of
+    /// pending computation (logic, addition, subtraction) and size, read
+    /// straight after the stop with PUSHFQ, lap after lap.
+    #[test]
+    fn a_block_that_stops_leaves_the_pending_flags_worked_out() {
+        let mut code = Vec::new();
+        // r8 and r9 move every lap, so carries, overflows, zeros and signs all come up.
+        for op in [
+            [0x4cu8, 0x01, 0xc8], // add rax, r9
+            [0x4c, 0x29, 0xc8],   // sub rax, r9
+            [0x4c, 0x21, 0xc8],   // and rax, r9
+            [0x44, 0x01, 0xc8],   // add eax, r9d
+            [0x44, 0x29, 0xc8],   // sub eax, r9d
+            [0x44, 0x00, 0xc8],   // add al, r9b
+            [0x44, 0x28, 0xc8],   // sub al, r9b
+            [0x44, 0x08, 0xc8],   // or al, r9b
+        ] {
+            code.extend([0x4c, 0x89, 0xc0]); // mov rax, r8
+            code.extend(op);
+            code.extend([0x48, 0x8b, 0x0e]); // mov rcx, [rsi]: outside RAM, refused
+            code.extend([0x9c, 0x5a]); // pushfq ; pop rdx
+            code.extend([0x48, 0xc1, 0xc7, 0x07]); // rol rdi, 7
+            code.extend([0x48, 0x31, 0xd7]); // xor rdi, rdx
+        }
+        code.extend([0x49, 0x81, 0xc0, 0x13, 0x57, 0x9b, 0x7f]); // add r8, 0x7f9b5713
+        code.extend([0x49, 0xc1, 0xc9, 0x05]); // ror r9, 5
+        code.extend([0x49, 0x83, 0xef, 0x01]); // sub r15, 1
+        let back = -(code.len() as i32 + 6);
+        code.extend([0x0f, 0x85]); // jnz top
+        code.extend(back.to_le_bytes());
+        code.push(0xf4); // hlt
+        let build = || {
+            let mut cpu = Cpu::new(RAM);
+            cpu.load_at(CODE, &code);
+            cpu.r[RSP] = STACK;
+            cpu.r[6] = 0x7000_0000;
+            cpu.r[8] = 0x7fff_ffff_ffff_ff00;
+            cpu.r[9] = 0x8000_0000_0000_00ff;
+            cpu.r[15] = 300;
+            cpu.rflags = 2;
+            cpu
+        };
+        let (mut plain, mut blocks) = (build(), build());
+        blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
+        assert_eq!(plain.run(200_000), Halt::Halted);
+        assert_eq!(blocks.run(200_000), Halt::Halted);
+        assert_eq!(blocks.r, plain.r, "every stop left the same flags");
+        assert_eq!(blocks.rflags, plain.rflags);
+        assert_eq!(blocks.insns, plain.insns);
+        assert!(blocks.block_insns() > 1000, "and blocks did run, and stop");
     }
 
     /// A program that rewrites an instruction it has already run many times.
