@@ -2351,6 +2351,30 @@ pub struct X64Workspace {
 
 #[wasm_bindgen]
 impl X64Workspace {
+    /// Suspend the running machine to its snapshot bytes: the processor, RAM as
+    /// its non-zero pages, the platform devices, the rootfs disk and the workspace
+    /// files. The x64 analogue of [`Workspace::suspend`]. The same machine state
+    /// always gives the same bytes, so the bytes can be named by their content.
+    pub fn suspend(&self) -> Vec<u8> {
+        self.cpu.snapshot()
+    }
+
+    /// Resume a machine from the bytes [`suspend`](X64Workspace::suspend) gave,
+    /// instead of booting it: it continues exactly where the suspended machine
+    /// stopped. The network is not part of a snapshot, so the resumed machine has
+    /// none; its disk is held in memory. The caller checks the bytes against the
+    /// name it trusts before calling this (Law L5): a snapshot is a whole machine.
+    pub fn resume(snapshot: &[u8]) -> Result<X64Workspace, JsValue> {
+        let cpu = x64::Cpu::restore(snapshot).map_err(js_err)?;
+        Ok(X64Workspace {
+            cpu,
+            halted: false,
+            // The terminal is drawn again from the start of the console.
+            console_cursor: 0,
+            router: None,
+        })
+    }
+
     /// Boot a provisioned amd64 image, **streaming** its κ-disk from OPFS (no full
     /// image in RAM): `rootfs_handle` is the provisioned rootfs (read
     /// sector-by-sector into the OPFS-backed store on `disk_handle`). Drive with

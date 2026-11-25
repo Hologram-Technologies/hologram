@@ -304,12 +304,6 @@ fn an_amd64_devcontainer_runs_a_stock_linux_amd64_binary() {
     );
 }
 
-/// The same amd64 devcontainer, but its κ-disk is **paged from a `KappaStore` by
-/// streaming sectors** — the exact path the browser peer's `X64Workspace` takes
-/// (the rootfs is read sector-by-sector from OPFS into an OPFS-backed store; here a
-/// `MemKappaStore` stands in). The full image is never held as one `Vec`. Proves
-/// the streamed paged κ-disk boots the x86-64 core identically to the flat-image
-/// boot — the substrate-native, OOM-free path for a real amd64 image.
 /// The decode-once fast path is a cache and nothing more: a real amd64
 /// devcontainer booted with it ends exactly where one booted without it ends.
 /// The console, every register, the instruction count, the MMU's counters and
@@ -410,8 +404,7 @@ poweroff -f
 #[ignore = "boots the official Alpine minirootfs (~release); needs the tarball fetched"]
 fn the_official_alpine_root_filesystem_boots_and_runs_its_own_tools() {
     use holospaces::assembly::{assemble_ext4_bootable, Layer};
-    let tarball = cc45_dir()
-        .join("../alpine/alpine-minirootfs-3.24.4-x86_64.tar.gz");
+    let tarball = cc45_dir().join("../alpine/alpine-minirootfs-3.24.4-x86_64.tar.gz");
     let layer = std::fs::read(&tarball).expect("the Alpine minirootfs tarball");
     let layers = [Layer {
         media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
@@ -424,7 +417,9 @@ fn the_official_alpine_root_filesystem_boots_and_runs_its_own_tools() {
     let started = std::time::Instant::now();
     let halt = cpu.run(40_000_000_000);
     let console = String::from_utf8_lossy(cpu.console()).into_owned();
-    let from = console.find("ALPINE-UP").unwrap_or(console.len().saturating_sub(3000));
+    let from = console
+        .find("ALPINE-UP")
+        .unwrap_or(console.len().saturating_sub(3000));
     eprintln!(
         "{}
 {:?} after {} instructions, {:.1} s",
@@ -579,6 +574,69 @@ fn stopping_at_idle_halts_boots_an_amd64_devcontainer_exactly_as_one_run_does() 
     assert!(
         pieces.vv_ram_read(0, RAM) == whole.vv_ram_read(0, RAM),
         "the same guest RAM, byte for byte"
+    );
+}
+
+/// The same amd64 devcontainer, but its κ-disk is **paged from a `KappaStore` by
+/// streaming sectors** — the exact path the browser peer's `X64Workspace` takes
+/// (the rootfs is read sector-by-sector from OPFS into an OPFS-backed store; here a
+/// `MemKappaStore` stands in). The full image is never held as one `Vec`. Proves
+/// the streamed paged κ-disk boots the x86-64 core identically to the flat-image
+/// boot — the substrate-native, OOM-free path for a real amd64 image.
+/// Suspend and resume (the x86-64 realization of `CC-30`): a real amd64
+/// devcontainer is suspended three times on its way up — in early boot, in the
+/// middle of it, and late — and each time continues from a machine rebuilt from
+/// the snapshot bytes alone. It must end exactly where the machine that was never
+/// suspended ends: the same console, and the same final snapshot, byte for byte.
+#[test]
+#[ignore = "boots a real amd64 devcontainer twice, suspending one (~release)"]
+fn a_suspended_amd64_devcontainer_resumes_byte_identically() {
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = || {
+        Cpu::boot_linux_disk(
+            512 * 1024 * 1024,
+            &kernel,
+            assemble_cc45_rootfs(),
+            CC45_CMDLINE,
+        )
+    };
+    let mut straight = boot();
+    let mut paused = boot();
+
+    for steps in [30_000_000u64, 60_000_000, 90_000_000] {
+        assert_eq!(straight.run(steps), Halt::OutOfBudget, "still booting");
+        assert_eq!(paused.run(steps), Halt::OutOfBudget, "still booting");
+        let bytes = paused.snapshot();
+        eprintln!(
+            "suspended after {} instructions: {} bytes for 512 MiB of RAM and a 64 MiB disk",
+            paused.insns(),
+            bytes.len()
+        );
+        paused = Cpu::restore(&bytes).expect("the snapshot restores");
+        assert_eq!(
+            paused.snapshot(),
+            bytes,
+            "restore then snapshot gives the same bytes"
+        );
+    }
+
+    let end = straight.run(40_000_000_000);
+    assert_eq!(paused.run(40_000_000_000), end);
+    assert_eq!(end, Halt::Halted, "the guest powered off");
+    eprintln!("powered off after {} instructions", straight.insns());
+    let console = String::from_utf8_lossy(straight.console()).into_owned();
+    assert!(
+        console.contains("CC45-COMPUTE:500500"),
+        "the devcontainer ran its binary"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(paused.console()),
+        console,
+        "the suspended machine printed what the uninterrupted one printed"
+    );
+    assert!(
+        paused.snapshot() == straight.snapshot(),
+        "and ended in the same state, byte for byte"
     );
 }
 
