@@ -6405,6 +6405,15 @@ const K_INCDEC: u8 = 21;
 const K_CALL_RM: u8 = 22;
 const K_JMP_RM: u8 = 23;
 const K_PUSH_RM: u8 = 24;
+/// `XCHG r/m, r` (`86`, `87`), and `XCHG rAX, r` (`91`..`97`) as `XCHG r, rAX`.
+const K_XCHG: u8 = 25;
+/// `TEST r/m, imm`, `NOT`, `NEG` (`F6`/`F7` `/0`..`/3`); `sub` is the `/` digit.
+const K_GROUP3: u8 = 26;
+/// The shifts and rotates (`C0`, `C1`, `D0`..`D3`); `sub` is the `/` digit and
+/// `imm` the count, or [`SHIFT_BY_CL`].
+const K_SHIFT: u8 = 27;
+/// A shift's count is `CL`'s.
+const SHIFT_BY_CL: u64 = 0x100;
 
 /// The operand is a register.
 const M_REG: u8 = 0;
@@ -6824,6 +6833,79 @@ impl Fast {
                     .wrapping_add(v as i8 as i64 as u64);
                 kind = K_JMP;
             }
+            0x86 | 0x87 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x86 { 1 } else { size };
+                f.dst = backing(f, f.reg, f.size);
+                kind = K_XCHG;
+            }
+            // 0x90 without REX.B is NOP, above.
+            0x90..=0x97 => {
+                f.mode = M_REG;
+                f.rm = (op - 0x90) | rex_b;
+                f.reg = RAX as u8;
+                f.size = size;
+                f.dst = RAX as u8;
+                end = i;
+                kind = K_XCHG;
+            }
+            0xf6 | 0xf7 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.size = if op == 0xf6 { 1 } else { size };
+                f.sub = f.reg & 7;
+                match f.sub {
+                    0 | 1 => {
+                        let (v, n) = if f.size == 1 {
+                            let Some(v) = take(at, 1) else { return };
+                            (v, 1)
+                        } else {
+                            let Some(vn) = imm_z(at, f.size) else { return };
+                            vn
+                        };
+                        f.imm = v;
+                        end = at + n;
+                    }
+                    2 | 3 => end = at,
+                    // MUL, IMUL, DIV, IDIV: `step`.
+                    _ => return,
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_GROUP3;
+            }
+            0xc0 | 0xc1 | 0xd0..=0xd3 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.size = if op & 1 == 0 { 1 } else { size };
+                f.sub = f.reg & 7;
+                match op {
+                    0xc0 | 0xc1 => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v;
+                        end = at + 1;
+                    }
+                    0xd0 | 0xd1 => {
+                        f.imm = 1;
+                        end = at;
+                    }
+                    _ => {
+                        f.imm = SHIFT_BY_CL;
+                        end = at;
+                    }
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_SHIFT;
+            }
             0xff => {
                 let Some((at, rr)) = modrm(f, i) else { return };
                 riprel = rr;
@@ -7139,6 +7221,40 @@ impl Cpu {
             K_PUSH_RM => {
                 let v = self.load_rm(rm, 8);
                 self.push(v);
+            }
+            K_XCHG => {
+                let a = self.load_rm(rm, size);
+                let b = reg_value(self);
+                self.store_rm(rm, size, b);
+                self.store_rm(Rm::Reg(reg), size, a);
+            }
+            K_GROUP3 => {
+                let m = Self::mask(size);
+                match e.sub {
+                    0 | 1 => {
+                        let a = self.load_rm(rm, size);
+                        self.flags_logic(a & e.imm, size);
+                    }
+                    2 => {
+                        let a = self.load_rm(rm, size);
+                        self.store_rm(rm, size, !a & m);
+                    }
+                    _ => {
+                        let a = self.load_rm(rm, size) & m;
+                        let r = a.wrapping_neg() & m;
+                        self.flags_arith(0, a, r, size, true);
+                        self.set(flag::CF, a != 0);
+                        self.store_rm(rm, size, r);
+                    }
+                }
+            }
+            K_SHIFT => {
+                let cnt = if e.imm == SHIFT_BY_CL {
+                    (self.r[RCX] & 0xff) as u8
+                } else {
+                    e.imm as u8
+                };
+                self.shift_rotate(e.sub, rm, size, cnt);
             }
             _ => {}
         }
@@ -7682,6 +7798,69 @@ mod tests {
         assert_eq!(fast, run(false));
         assert_eq!(fast.0[6], 1, "the indirect call ran");
         assert_eq!(fast.0[2], 0x40, "PUSH [rbx] pushed the target");
+    }
+
+    #[test]
+    fn the_fast_path_runs_xchg_group3_and_shifts_as_step_does() {
+        let code: Vec<u8> = [
+            &[0x48, 0xc7, 0xc4, 0x00, 0x10, 0, 0][..], // mov rsp, 0x1000
+            &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0],     // mov rbx, 0x800
+            &[0x48, 0xb8, 0xf1, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x92], // mov rax, imm64
+            &[0x48, 0x89, 0x03],                       // mov [rbx], rax
+            &[0x48, 0x87, 0xca],                       // xchg rdx, rcx
+            &[0x87, 0x43, 0x04],                       // xchg [rbx+4], eax
+            &[0x86, 0xe3],                             // xchg bl, ah
+            &[0x80, 0xc3, 0x00],                       // add bl, 0 (rbx back to a pointer below)
+            &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0],     // mov rbx, 0x800
+            &[0x41, 0x96],                             // xchg eax, r14d
+            &[0x66, 0x97],                             // xchg ax, di
+            &[0xf7, 0xc6, 0x0f, 0x00, 0xf0, 0x00],     // test esi, 0xf0000f
+            &[0xf6, 0x43, 0x01, 0x80],                 // test byte [rbx+1], 0x80
+            &[0x48, 0xf7, 0xd1],                       // not rcx
+            &[0xf6, 0x13],                             // not byte [rbx]
+            &[0x48, 0xf7, 0xda],                       // neg rdx
+            &[0xf7, 0x5b, 0x08],                       // neg dword [rbx+8]
+            &[0x66, 0xf7, 0xdf],                       // neg di
+            &[0x48, 0xc1, 0xe0, 0x05],                 // shl rax, 5
+            &[0xc1, 0xfe, 0x03],                       // sar esi, 3
+            &[0x48, 0xd1, 0xea],                       // shr rdx, 1
+            &[0xd0, 0xc4],                             // rol ah, 1
+            &[0xb1, 0x0d],                             // mov cl, 13
+            &[0x48, 0xd3, 0xc7],                       // rol rdi, cl
+            &[0xd3, 0x63, 0x0c],                       // shl dword [rbx+12], cl
+            &[0xc0, 0x4b, 0x02, 0x03],                 // ror byte [rbx+2], 3
+            &[0x66, 0xc1, 0xd7, 0x04],                 // rcl di, 4
+            &[0x41, 0xc1, 0xd8, 0x07],                 // rcr r8d, 7
+            &[0xf4],                                   // hlt
+        ]
+        .concat();
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            for (n, v) in [
+                (1, 0x1234_5678_9abc_def0u64),
+                (2, 7),
+                (6, 0xfff0_0f0f),
+                (7, 0x8001),
+                (8, 0xdead_beef),
+                (14, 0x55),
+            ] {
+                cpu.r[n] = v;
+            }
+            // One instruction at a time: every state on the way, not only the last.
+            let mut trace = Vec::new();
+            loop {
+                let halt = cpu.run(1);
+                let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+                trace.push((regs, cpu.rflags(), cpu.ram[0x800..0x810].to_vec()));
+                if halt != Halt::OutOfBudget {
+                    assert_eq!(halt, Halt::Halted, "fast path {fast}");
+                    break trace;
+                }
+            }
+        };
+        assert_eq!(run(true), run(false));
     }
 
     #[test]

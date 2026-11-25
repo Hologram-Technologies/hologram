@@ -50,10 +50,17 @@ const STATE_RIP: u32 = core::mem::offset_of!(Cpu, rip) as u32;
 const STATE_RFLAGS: u32 = core::mem::offset_of!(Cpu, rflags) as u32;
 /// Where `env.rd` leaves the value it read.
 const STATE_VAL: u32 = core::mem::offset_of!(Cpu, jit_val) as u32;
+/// Where the `FS` and `GS` bases are, for operands with those prefixes.
+const STATE_FS: u32 = (core::mem::offset_of!(Cpu, seg)
+    + SegId::Fs as usize * core::mem::size_of::<Seg>()
+    + core::mem::offset_of!(Seg, base)) as u32;
+const STATE_GS: u32 = (core::mem::offset_of!(Cpu, seg)
+    + SegId::Gs as usize * core::mem::size_of::<Seg>()
+    + core::mem::offset_of!(Seg, base)) as u32;
 /// How many bytes from `state` a block may reach into.
 pub const BLOCK_STATE_BYTES: usize = core::mem::size_of::<Cpu>();
 /// How many 64-bit words of them it reads or writes.
-pub const BLOCK_STATE_WORDS: usize = 19;
+pub const BLOCK_STATE_WORDS: usize = 21;
 
 /// The most instructions, and bytes of them, in one block.
 const MAX_INSNS: usize = 32;
@@ -76,8 +83,8 @@ pub trait BlockHost {
     /// Run a block over `cpu` from its piece `entry`, allowing it `room` instructions: its
     /// registers, `rip` and `rflags` are the block's state, and its `env.rd` /
     /// `env.wr` are [`Cpu::block_read`] and [`Cpu::block_write`]. Returns what
-    /// the block returns: the instructions it ran, shifted left by one, with
-    /// bit 0 saying whether the last of them had a REX prefix.
+    /// the block returns: the instructions it ran, shifted left by three, with
+    /// the last one's REX prefix in bit 0 and its segment prefix in bits 1-2.
     fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32, entry: u32) -> u32;
 }
 
@@ -184,8 +191,14 @@ const L_FR: u32 = 8;
 const L_ADDR: u32 = 9;
 /// (i32) Instructions run before the piece now running.
 const L_N: u32 = 10;
-/// (i32) Whether the last instruction of the last piece finished had a REX prefix.
+/// (i32) The note ([`note`]) of the last instruction of the last piece finished.
 const L_REX: u32 = 11;
+
+/// What a block reports of the last instruction it ran, as `step_fast` would
+/// leave it: bit 0 its REX prefix, bits 1-2 its segment prefix.
+fn note(e: &Fast) -> u32 {
+    u32::from(e.rex) | u32::from(e.seg) << 1
+}
 
 /// The most pieces in one compiled page.
 const MAX_PIECES: usize = 64;
@@ -213,9 +226,9 @@ struct Here {
     at: u64,
     /// How many instructions of this piece run before it.
     done: u32,
-    /// Whether the instruction before it in this piece had a REX prefix;
-    /// `None` at a piece's first instruction, where `L_REX` says.
-    rex_prev: Option<bool>,
+    /// The note of the instruction before it in this piece; `None` at a
+    /// piece's first instruction, where `L_REX` says.
+    rex_prev: Option<u32>,
 }
 
 /// A function body under construction.
@@ -430,19 +443,19 @@ impl Code {
         self.ret(here.done, here.rex_prev);
         self.op(0x0b); // end
     }
-    /// Return what the function ran: `(L_N + done) << 1`, with the REX bit of
+    /// Return what the function ran: `(L_N + done) << 3`, with the note of
     /// the last instruction that ran (`rex`, or `L_REX` when it is not known
-    /// here) in bit 0.
-    fn ret(&mut self, done: u32, rex: Option<bool>) {
+    /// here) in the low three bits.
+    fn ret(&mut self, done: u32, rex: Option<u32>) {
         self.get(L_N);
         if done > 0 {
             self.const32(done);
             self.op(0x6a); // i32.add
         }
-        self.const32(1);
+        self.const32(3);
         self.op(0x74); // i32.shl
         match rex {
-            Some(b) => self.const32(u32::from(b)),
+            Some(b) => self.const32(b),
             None => self.get(L_REX),
         }
         self.op(0x72); // i32.or
@@ -469,7 +482,8 @@ impl Code {
         self.uleb(u64::from(F_WR));
         self.stop_unless(here);
     }
-    /// Put the address of a memory operand in `L_ADDR`.
+    /// Put the address of a memory operand in `L_ADDR`, with the `FS` or
+    /// `GS` base added for an operand with that prefix, as `step_fast` adds it.
     fn address(&mut self, e: &Fast) {
         if e.mode == M_ABS {
             self.const64(e.target);
@@ -485,6 +499,11 @@ impl Code {
                 self.shl();
                 self.add();
             }
+        }
+        if e.seg != 0 {
+            self.get(L_STATE);
+            self.load64(if e.seg == 1 { STATE_FS } else { STATE_GS });
+            self.add();
         }
         self.set(L_ADDR);
     }
@@ -587,9 +606,6 @@ fn covers(e: &Fast) -> bool {
     let high = |n: u8, size: u8| size == 1 && !e.rex && (4..8).contains(&n);
     let high_rm = |size: u8| e.mode == M_REG && high(e.rm, size);
     let alu = matches!(e.sub, 0 | 1 | 4 | 5 | 6 | 7);
-    if e.seg != 0 {
-        return false;
-    }
     match e.kind {
         K_NOP | K_JCC | K_JMP | K_CALL | K_RET | K_PUSH | K_POP => true,
         K_ALU_RM_R | K_ALU_R_RM => alu && !high(e.reg, e.size) && !high_rm(e.size),
@@ -602,6 +618,8 @@ fn covers(e: &Fast) -> bool {
         K_MOVZX | K_MOVSX => !high_rm(e.sub),
         K_MOVSXD => true,
         K_INCDEC | K_PUSH_RM | K_CALL_RM | K_JMP_RM => true,
+        K_XCHG => !high(e.reg, e.size) && !high_rm(e.size),
+        K_GROUP3 => !high_rm(e.size),
         _ => false,
     }
 }
@@ -776,6 +794,42 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
             c.store64(STATE_RFLAGS);
             here.pending = Pending::None;
         }
+        K_XCHG => {
+            c.load_rm(e, size, at);
+            c.set(L_A);
+            c.reg(e.reg, size);
+            c.set(L_B);
+            c.store_rm(e, size, L_B, at);
+            c.set_reg(e.reg, size, L_A);
+        }
+        K_GROUP3 => match e.sub {
+            0 | 1 => {
+                c.load_rm(e, size, at);
+                c.set(L_A);
+                c.const64(e.imm & Cpu::mask(size));
+                c.set(L_B);
+                c.alu(4, size, at.pending);
+                here.pending = c.alu_done(4, size);
+            }
+            2 => {
+                // NOT: no flags.
+                c.load_rm(e, size, at);
+                c.const64(Cpu::mask(size));
+                c.xor();
+                c.set(L_R);
+                c.store_rm(e, size, L_R, at);
+            }
+            _ => {
+                // NEG is 0 - a, flags and all: CF is 0 < a.
+                c.load_rm(e, size, at);
+                c.set(L_B);
+                c.const64(0);
+                c.set(L_A);
+                c.alu(5, size, at.pending);
+                c.store_rm(e, size, L_R, at);
+                here.pending = c.alu_done(5, size);
+            }
+        },
         K_PUSH_RM => {
             c.load_rm(e, 8, at);
             c.set(L_R);
@@ -963,14 +1017,14 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
                 emit(&mut c, &mut here, e);
             }
             here.done += 1;
-            here.rex_prev = Some(e.rex);
+            here.rex_prev = Some(note(e));
         }
         c.flags(here.pending);
         c.get(L_N);
         c.const32(m);
         c.op(0x6a);
         c.set(L_N);
-        c.const32(u32::from(last.rex));
+        c.const32(note(&last));
         c.set(L_REX);
         // Go to `a`: the piece there, or out with `rip` at it. `depth` labels
         // of `if` lie between here and the piece's own level.
@@ -1174,6 +1228,8 @@ impl Cpu {
         out[16] = (STATE_RIP as usize, self.rip);
         out[17] = (STATE_RFLAGS as usize, self.rflags);
         out[18] = (STATE_VAL as usize, self.jit_val);
+        out[19] = (STATE_FS as usize, self.seg[SegId::Fs as usize].base);
+        out[20] = (STATE_GS as usize, self.seg[SegId::Gs as usize].base);
         out
     }
 
@@ -1619,7 +1675,7 @@ impl Cpu {
         let room = room.min(u64::from(u32::MAX >> 2)) as u32;
         let raw = host.run(name, self, room, u32::from(slot.entry));
         self.blocks = Some(host);
-        let (ran, last_rex) = ((raw >> 1).min(room), raw & 1 == 1);
+        let (ran, last_rex, last_seg) = ((raw >> 3).min(room), raw & 1 == 1, raw >> 1 & 3);
         if ran == 0 {
             self.jit_stats.empty_runs += 1;
         } else {
@@ -1630,7 +1686,11 @@ impl Cpu {
         }
         if ran > 0 {
             // What `step_fast` leaves set after the last of them.
-            self.cur_seg = None;
+            self.cur_seg = match last_seg {
+                1 => Some(SegId::Fs),
+                2 => Some(SegId::Gs),
+                _ => None,
+            };
             self.rex_present = last_rex;
             self.noisy = false;
         }
@@ -1893,7 +1953,7 @@ mod tests {
         };
         let sized = |op: u8, width: u64| if width == 0 { op & !1 } else { op };
         let imm_len = |width: u64| [1usize, 2, 4, 4][width as usize];
-        match rng.below(18) {
+        match rng.below(22) {
             0 | 1 => {
                 lead(out, reg, rm_ext, width);
                 out.extend([sized(alu << 3 | 1, width), md_rm | (reg & 7) << 3]);
@@ -1984,6 +2044,39 @@ mod tests {
                 let width = width.max(1);
                 lead(out, 0, rm_ext, width);
                 out.extend([0xff, md_rm | (rng.below(2) as u8) << 3]);
+                out.extend(&tail);
+            }
+            17 => {
+                // XCHG r/m, r.
+                lead(out, reg, rm_ext, width);
+                out.extend([sized(0x87, width), md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            18 => {
+                // XCHG rAX, r: a free register, never RAX itself.
+                let width = width.max(1);
+                lead(out, 0, reg >> 3, width);
+                out.push(0x90 | (reg & 7));
+                if reg & 7 == 0 && reg < 8 {
+                    out.pop();
+                    out.push(0x91);
+                }
+            }
+            19 => {
+                // TEST r/m, imm; NOT; NEG.
+                let digit = rng.pick(&[0u8, 2, 3]);
+                lead(out, 0, rm_ext, width);
+                out.extend([sized(0xf7, width), md_rm | digit << 3]);
+                out.extend(&tail);
+                if digit == 0 {
+                    out.extend(&imm[..imm_len(width)]);
+                }
+            }
+            20 if memory => {
+                // MOV r, FS:[...] or GS:[...].
+                out.push(rng.pick(&[0x64, 0x65]));
+                lead(out, reg, 0, width);
+                out.extend([sized(0x8b, width), md_rm | (reg & 7) << 3]);
                 out.extend(&tail);
             }
             16 => {
@@ -2081,6 +2174,8 @@ mod tests {
         cpu.r[6] = DATA;
         cpu.r[7] = DATA + 0x800;
         cpu.r[15] = laps;
+        cpu.seg[SegId::Fs as usize].base = 0x40;
+        cpu.seg[SegId::Gs as usize].base = 0x88;
         for at in (DATA as usize..DATA as usize + 0x2000).step_by(8) {
             cpu.ram[at..at + 8].copy_from_slice(&rng.value().to_le_bytes());
         }
