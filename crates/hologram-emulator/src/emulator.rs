@@ -3788,6 +3788,7 @@ impl Emulator {
             ram: &mut self.ram,
             base: self.base,
             present: None,
+            watch: None,
         };
         let raise = devbus::blk_service_queue(&mut mem, &mut dev);
         self.virtio = Some(dev);
@@ -3817,6 +3818,7 @@ impl Emulator {
                 ram: &mut self.ram,
                 base: self.base,
                 present: None,
+                watch: None,
             };
             raise = devbus::p9_service_queue(&mut mem, &mut dev);
         }
@@ -3848,6 +3850,7 @@ impl Emulator {
                     ram: &mut self.ram,
                     base: self.base,
                     present: None,
+                    watch: None,
                 };
                 raise |= devbus::net_service_tx(&mut mem, &mut dev);
                 // The transmitted frames may have produced replies — deliver them.
@@ -3858,6 +3861,7 @@ impl Emulator {
                     ram: &mut self.ram,
                     base: self.base,
                     present: None,
+                    watch: None,
                 };
                 raise |= devbus::net_pump(&mut mem, &mut dev);
             }
@@ -3881,6 +3885,7 @@ impl Emulator {
             ram: &mut self.ram,
             base: self.base,
             present: None,
+            watch: None,
         };
         let raise = devbus::net_pump(&mut mem, &mut dev);
         self.virtionet = Some(dev);

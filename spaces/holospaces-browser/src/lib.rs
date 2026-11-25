@@ -2217,6 +2217,117 @@ impl Aarch64Workspace {
     }
 }
 
+// ── Compiled blocks for the x86-64 core ─────────────────────────────────────
+//
+// The x86-64 core can turn runs of guest instructions into WebAssembly
+// (`x64::BlockHost`). Here the page makes each one a function of its own and
+// puts it in this module's function table, so the core calls it as it calls
+// any function pointer: no JavaScript runs between the interpreter and a block,
+// or between a block and the memory helpers it imports.
+
+#[wasm_bindgen(inline_js = r#"
+let env = null;
+export function hx64_install_block(bytes, memory, table, rd, wr) {
+  try {
+    if (!env) env = { memory, rd: table.get(rd), wr: table.get(wr) };
+    const block = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env }).exports.block;
+    const at = table.grow(1);
+    table.set(at, block);
+    return at;
+  } catch (e) {
+    console.warn("x86-64 compiled blocks are off: a block could not be installed:", e);
+    return 0;
+  }
+}
+"#)]
+extern "C" {
+    fn hx64_install_block(bytes: &[u8], memory: &JsValue, table: &JsValue, rd: u32, wr: u32)
+        -> u32;
+}
+
+/// A block's `env.rd`.
+extern "C" fn hx64_rd(cpu: *mut x64::Cpu, addr: u64, size: u32) -> u32 {
+    // SAFETY: a block is only ever called with the `Cpu` it runs for.
+    u32::from(unsafe { &mut *cpu }.block_read(addr, size).is_some())
+}
+
+/// A block's `env.wr`.
+extern "C" fn hx64_wr(cpu: *mut x64::Cpu, addr: u64, value: u64, size: u32) -> u32 {
+    // SAFETY: as for `hx64_rd`.
+    u32::from(unsafe { &mut *cpu }.block_write(addr, size, value))
+}
+
+/// Compiled blocks, instantiated by the page and called through the function
+/// table. A block is named by the BLAKE3 label of its module, so the same code
+/// compiled again is the block already made.
+struct PageBlocks {
+    memory: JsValue,
+    table: JsValue,
+    known: std::collections::HashMap<Kappa, u32>,
+}
+
+thread_local! {
+    /// Blocks the page installed, and the milliseconds it spent doing so
+    /// (WebAssembly compile and instantiate). Counters only.
+    static BLOCK_INSTALLS: core::cell::Cell<(u64, f64)> = const { core::cell::Cell::new((0, 0.0)) };
+}
+
+fn now_ms() -> f64 {
+    js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance"))
+        .ok()
+        .and_then(|p| {
+            let now = js_sys::Reflect::get(&p, &JsValue::from_str("now")).ok()?;
+            js_sys::Function::from(now).call0(&p).ok()?.as_f64()
+        })
+        .unwrap_or(0.0)
+}
+
+impl x64::BlockHost for PageBlocks {
+    fn install(&mut self, module: &[u8]) -> Option<u32> {
+        let label = address(module);
+        if let Some(&at) = self.known.get(&label) {
+            return Some(at);
+        }
+        let started = now_ms();
+        let _timer = Defer(move || {
+            let took = now_ms() - started;
+            BLOCK_INSTALLS.with(|c| {
+                let (n, ms) = c.get();
+                c.set((n + 1, ms + took));
+            });
+        });
+        // On wasm32 a function pointer is its index in the function table.
+        let at = hx64_install_block(
+            module,
+            &self.memory,
+            &self.table,
+            hx64_rd as *const () as usize as u32,
+            hx64_wr as *const () as usize as u32,
+        );
+        if at == 0 {
+            return None;
+        }
+        self.known.insert(label, at);
+        Some(at)
+    }
+
+    fn run(&mut self, block: u32, cpu: &mut x64::Cpu, room: u32, entry: u32) -> u32 {
+        // SAFETY: `block` is a table index `install` returned, where the page put
+        // a function of exactly this type.
+        let f: extern "C" fn(*mut x64::Cpu, u32, u32) -> u32 =
+            unsafe { core::mem::transmute(block as usize) };
+        f(cpu, room, entry)
+    }
+}
+
+/// Runs its closure when dropped.
+struct Defer<F: FnMut()>(F);
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// A booted **x86-64** (amd64) devcontainer on the holospaces x64 core
 /// (`CC-43`/`CC-44`/`CC-45`) — the ubiquitous registry/Codespaces architecture,
 /// so a launched x64 holospace runs the ecosystem's stock `linux/amd64` images and
@@ -2567,6 +2678,31 @@ impl X64Workspace {
         })
     }
 
+    /// Turn on the compiler tier: code reached `heat` times is compiled to
+    /// WebAssembly and run as such. The machine does the same either way.
+    #[wasm_bindgen(js_name = enableCompiledBlocks)]
+    pub fn enable_compiled_blocks(&mut self, heat: u32) {
+        self.cpu.set_block_heat(heat);
+        self.cpu.set_block_host(Some(Box::new(PageBlocks {
+            memory: wasm_bindgen::memory(),
+            table: wasm_bindgen::function_table(),
+            known: std::collections::HashMap::new(),
+        })));
+    }
+
+    /// Guest instructions run so far.
+    #[must_use]
+    pub fn insns(&self) -> f64 {
+        self.cpu.insns() as f64
+    }
+
+    /// How many of them compiled blocks ran.
+    #[wasm_bindgen(js_name = blockInsns)]
+    #[must_use]
+    pub fn block_insns(&self) -> f64 {
+        self.cpu.block_insns() as f64
+    }
+
     /// Run a chunk of guest execution; returns `true` once the machine halts.
     pub fn run(&mut self, budget: f64) -> bool {
         if self.halted {
@@ -2576,6 +2712,80 @@ impl X64Workspace {
             self.halted = true;
         }
         self.halted
+    }
+
+    /// [`run`](X64Workspace::run), but it also stops early when the guest goes
+    /// idle: it halted with interrupts on and no input waiting, so it has
+    /// nothing to do until time passes or input arrives. Returns 0 when the
+    /// budget ran out with the guest busy, 1 when the guest went idle, 2 once
+    /// the machine has halted. A page runs a busy guest back to back and lets
+    /// an idle one rest. The machine is the same either way.
+    #[wasm_bindgen(js_name = runUntilIdle)]
+    pub fn run_until_idle(&mut self, budget: f64) -> u32 {
+        if self.halted {
+            return 2;
+        }
+        let (halt, idle) = self.cpu.run_until_idle(budget as u64);
+        if !matches!(halt, x64::Halt::OutOfBudget) {
+            self.halted = true;
+            return 2;
+        }
+        u32::from(idle)
+    }
+
+    /// Start or stop counting the instructions run outside compiled blocks,
+    /// by opcode and why no block took them. For measuring; not machine state.
+    #[wasm_bindgen(js_name = setBlockCensus)]
+    pub fn set_block_census(&mut self, on: bool) {
+        self.cpu.set_block_census(on);
+    }
+
+    /// The census [`set_block_census`](X64Workspace::set_block_census) keeps,
+    /// as JSON: `[why, opcode, times]` rows, most frequent first (see
+    /// `Cpu::block_census`). For measuring; not machine state.
+    #[wasm_bindgen(js_name = blockCensus)]
+    #[must_use]
+    pub fn block_census(&self) -> String {
+        let rows: Vec<String> = self
+            .cpu
+            .block_census()
+            .iter()
+            .map(|(why, op, n)| format!("[{why},{op},{n}]"))
+            .collect();
+        format!("[{}]", rows.join(","))
+    }
+
+    /// What the compiler tier did, counted, as a JSON object: blocks run and
+    /// how they ended, compiles and their size, memory calls, and the time the
+    /// page spent installing blocks. For measuring; not machine state.
+    #[wasm_bindgen(js_name = blockStats)]
+    #[must_use]
+    pub fn block_stats(&self) -> String {
+        let s = self.cpu.block_stats();
+        let (installs, install_ms) = BLOCK_INSTALLS.with(core::cell::Cell::get);
+        format!(
+            "{{\"runs\":{},\"emptyRuns\":{},\"stoppedEarly\":{},\"compiles\":{},\
+             \"moduleBytes\":{},\"refused\":{},\"codeChanged\":{},\"roomShort\":{},\
+             \"fetchMiss\":{},\"reads\":{},\"writes\":{},\"refusedAccesses\":{},\
+             \"rechecks\":{},\"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3}}}",
+            s.runs,
+            s.empty_runs,
+            s.stopped_early,
+            s.compiles,
+            s.module_bytes,
+            s.refused,
+            s.code_changed,
+            s.room_short,
+            s.fetch_miss,
+            s.reads,
+            s.writes,
+            s.refused_accesses,
+            s.rechecks,
+            self.cpu.block_insns(),
+            self.cpu.insns(),
+            installs,
+            install_ms
+        )
     }
 
     /// The full console the guest has produced.

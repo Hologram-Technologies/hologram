@@ -46,7 +46,7 @@ pub(super) struct Pager {
 }
 
 impl Pager {
-    fn is_absent(&self, page: u64) -> bool {
+    pub(super) fn is_absent(&self, page: u64) -> bool {
         self.absent
             .get((page / 64) as usize)
             .is_some_and(|w| w & (1 << (page % 64)) != 0)

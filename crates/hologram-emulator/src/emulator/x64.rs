@@ -648,6 +648,8 @@ pub struct Cpu {
     rip: u64,
     /// The flags register (`RFLAGS`).
     rflags: u64,
+    /// Where a compiled block is handed the value it read from memory.
+    jit_val: u64,
     /// Retired-instruction counter — a monotonic count of guest instructions the
     /// core has executed (informational; the x86-64 analogue of the RISC-V
     /// `INSTRET` CSR).
@@ -708,6 +710,39 @@ pub struct Cpu {
     /// one more instruction (SDM Vol 2, STI), so `sti; hlt` and `sti; ret` cannot
     /// be split by an interrupt.
     sti_shadow: bool,
+    /// The decode-once fast path is in use ([`Cpu::set_fast_path`]).
+    fast: bool,
+    /// Its cache of decoded instructions; allocated when first used. Not machine
+    /// state: a record is checked against guest memory every time it is used.
+    fast_cache: Vec<Fast>,
+    /// What runs compiled blocks, when something does; see [`jit`].
+    blocks: Option<Box<dyn jit::BlockHost>>,
+    jit_cache: Vec<jit::Slot>,
+    /// Compiled pages of guest code, and where each is by guest page and frame.
+    jit_pages: Vec<jit::PageCode>,
+    jit_page_index: BTreeMap<(u64, usize), Vec<u32>>,
+    /// One byte a page of RAM: compiled code was made from this page and it
+    /// has not been stored to since. A store to such a page moves `code_gen`.
+    code_bits: Vec<u8>,
+    /// Moves whenever RAM compiled code came from may have changed; a compiled
+    /// page checked at the current generation needs no checking again.
+    code_gen: u64,
+    /// Instructions compiled blocks have run.
+    jit_insns: u64,
+    /// How often an address is reached before it is compiled.
+    jit_hot: u32,
+    /// What the compiled blocks did, counted; not machine state.
+    jit_stats: jit::BlockStats,
+    /// When asked for: the instructions run outside compiled blocks in quiet
+    /// stretches, by opcode and why no block took them. Not machine state.
+    jit_census: Option<BTreeMap<(u8, u16), u64>>,
+    /// [`Cpu::run_until_idle`] is running: an idle `HLT` ends the run.
+    stop_on_idle: bool,
+    /// An idle `HLT` happened while `stop_on_idle` was set.
+    idle_hit: bool,
+    /// The instruction now running touched a device. Set by the MMIO paths,
+    /// cleared by the fast path before each instruction; see [`Cpu::run_quiet`].
+    noisy: bool,
     /// Guest RAM (physical, based at [`RAM_BASE`]).
     ram: Vec<u8>,
     /// A page fault latched mid-instruction by the MMU (a not-present page-table
@@ -837,6 +872,7 @@ impl Cpu {
             r: [0; 16],
             rip: RAM_BASE,
             rflags: 0x2, // bit 1 is reserved-1
+            jit_val: 0,
             insns: 0,
             int_counts: Box::new([0; 256]),
             mmu_stats: MmuStats::default(),
@@ -856,6 +892,21 @@ impl Cpu {
             cur_seg: None,
             rex_present: false,
             sti_shadow: false,
+            fast: true,
+            fast_cache: Vec::new(),
+            blocks: None,
+            jit_cache: Vec::new(),
+            jit_pages: Vec::new(),
+            jit_page_index: BTreeMap::new(),
+            code_bits: Vec::new(),
+            code_gen: 0,
+            jit_insns: 0,
+            jit_hot: jit::HOT,
+            jit_stats: jit::BlockStats::default(),
+            jit_census: None,
+            stop_on_idle: false,
+            idle_hit: false,
+            noisy: false,
             ram: vec![0u8; ram_bytes],
             fault: None,
             tlb: vec![
@@ -994,6 +1045,7 @@ impl Cpu {
         if want != pte {
             let a = leaf as usize;
             if a + 8 <= self.ram.len() {
+                self.note_write(a);
                 self.ram[a..a + 8].copy_from_slice(&want.to_le_bytes());
             }
         }
@@ -1268,6 +1320,7 @@ impl Cpu {
         let a = addr as usize;
         let n = image.len().min(self.ram.len().saturating_sub(a));
         self.ram[a..a + n].copy_from_slice(&image[..n]);
+        self.note_ram_changed();
         self.rip = addr;
         self.r[RSP] = self.ram.len() as u64; // a stack at the top of RAM
     }
@@ -1421,6 +1474,24 @@ impl Cpu {
         // translation instead of `size`. Only a page crossing falls back to per-byte.
         let last = addr.wrapping_add(u64::from(size).saturating_sub(1));
         let same_page = (addr >> 12) == (last >> 12);
+        // Ordinary RAM, all of the access inside it: one load, not a byte loop.
+        // (The device windows were answered above, and lie above any RAM that
+        // reaches here only when RAM is smaller than their base.)
+        if same_page && pa < VIRTIO_BLK_BASE {
+            let at = pa as usize;
+            if let Some(bytes) = self.ram.get(at..at + size as usize) {
+                return match size {
+                    1 => u64::from(bytes[0]),
+                    2 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+                    4 => u64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
+                    8 => u64::from_le_bytes(bytes.try_into().unwrap()),
+                    _ => bytes
+                        .iter()
+                        .enumerate()
+                        .fold(0, |v, (i, b)| v | u64::from(*b) << (8 * i)),
+                };
+            }
+        }
         let mut v = 0u64;
         if same_page {
             for i in 0..u64::from(size) {
@@ -1473,8 +1544,17 @@ impl Cpu {
             let _ = std::io::stderr().flush();
         }
         let last = addr.wrapping_add(u64::from(size).saturating_sub(1));
+        // Ordinary RAM, all of the access inside it: one store, not a byte loop.
+        if (addr >> 12) == (last >> 12) && pa < VIRTIO_BLK_BASE {
+            let at = pa as usize;
+            self.note_write(at);
+            if let Some(bytes) = self.ram.get_mut(at..at + size as usize) {
+                bytes.copy_from_slice(&val.to_le_bytes()[..size as usize]);
+                return;
+            }
+        }
         if (addr >> 12) == (last >> 12) {
-            // Same-page store: contiguous physical bytes, one translation (above).
+            self.note_write(pa as usize);
             for i in 0..u64::from(size) {
                 if let Some(b) = self.ram.get_mut((pa + i) as usize) {
                     *b = (val >> (8 * i)) as u8;
@@ -1483,6 +1563,7 @@ impl Cpu {
         } else {
             for i in 0..u64::from(size) {
                 let p = self.translate_acc(addr.wrapping_add(i), true, user) as usize;
+                self.note_write(p);
                 if let Some(b) = self.ram.get_mut(p) {
                     *b = (val >> (8 * i)) as u8;
                 }
@@ -1611,7 +1692,8 @@ impl Cpu {
 
     /// Run up to `max_steps` instructions; returns why it stopped.
     pub fn run(&mut self, max_steps: u64) -> Halt {
-        for i in 0..max_steps {
+        let mut i = 0u64;
+        while i < max_steps {
             #[cfg(feature = "cc44-trace")]
             if i & 0x3ff_ffff == 0 {
                 use std::io::Write as _;
@@ -1665,6 +1747,8 @@ impl Cpu {
                     sys.raise_irq(4);
                 }
             }
+            // Whether this step looked for an interrupt: after `STI` it does not.
+            let looked = !self.sti_shadow;
             if self.sti_shadow {
                 self.sti_shadow = false;
             } else {
@@ -1697,10 +1781,27 @@ impl Cpu {
                     self.r[RSP],
                 );
             }
-            match self.step() {
-                Ok(()) => self.insns = self.insns.wrapping_add(1),
+            let quiet = match self.step_fast() {
+                Ok(quiet) => {
+                    self.insns = self.insns.wrapping_add(1);
+                    quiet
+                }
                 Err(h) => return h,
+            };
+            if let Some(page) = self.pager.as_ref().and_then(|p| p.failed) {
+                return Halt::PageMissing(page);
             }
+            // After a quiet instruction that followed an interrupt check, nothing
+            // the checks above look at has changed: the stretch of quiet
+            // instructions that follows runs without them.
+            let stretch = if quiet && looked {
+                match self.run_quiet(i + 1, max_steps) {
+                    Ok(n) => n,
+                    Err(h) => return h,
+                }
+            } else {
+                0
+            };
             if let Some(page) = self.pager.as_ref().and_then(|p| p.failed) {
                 return Halt::PageMissing(page);
             }
@@ -1735,8 +1836,88 @@ impl Cpu {
                 );
                 panic!("[cc44-trace] control transferred to low memory (rip<0x1000)");
             }
+            i += 1 + stretch;
+            // Only under `run_until_idle`: the guest has nothing to do until
+            // time passes or input arrives, so this run ends here.
+            if self.idle_hit {
+                break;
+            }
         }
         Halt::OutOfBudget
+    }
+
+    /// [`Cpu::run`], but it also stops after an idle `HLT`: one with
+    /// interrupts enabled and no console input waiting, where the guest has
+    /// nothing to do until a timer or input wakes it. Returns why it stopped
+    /// and whether that was an idle `HLT`.
+    ///
+    /// Stopping changes nothing in the machine: the `HLT` has run as it would
+    /// have, and the next run continues from it. A host uses this to run a
+    /// busy guest back to back and to rest while it waits. Run in chunks, a
+    /// machine with a network device pumps it at different instructions than
+    /// one run in a single call, as with any chunking of [`Cpu::run`].
+    pub fn run_until_idle(&mut self, max_steps: u64) -> (Halt, bool) {
+        self.stop_on_idle = true;
+        self.idle_hit = false;
+        let halt = self.run(max_steps);
+        self.stop_on_idle = false;
+        let idle = core::mem::take(&mut self.idle_hit);
+        (halt, idle && halt == Halt::OutOfBudget)
+    }
+
+    /// Console input the guest has not read yet.
+    fn input_waiting(&self) -> bool {
+        self.sys
+            .as_ref()
+            .is_some_and(|s| s.uart.in_cursor < s.uart.input.len())
+    }
+
+    /// Run quiet instructions from step `i` until one is not quiet or one of
+    /// the per-step checks of [`Cpu::run`] would have something to do; returns
+    /// how many it ran.
+    ///
+    /// [`Cpu::run`] does five things before every instruction: pumps the
+    /// network every 1024th step, advances the clocks, raises the serial port's
+    /// interrupts, and looks for an interrupt to deliver. A quiet instruction is
+    /// one the fast path ran that touched no device and raised nothing, so after
+    /// it the interrupt controllers, the serial port and `IF` are as they were.
+    /// Then only the clocks still have work, and only every sixteenth step. This
+    /// advances the clocks, and stops before any step where one of the other four
+    /// would act, leaving that step to `run`.
+    fn run_quiet(&mut self, mut i: u64, max_steps: u64) -> Result<u64, Halt> {
+        let from = i;
+        while i < max_steps {
+            // A compiled block for the code here, when it fits in what may run
+            // before the next step with something to check.
+            if self.blocks.is_some() {
+                let n = self.run_block(self.quiet_room(i, max_steps));
+                if n > 0 {
+                    self.skip_quiet(n);
+                    i += n;
+                    continue;
+                }
+                if self.jit_census.is_some() {
+                    self.census();
+                }
+            }
+            let Some(sys) = self.sys.as_mut() else { break };
+            if sys.tdiv.wrapping_add(1) % TICK_DIV == 0
+                || (i & 0x3ff == 0 && sys.virtionet.is_some())
+                || (sys.uart.ier & 0x02 != 0 && !sys.uart.thre_pending)
+                || (sys.uart.ier & 0x01 != 0 && sys.uart.in_cursor < sys.uart.input.len())
+            {
+                break;
+            }
+            sys.tsc = sys.tsc.wrapping_add(TSC_PER_STEP);
+            sys.tdiv = sys.tdiv.wrapping_add(1);
+            let quiet = self.step_fast()?;
+            self.insns = self.insns.wrapping_add(1);
+            i += 1;
+            if !quiet {
+                break;
+            }
+        }
+        Ok(i - from)
     }
 
     // ── ModRM / effective-address decode ──────────────────────────────────────
@@ -2316,6 +2497,7 @@ impl Cpu {
     /// Read a local-APIC register at byte offset `off` (the MMIO window at
     /// [`LAPIC_BASE`]). Only the registers a UP boot reads are modelled.
     fn lapic_read(&mut self, off: u32) -> u32 {
+        self.noisy = true;
         let l = &self.sys().lapic;
         match off {
             0x020 => 0,               // APIC ID (CPU 0)
@@ -2343,6 +2525,7 @@ impl Cpu {
     /// IOREGSEL (`+0x00`) / IOWIN (`+0x10`) — the I/O APIC's indirect register
     /// window (see [`Ioapic`]).
     fn ioapic_read(&mut self, off: u32) -> u32 {
+        self.noisy = true;
         match off {
             0x00 => self.sys().ioapic.ioregsel,
             0x10 => self.sys().ioapic.read(),
@@ -2350,6 +2533,7 @@ impl Cpu {
         }
     }
     fn ioapic_write(&mut self, off: u32, val: u32) {
+        self.noisy = true;
         match off {
             0x00 => self.sys_mut().ioapic.ioregsel = val & 0xff,
             0x10 => self.sys_mut().ioapic.write(val),
@@ -2358,6 +2542,7 @@ impl Cpu {
     }
 
     fn lapic_write(&mut self, off: u32, val: u32) {
+        self.noisy = true;
         // EOI must reach the I/O APIC (Remote IRR), so it can't borrow only `lapic`.
         if off == 0x0b0 {
             self.sys_mut().lapic_eoi();
@@ -2400,6 +2585,7 @@ impl Cpu {
     /// guest-physical `pa` — the x86-64 transport's side of the *same* devbus the
     /// RISC-V and AArch64 cores drive (Law L4; only the MMIO window differs).
     fn mmio_read(&mut self, pa: u64, _width: usize) -> u64 {
+        self.noisy = true;
         if (VIRTIO_BLK_BASE..VIRTIO_BLK_END).contains(&pa) {
             return super::devbus::blk_mmio_read(self.sys().virtio.as_ref(), pa - VIRTIO_BLK_BASE);
         }
@@ -2422,6 +2608,7 @@ impl Cpu {
     /// device-level witness drains the used ring directly (the same way the
     /// AArch64 witness reads the device's reply without taking the SPI).
     fn mmio_write(&mut self, pa: u64, _width: usize, value: u64) {
+        self.noisy = true;
         if (VIRTIO_BLK_BASE..VIRTIO_BLK_END).contains(&pa) {
             self.virtio_blk_write(pa - VIRTIO_BLK_BASE, value as u32);
         } else if (VIRTIO_9P_BASE..VIRTIO_9P_END).contains(&pa) {
@@ -2454,6 +2641,10 @@ impl Cpu {
     /// A guest-RAM view for the shared devbus to walk virtqueues over (x86-64 RAM
     /// is based at [`RAM_BASE`] = 0).
     fn guest_ram(&mut self) -> super::devbus::GuestRam<'_> {
+        // A device's stores to pages compiled code came from move the code
+        // generation, as the guest's own do.
+        let watch =
+            (!self.code_bits.is_empty()).then_some((&mut self.code_bits[..], &mut self.code_gen));
         super::devbus::GuestRam {
             ram: &mut self.ram,
             base: RAM_BASE,
@@ -2461,6 +2652,7 @@ impl Cpu {
                 .pager
                 .as_deref_mut()
                 .map(|p| p as &mut dyn super::devbus::Present),
+            watch,
         }
     }
 
@@ -2806,6 +2998,7 @@ impl Cpu {
         }
         let o = (pa - RAM_BASE) as usize;
         self.ram[o..o + bytes.len()].copy_from_slice(bytes);
+        self.note_ram_changed();
     }
 
     /// **V&V hook** (`CC-46`): read `len` bytes of guest RAM at guest-physical
@@ -2886,6 +3079,10 @@ impl Cpu {
             }
         }
         let op = self.fetch_u8();
+        // The XMM registers are a quarter of a kilobyte, and only the two-byte
+        // opcode map writes them: they are kept for a rollback only then, not
+        // copied on every instruction.
+        let snap_xmm = (op == 0x0f).then_some(self.xmm);
         let size: u8 = if rex & 8 != 0 {
             8
         } else if opsz {
@@ -3394,6 +3591,9 @@ impl Cpu {
                 // loop re-check `need_resched` and run a task woken by the timer
                 // IRQ. Resetting `rip` back onto HLT would make `IRET` re-enter the
                 // halt forever, stranding the woken task — the NO_HZ idle deadlock.
+                if self.stop_on_idle && !self.input_waiting() {
+                    self.idle_hit = true;
+                }
                 self.idle_until_interrupt();
             }
             0xfe => {
@@ -3752,6 +3952,9 @@ impl Cpu {
         // demand-paging of boot data through `early_top_pgt`).
         if let Some(pf) = self.fault.take() {
             self.restore_snapshot(snap);
+            if let Some(xmm) = snap_xmm {
+                self.xmm = xmm;
+            }
             self.rip = start;
             self.cr2 = pf.addr;
             self.raise_exception(VEC_PAGE_FAULT, pf.error, true);
@@ -3769,7 +3972,6 @@ impl Cpu {
             rflags: self.rflags,
             seg: self.seg,
             cpl: self.cpl,
-            xmm: self.xmm,
         }
     }
 
@@ -3780,7 +3982,6 @@ impl Cpu {
         self.rflags = s.rflags;
         self.seg = s.seg;
         self.cpl = s.cpl;
-        self.xmm = s.xmm;
     }
 }
 
@@ -3794,7 +3995,6 @@ struct RegSnapshot {
     rflags: u64,
     seg: [Seg; 6],
     cpl: u8,
-    xmm: [u128; 16],
 }
 
 // The guest-physical layout the 64-bit boot protocol uses (a low region below
@@ -6231,6 +6431,929 @@ enum StringOp {
     Cmps,
 }
 
+// ── The decode-once fast path ────────────────────────────────────────────────
+//
+// `step` decodes an instruction every time it runs: prefixes, opcode, ModRM,
+// SIB, displacement and immediate, a byte at a time. Most of what a guest runs
+// it has run before. The fast path decodes an instruction once into a `Fast`
+// record and keeps it; the next time the same bytes are at the same address it
+// goes straight to the work.
+//
+// A record is trusted only against the bytes it was made from: every use
+// compares the instruction's bytes in guest memory with the record's. Nothing
+// has to tell the cache that code changed — a guest that rewrites its code, a
+// page reused for other code, a device writing into RAM all simply stop
+// matching. The cache cannot run stale code.
+//
+// The fast path does the same thing `step` does, through the same helpers
+// (`alu`, `load_rm`, `store_rm`, `push`, `pop`, `cond`), and covers only the
+// commonest instructions. Anything else is recorded as "not here" and goes to
+// `step`. It is a cache and nothing more: a machine runs the same with it off.
+
+#[path = "x64_jit.rs"]
+mod jit;
+#[cfg(any(test, feature = "jit-wasmi"))]
+pub use jit::wasmi_host::WasmiBlocks;
+pub use jit::{BlockHost, BlockStats, BLOCK_STATE_BYTES, BLOCK_STATE_WORDS};
+
+/// Records in the cache; a power of two.
+const FAST_SLOTS: usize = 1 << 14;
+
+const K_SLOW: u8 = 0;
+const K_ALU_RM_R: u8 = 1;
+const K_ALU_R_RM: u8 = 2;
+const K_ALU_RM_IMM: u8 = 3;
+const K_ALU_ACC_IMM: u8 = 4;
+const K_TEST_RM_R: u8 = 5;
+const K_MOV_RM_R: u8 = 6;
+const K_MOV_R_RM: u8 = 7;
+const K_LEA: u8 = 8;
+const K_MOV_R_IMM: u8 = 9;
+const K_MOV_RM_IMM: u8 = 10;
+const K_MOVSXD: u8 = 11;
+const K_MOVZX: u8 = 12;
+const K_MOVSX: u8 = 13;
+const K_JCC: u8 = 14;
+const K_JMP: u8 = 15;
+const K_CALL: u8 = 16;
+const K_RET: u8 = 17;
+const K_PUSH: u8 = 18;
+const K_POP: u8 = 19;
+const K_NOP: u8 = 20;
+/// `INC` / `DEC` r/m (`FF /0`, `/1`); `sub` is 0 or 1.
+const K_INCDEC: u8 = 21;
+/// `CALL` / `JMP` / `PUSH` r/m64 (`FF /2`, `/4`, `/6`).
+const K_CALL_RM: u8 = 22;
+const K_JMP_RM: u8 = 23;
+const K_PUSH_RM: u8 = 24;
+/// `XCHG r/m, r` (`86`, `87`), and `XCHG rAX, r` (`91`..`97`) as `XCHG r, rAX`.
+const K_XCHG: u8 = 25;
+/// `TEST r/m, imm`, `NOT`, `NEG` (`F6`/`F7` `/0`..`/3`); `sub` is the `/` digit.
+const K_GROUP3: u8 = 26;
+/// The shifts and rotates (`C0`, `C1`, `D0`..`D3`); `sub` is the `/` digit and
+/// `imm` the count, or [`SHIFT_BY_CL`].
+const K_SHIFT: u8 = 27;
+/// A shift's count is `CL`'s.
+const SHIFT_BY_CL: u64 = 0x100;
+
+/// The operand is a register.
+const M_REG: u8 = 0;
+/// The operand is memory at `base + (index << scale) + disp`.
+const M_MEM: u8 = 1;
+/// The operand is memory at an address fixed when the instruction was decoded
+/// (RIP-relative), in `target`.
+const M_ABS: u8 = 2;
+/// No register in this position.
+const NONE: u8 = 0xff;
+
+/// Which of sixteen bytes belong to an instruction of each length.
+const KEEP: [[u64; 2]; 17] = {
+    let mut t = [[0u64; 2]; 17];
+    let mut n = 0;
+    while n <= 16 {
+        t[n][0] = if n >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * n)) - 1
+        };
+        t[n][1] = if n >= 16 {
+            u64::MAX
+        } else if n > 8 {
+            (1u64 << (8 * (n - 8))) - 1
+        } else {
+            0
+        };
+        n += 1;
+    }
+    t
+};
+
+/// One decoded instruction: one cache line, so a lookup touches one.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Fast {
+    /// The address it was decoded at; `u64::MAX` in an empty slot.
+    tag: u64,
+    /// Its bytes; [`KEEP`] says which of the sixteen are its own.
+    raw: [u64; 2],
+    /// A branch target, or a RIP-relative operand's address.
+    target: u64,
+    imm: u64,
+    disp: i32,
+    len: u8,
+    kind: u8,
+    /// Operand size in bytes.
+    size: u8,
+    /// The ALU operation, the condition code, or the source size of an extension.
+    sub: u8,
+    reg: u8,
+    mode: u8,
+    /// The register operand, or the base of a memory operand.
+    rm: u8,
+    index: u8,
+    scale: u8,
+    /// 0 none, 1 FS, 2 GS.
+    seg: u8,
+    rex: bool,
+    /// The one general register it may write, to put back if it faults.
+    dst: u8,
+}
+
+impl Fast {
+    const EMPTY: Fast = Fast {
+        tag: u64::MAX,
+        raw: [0; 2],
+        target: 0,
+        imm: 0,
+        disp: 0,
+        len: 0,
+        kind: K_SLOW,
+        size: 0,
+        sub: 0,
+        reg: 0,
+        mode: M_REG,
+        rm: 0,
+        index: NONE,
+        scale: 0,
+        seg: 0,
+        rex: false,
+        dst: 0,
+    };
+
+    /// Decode the instruction at `rip` from its first sixteen bytes. Follows
+    /// `Cpu::step` and `Cpu::modrm` exactly, for the instructions it knows;
+    /// anything else comes back as `K_SLOW`.
+    fn decode(rip: u64, b: &[u8; 16]) -> Fast {
+        let mut f = Fast::EMPTY;
+        f.tag = rip;
+        Self::fill(&mut f, rip, b);
+        if f.kind == K_SLOW {
+            // Bound to the opcode alone is not enough to refuse it again safely,
+            // so the whole window is kept: any change sends it back to decode.
+            f.len = 16;
+        }
+        let keep = KEEP[f.len as usize];
+        f.raw = [
+            u64::from_le_bytes(b[..8].try_into().unwrap()) & keep[0],
+            u64::from_le_bytes(b[8..].try_into().unwrap()) & keep[1],
+        ];
+        f
+    }
+
+    fn fill(f: &mut Fast, rip: u64, b: &[u8; 16]) {
+        let mut i = 0usize;
+        let mut rex = 0u8;
+        let mut opsz = false;
+        // The same prefix loop as `step`: REX ends it.
+        for _ in 0..15 {
+            if i >= 15 {
+                return;
+            }
+            match b[i] {
+                0x66 => opsz = true,
+                0xf3 | 0xf2 | 0x67 | 0xf0 | 0x2e | 0x36 | 0x3e | 0x26 => {}
+                0x64 => f.seg = 1,
+                0x65 => f.seg = 2,
+                0x40..=0x4f => {
+                    rex = b[i];
+                    f.rex = true;
+                }
+                _ => break,
+            }
+            i += 1;
+            if f.rex {
+                break;
+            }
+        }
+        let size: u8 = if rex & 8 != 0 {
+            8
+        } else if opsz {
+            2
+        } else {
+            4
+        };
+        let op = b[i];
+        i += 1;
+        let rex_b = (rex & 1) << 3;
+
+        // The pieces `fetch` gives, off the byte window; `None` past its end.
+        let take = |at: usize, n: usize| -> Option<u64> {
+            if at + n > 16 {
+                return None;
+            }
+            let mut v = 0u64;
+            for k in 0..n {
+                v |= u64::from(b[at + k]) << (8 * k);
+            }
+            Some(v)
+        };
+        let imm_z = |at: usize, size: u8| -> Option<(u64, usize)> {
+            if size == 2 {
+                Some((take(at, 2)?, 2))
+            } else {
+                let v = take(at, 4)?;
+                Some((if size == 8 { v as i32 as i64 as u64 } else { v }, 4))
+            }
+        };
+
+        // ModRM, as `Cpu::modrm` reads it. Returns the index past it, and
+        // whether the operand is RIP-relative (its address is fixed up below).
+        let modrm = |f: &mut Fast, at: usize| -> Option<(usize, bool)> {
+            let m = *b.get(at)?;
+            let mut at = at + 1;
+            let md = m >> 6;
+            f.reg = ((m >> 3) & 7) | ((rex >> 2) & 1) << 3;
+            let rm_field = m & 7;
+            if md == 3 {
+                f.mode = M_REG;
+                f.rm = rm_field | rex_b;
+                return Some((at, false));
+            }
+            f.mode = M_MEM;
+            f.index = NONE;
+            f.disp = 0;
+            if rm_field == 4 {
+                let sib = *b.get(at)?;
+                at += 1;
+                f.scale = sib >> 6;
+                let index = ((sib >> 3) & 7) | ((rex >> 1) & 1) << 3;
+                if index != 4 {
+                    f.index = index;
+                }
+                if sib & 7 == 5 && md == 0 {
+                    f.rm = NONE;
+                    f.disp = take(at, 4)? as i32;
+                    at += 4;
+                } else {
+                    f.rm = (sib & 7) | rex_b;
+                }
+            } else if rm_field == 5 && md == 0 {
+                f.mode = M_ABS;
+                f.disp = take(at, 4)? as i32;
+                return Some((at + 4, true));
+            } else {
+                f.rm = rm_field | rex_b;
+            }
+            match md {
+                1 => {
+                    f.disp = f.disp.wrapping_add(i32::from(take(at, 1)? as i8));
+                    at += 1;
+                }
+                2 => {
+                    f.disp = f.disp.wrapping_add(take(at, 4)? as i32);
+                    at += 4;
+                }
+                _ => {}
+            }
+            Some((at, false))
+        };
+        // The register a byte-sized register operand really lives in.
+        let backing = |f: &Fast, n: u8, size: u8| -> u8 {
+            if size == 1 && !f.rex && (4..8).contains(&n) {
+                n - 4
+            } else {
+                n
+            }
+        };
+
+        let mut riprel = false;
+        let kind;
+        let end;
+        match op {
+            0x00..=0x3f if op & 7 < 4 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.sub = op >> 3;
+                f.size = if op & 1 == 0 { 1 } else { size };
+                if op & 2 == 0 {
+                    kind = K_ALU_RM_R;
+                    f.dst = if f.mode == M_REG {
+                        backing(f, f.rm, f.size)
+                    } else {
+                        0
+                    };
+                } else {
+                    kind = K_ALU_R_RM;
+                    f.dst = backing(f, f.reg, f.size);
+                }
+            }
+            0x00..=0x3f if op & 7 < 6 => {
+                f.sub = op >> 3;
+                if op & 1 == 0 {
+                    f.size = 1;
+                    let Some(v) = take(i, 1) else { return };
+                    f.imm = v;
+                    end = i + 1;
+                } else {
+                    f.size = size;
+                    let Some((v, n)) = imm_z(i, size) else { return };
+                    f.imm = v;
+                    end = i + n;
+                }
+                kind = K_ALU_ACC_IMM;
+            }
+            0x50..=0x57 => {
+                f.reg = (op - 0x50) | rex_b;
+                kind = K_PUSH;
+                end = i;
+            }
+            0x58..=0x5f => {
+                f.reg = (op - 0x58) | rex_b;
+                f.dst = f.reg;
+                kind = K_POP;
+                end = i;
+            }
+            0x63 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = size;
+                f.dst = f.reg;
+                kind = K_MOVSXD;
+            }
+            0x70..=0x7f => {
+                let Some(v) = take(i, 1) else { return };
+                end = i + 1;
+                f.sub = op - 0x70;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i8 as i64 as u64);
+                kind = K_JCC;
+            }
+            0x80 | 0x81 | 0x83 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.sub = f.reg & 7;
+                f.size = if op == 0x80 { 1 } else { size };
+                match op {
+                    0x80 => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v;
+                        end = at + 1;
+                    }
+                    0x81 => {
+                        let Some((v, n)) = imm_z(at, size) else {
+                            return;
+                        };
+                        f.imm = v;
+                        end = at + n;
+                    }
+                    _ => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v as i8 as i64 as u64;
+                        end = at + 1;
+                    }
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_ALU_RM_IMM;
+            }
+            0x84 | 0x85 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x84 { 1 } else { size };
+                kind = K_TEST_RM_R;
+            }
+            0x88 | 0x89 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x88 { 1 } else { size };
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_MOV_RM_R;
+            }
+            0x8a | 0x8b => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x8a { 1 } else { size };
+                f.dst = backing(f, f.reg, f.size);
+                kind = K_MOV_R_RM;
+            }
+            0x8d => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = size;
+                f.dst = f.reg;
+                kind = K_LEA;
+            }
+            0x90 if rex_b == 0 => {
+                kind = K_NOP;
+                end = i;
+            }
+            0xb0..=0xb7 => {
+                f.reg = (op - 0xb0) | rex_b;
+                f.size = 1;
+                let Some(v) = take(i, 1) else { return };
+                f.imm = v;
+                end = i + 1;
+                f.dst = backing(f, f.reg, 1);
+                kind = K_MOV_R_IMM;
+            }
+            0xb8..=0xbf => {
+                f.reg = (op - 0xb8) | rex_b;
+                f.size = size;
+                let Some(v) = take(i, size as usize) else {
+                    return;
+                };
+                f.imm = v;
+                end = i + size as usize;
+                f.dst = f.reg;
+                kind = K_MOV_R_IMM;
+            }
+            0xc3 => {
+                kind = K_RET;
+                end = i;
+            }
+            0xc6 | 0xc7 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                if op == 0xc6 {
+                    f.size = 1;
+                    let Some(v) = take(at, 1) else { return };
+                    f.imm = v;
+                    end = at + 1;
+                } else {
+                    f.size = size;
+                    let Some((v, n)) = imm_z(at, size) else {
+                        return;
+                    };
+                    f.imm = v;
+                    end = at + n;
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_MOV_RM_IMM;
+            }
+            0xe8 | 0xe9 => {
+                let Some(v) = take(i, 4) else { return };
+                end = i + 4;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i32 as i64 as u64);
+                kind = if op == 0xe8 { K_CALL } else { K_JMP };
+            }
+            0xeb => {
+                let Some(v) = take(i, 1) else { return };
+                end = i + 1;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i8 as i64 as u64);
+                kind = K_JMP;
+            }
+            0x86 | 0x87 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x86 { 1 } else { size };
+                f.dst = backing(f, f.reg, f.size);
+                kind = K_XCHG;
+            }
+            // 0x90 without REX.B is NOP, above.
+            0x90..=0x97 => {
+                f.mode = M_REG;
+                f.rm = (op - 0x90) | rex_b;
+                f.reg = RAX as u8;
+                f.size = size;
+                f.dst = RAX as u8;
+                end = i;
+                kind = K_XCHG;
+            }
+            0xf6 | 0xf7 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.size = if op == 0xf6 { 1 } else { size };
+                f.sub = f.reg & 7;
+                match f.sub {
+                    0 | 1 => {
+                        let (v, n) = if f.size == 1 {
+                            let Some(v) = take(at, 1) else { return };
+                            (v, 1)
+                        } else {
+                            let Some(vn) = imm_z(at, f.size) else { return };
+                            vn
+                        };
+                        f.imm = v;
+                        end = at + n;
+                    }
+                    2 | 3 => end = at,
+                    // MUL, IMUL, DIV, IDIV: `step`.
+                    _ => return,
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_GROUP3;
+            }
+            0xc0 | 0xc1 | 0xd0..=0xd3 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.size = if op & 1 == 0 { 1 } else { size };
+                f.sub = f.reg & 7;
+                match op {
+                    0xc0 | 0xc1 => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v;
+                        end = at + 1;
+                    }
+                    0xd0 | 0xd1 => {
+                        f.imm = 1;
+                        end = at;
+                    }
+                    _ => {
+                        f.imm = SHIFT_BY_CL;
+                        end = at;
+                    }
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_SHIFT;
+            }
+            0xff => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                // As `step`: CALL, JMP and PUSH take 64 bits whatever the prefixes.
+                match f.reg & 7 {
+                    0 | 1 => {
+                        f.sub = f.reg & 7;
+                        f.size = size;
+                        f.dst = if f.mode == M_REG {
+                            backing(f, f.rm, size)
+                        } else {
+                            0
+                        };
+                        kind = K_INCDEC;
+                    }
+                    2 => {
+                        f.size = 8;
+                        f.dst = RSP as u8;
+                        kind = K_CALL_RM;
+                    }
+                    4 => {
+                        f.size = 8;
+                        kind = K_JMP_RM;
+                    }
+                    6 => {
+                        f.size = 8;
+                        f.dst = RSP as u8;
+                        kind = K_PUSH_RM;
+                    }
+                    _ => return,
+                }
+            }
+            0x0f => {
+                let Some(&op2) = b.get(i) else { return };
+                i += 1;
+                match op2 {
+                    0x80..=0x8f => {
+                        let Some(v) = take(i, 4) else { return };
+                        end = i + 4;
+                        f.sub = op2 - 0x80;
+                        f.target = rip
+                            .wrapping_add(end as u64)
+                            .wrapping_add(v as i32 as i64 as u64);
+                        kind = K_JCC;
+                    }
+                    0xb6 | 0xb7 | 0xbe | 0xbf => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        f.size = size;
+                        f.sub = if op2 & 1 == 0 { 1 } else { 2 };
+                        f.dst = f.reg;
+                        kind = if op2 < 0xbe { K_MOVZX } else { K_MOVSX };
+                    }
+                    // Multi-byte NOP and the hint NOPs (ENDBR64 is F3 0F 1E FA):
+                    // `step` reads the ModRM and does nothing else.
+                    0x18..=0x1f if f.seg == 0 => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        kind = K_NOP;
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        if end > 15 {
+            return;
+        }
+        if riprel {
+            f.target = rip
+                .wrapping_add(end as u64)
+                .wrapping_add(f.disp as i64 as u64);
+        }
+        f.len = end as u8;
+        f.kind = kind;
+    }
+}
+
+impl Cpu {
+    /// Turn the decode-once fast path on or off. It is a cache: a machine runs
+    /// the same either way, which is what the tests of it check.
+    pub fn set_fast_path(&mut self, on: bool) {
+        self.fast = on;
+    }
+
+    /// One instruction, by the fast path when its record is in the cache and
+    /// still matches the bytes in memory; by [`Cpu::step`] otherwise.
+    ///
+    /// `Ok(true)` says the instruction was a quiet one: it took the fast path,
+    /// touched no device and raised nothing. [`Cpu::run`] uses that to know
+    /// nothing an interrupt check looks at can have changed.
+    fn step_fast(&mut self) -> Result<bool, Halt> {
+        if !self.fast {
+            return self.step().map(|()| false);
+        }
+        self.noisy = false;
+        let start = self.rip;
+        let user = self.cpl == 3;
+        let page = start & !0xfff;
+        let paging = self.paging();
+        // The translation `step` makes for its first byte. A TLB hit that
+        // permits the fetch changes nothing, so it is answered here; anything
+        // else — a miss to fill, a fault to latch — goes through the one
+        // translator, and the TLB is left as `step` would leave it.
+        let mut p = usize::MAX;
+        if paging && self.fault.is_none() {
+            let pcid = self.active_pcid();
+            let t = &self.tlb[(page >> 12) as usize & (TLB_SETS - 1)];
+            if t.valid
+                && t.tag == page
+                && t.gen == self.tlb_gen
+                && t.pcid as usize == pcid
+                && t.pgen == self.pcid_gen[pcid]
+                && !(user && !t.user_ok)
+                && !(t.no_exec && self.efer & EFER_NXE != 0)
+            {
+                p = (t.frame | (start & 0xfff)) as usize;
+            }
+        }
+        if p == usize::MAX {
+            p = self.translate_fetch(start, user) as usize;
+        }
+        if self.fault.is_some() || start & 0xfff > 0xff0 || p + 16 > self.ram.len() {
+            // A fault, an instruction that may cross its page, or code outside
+            // RAM: `step` does those.
+            return self.step().map(|()| false);
+        }
+        // The code-page cache, refreshed as `fetch_u8` refreshes it.
+        if paging {
+            let pcid = self.active_pcid();
+            if !(self.ifetch_gen == self.tlb_gen
+                && self.ifetch_tag == page
+                && self.ifetch_pcid as usize == pcid
+                && self.ifetch_pgen == self.pcid_gen[pcid])
+            {
+                self.ifetch_tag = page;
+                self.ifetch_frame = p as u64 & !0xfff;
+                self.ifetch_gen = self.tlb_gen;
+                self.ifetch_pcid = pcid as u16;
+                self.ifetch_pgen = self.pcid_gen[pcid];
+            }
+        }
+        let bytes: &[u8; 16] = self.ram[p..p + 16].try_into().unwrap();
+        let w0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if self.fast_cache.is_empty() {
+            self.fast_cache = vec![Fast::EMPTY; FAST_SLOTS];
+        }
+        let slot = ((start ^ (start >> 14)) as usize) & (FAST_SLOTS - 1);
+        let mut e = self.fast_cache[slot];
+        let keep = KEEP[e.len as usize];
+        if !(e.tag == start && w0 & keep[0] == e.raw[0] && w1 & keep[1] == e.raw[1]) {
+            e = Fast::decode(start, bytes);
+            self.fast_cache[slot] = e;
+        }
+        if e.kind == K_SLOW {
+            return self.step().map(|()| false);
+        }
+
+        // What `step` leaves set, and what its helpers read.
+        self.cur_seg = match e.seg {
+            1 => Some(SegId::Fs),
+            2 => Some(SegId::Gs),
+            _ => None,
+        };
+        self.rex_present = e.rex;
+        // All of this instruction that a fault would have to put back.
+        let old_flags = self.rflags;
+        let old_rsp = self.r[RSP];
+        let old_dst = self.r[e.dst as usize];
+        let next = start.wrapping_add(u64::from(e.len));
+        self.rip = next;
+
+        let size = e.size;
+        let reg = e.reg as usize;
+        let rm = match e.mode {
+            M_REG => Rm::Reg(e.rm as usize),
+            M_MEM => {
+                let base = if e.rm == NONE {
+                    0
+                } else {
+                    self.r[e.rm as usize]
+                };
+                let index = if e.index == NONE {
+                    0
+                } else {
+                    self.r[e.index as usize] << e.scale
+                };
+                Rm::Mem(
+                    base.wrapping_add(index)
+                        .wrapping_add(e.disp as i64 as u64)
+                        .wrapping_add(self.seg_base()),
+                )
+            }
+            _ => Rm::Mem(e.target.wrapping_add(self.seg_base())),
+        };
+        let reg_value = |cpu: &Cpu| {
+            if size == 1 {
+                cpu.reg8(reg)
+            } else {
+                cpu.r[reg] & Self::mask(size)
+            }
+        };
+        match e.kind {
+            K_ALU_RM_R => {
+                let (a, b) = (self.load_rm(rm, size), reg_value(self));
+                let res = self.alu(e.sub, a, b, size);
+                if e.sub != 7 {
+                    self.store_rm(rm, size, res);
+                }
+            }
+            K_ALU_R_RM => {
+                let (a, b) = (reg_value(self), self.load_rm(rm, size));
+                let res = self.alu(e.sub, a, b, size);
+                if e.sub != 7 {
+                    self.store_rm(Rm::Reg(reg), size, res);
+                }
+            }
+            K_ALU_RM_IMM => {
+                let a = self.load_rm(rm, size);
+                let res = self.alu(e.sub, a, e.imm, size);
+                if e.sub != 7 {
+                    self.store_rm(rm, size, res);
+                }
+            }
+            K_ALU_ACC_IMM => {
+                let a = self.r[RAX] & Self::mask(size);
+                let res = self.alu(e.sub, a, e.imm, size);
+                if e.sub != 7 {
+                    self.store_rm(Rm::Reg(RAX), size, res);
+                }
+            }
+            K_TEST_RM_R => {
+                let (a, b) = (self.load_rm(rm, size), reg_value(self));
+                self.flags_logic(a & b, size);
+            }
+            K_MOV_RM_R => {
+                let v = reg_value(self);
+                self.store_rm(rm, size, v);
+            }
+            K_MOV_R_RM => {
+                let v = self.load_rm(rm, size);
+                self.store_rm(Rm::Reg(reg), size, v);
+            }
+            K_LEA => {
+                if let Rm::Mem(a) = rm {
+                    self.store_rm(Rm::Reg(reg), size, a & Self::mask(size));
+                }
+            }
+            K_MOV_R_IMM => self.store_rm(Rm::Reg(reg), size, e.imm),
+            K_MOV_RM_IMM => self.store_rm(rm, size, e.imm),
+            K_MOVSXD => {
+                let v = self.load_rm(rm, 4) as u32 as i32 as i64 as u64;
+                self.store_rm(Rm::Reg(reg), size, v & Self::mask(size));
+            }
+            K_MOVZX => {
+                let v = self.load_rm(rm, e.sub);
+                self.store_rm(Rm::Reg(reg), size, v);
+            }
+            K_MOVSX => {
+                let v = self.load_rm(rm, e.sub);
+                let v = if e.sub == 1 {
+                    v as i8 as i64 as u64
+                } else {
+                    v as i16 as i64 as u64
+                };
+                self.store_rm(Rm::Reg(reg), size, v & Self::mask(size));
+            }
+            K_JCC => {
+                if self.cond(e.sub) {
+                    self.rip = e.target;
+                }
+            }
+            K_JMP => self.rip = e.target,
+            K_CALL => {
+                self.push(next);
+                self.rip = e.target;
+            }
+            K_RET => {
+                let v = self.pop();
+                self.rip = v;
+            }
+            K_PUSH => {
+                let v = self.r[reg];
+                self.push(v);
+            }
+            K_POP => {
+                let v = self.pop();
+                self.r[reg] = v;
+            }
+            K_INCDEC => {
+                let a = self.load_rm(rm, size);
+                let sub = e.sub == 1;
+                let r = if sub {
+                    a.wrapping_sub(1)
+                } else {
+                    a.wrapping_add(1)
+                };
+                let cf = self.rflags & flag::CF;
+                self.flags_arith(a, 1, r, size, sub);
+                self.rflags = (self.rflags & !flag::CF) | cf;
+                self.store_rm(rm, size, r);
+            }
+            K_CALL_RM => {
+                let t = self.load_rm(rm, 8);
+                self.push(next);
+                self.rip = t;
+            }
+            K_JMP_RM => self.rip = self.load_rm(rm, 8),
+            K_PUSH_RM => {
+                let v = self.load_rm(rm, 8);
+                self.push(v);
+            }
+            K_XCHG => {
+                let a = self.load_rm(rm, size);
+                let b = reg_value(self);
+                self.store_rm(rm, size, b);
+                self.store_rm(Rm::Reg(reg), size, a);
+            }
+            K_GROUP3 => {
+                let m = Self::mask(size);
+                match e.sub {
+                    0 | 1 => {
+                        let a = self.load_rm(rm, size);
+                        self.flags_logic(a & e.imm, size);
+                    }
+                    2 => {
+                        let a = self.load_rm(rm, size);
+                        self.store_rm(rm, size, !a & m);
+                    }
+                    _ => {
+                        let a = self.load_rm(rm, size) & m;
+                        let r = a.wrapping_neg() & m;
+                        self.flags_arith(0, a, r, size, true);
+                        self.set(flag::CF, a != 0);
+                        self.store_rm(rm, size, r);
+                    }
+                }
+            }
+            K_SHIFT => {
+                let cnt = if e.imm == SHIFT_BY_CL {
+                    (self.r[RCX] & 0xff) as u8
+                } else {
+                    e.imm as u8
+                };
+                self.shift_rotate(e.sub, rm, size, cnt);
+            }
+            _ => {}
+        }
+        // A page fault inside it: put back what it changed and vector the
+        // fault, as `step` does from its snapshot.
+        if let Some(pf) = self.fault.take() {
+            self.rflags = old_flags;
+            self.r[RSP] = old_rsp;
+            self.r[e.dst as usize] = old_dst;
+            self.rip = start;
+            self.cr2 = pf.addr;
+            self.raise_exception(VEC_PAGE_FAULT, pf.error, true);
+            return Ok(false);
+        }
+        Ok(!self.noisy)
+    }
+}
+
 /// The first bytes of an x86-64 snapshot, and the version of its layout.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
 /// 2: the x87 unit's state follows the XMM registers.
@@ -6917,6 +8040,41 @@ mod tests {
             "unexpected halt: {h:?}"
         );
         cpu
+    }
+
+    /// A machine run in pieces that end at each idle `HLT` is the machine
+    /// run in one piece: stopping there changes nothing.
+    #[test]
+    fn stopping_at_an_idle_halt_changes_nothing() {
+        // sti ; top: inc rax ; hlt ; jmp top
+        let code = [0xfb, 0x48, 0xff, 0xc0, 0xf4, 0xeb, 0xfa];
+        let build = || {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.load_at(0, &code);
+            cpu
+        };
+        const STEPS: u64 = 1000;
+        let mut whole = build();
+        assert_eq!(whole.run(STEPS), Halt::OutOfBudget);
+        let mut pieces = build();
+        let mut idles = 0;
+        while pieces.insns < STEPS {
+            let (halt, idle) = pieces.run_until_idle(STEPS - pieces.insns);
+            assert_eq!(halt, Halt::OutOfBudget);
+            if idle {
+                idles += 1;
+            }
+        }
+        assert!(idles > 300, "it stopped at the halts: {idles}");
+        assert_eq!(pieces.insns, whole.insns);
+        assert_eq!(pieces.r, whole.r);
+        assert_eq!(pieces.rip, whole.rip);
+        assert_eq!(pieces.rflags, whole.rflags);
+        assert!(pieces.ram == whole.ram);
+        // And `run` itself never stops early.
+        let mut plain = build();
+        assert_eq!(plain.run(STEPS), Halt::OutOfBudget);
+        assert_eq!(plain.insns, STEPS);
     }
 
     #[test]
@@ -7696,6 +8854,193 @@ mod tests {
             pending(&cpu),
             "the byte still waits, so the line is still asserted"
         );
+    }
+
+    /// A program that rewrites one of its own instructions and runs it again.
+    /// The fast path decoded the first form; it must run the second, because a
+    /// decoded record is only ever used against the bytes now in memory.
+    fn self_rewriting_program() -> Vec<u8> {
+        vec![
+            0xb8, 0x01, 0, 0, 0, // 0x00: mov eax, 1 (its immediate is rewritten below)
+            0x83, 0xfb, 0x01, // 0x05: cmp ebx, 1
+            0x74, 0x0f, // 0x08: je 0x19
+            0xc6, 0x04, 0x25, 0x01, 0, 0, 0, 0x02, // 0x0a: mov byte [1], 2
+            0xbb, 0x01, 0, 0, 0, // 0x12: mov ebx, 1
+            0xeb, 0xe7, // 0x17: jmp 0x00
+            0xf4, // 0x19: hlt
+        ]
+    }
+
+    #[test]
+    fn the_fast_path_runs_code_as_it_is_now_not_as_it_was_decoded() {
+        for fast in [false, true] {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &self_rewriting_program());
+            assert_eq!(cpu.run(1000), Halt::Halted);
+            assert_eq!(
+                cpu.reg(0),
+                2,
+                "fast path {fast}: the rewritten instruction ran"
+            );
+            assert_eq!(cpu.insns(), 9, "fast path {fast}");
+        }
+    }
+
+    /// The same program, by the fast path and by `step`, leaves the same
+    /// registers and flags: here over every kind of instruction the fast path
+    /// takes, with byte, word and high-byte registers and each addressing form.
+    #[test]
+    fn the_fast_path_runs_the_ff_group_as_step_does() {
+        let mut code = vec![0x90u8; 0x60];
+        let mut put = |at: usize, bytes: &[u8]| code[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0x00, &[0x48, 0xc7, 0xc4, 0x00, 0x10, 0, 0]); // mov rsp, 0x1000
+        put(0x07, &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0]); // mov rbx, 0x800
+        put(0x0e, &[0x48, 0xc7, 0x03, 0x40, 0, 0, 0]); // mov qword [rbx], 0x40
+        put(0x15, &[0xff, 0x43, 0x08]); // inc dword [rbx+8]
+        put(0x18, &[0x48, 0xff, 0xc9]); // dec rcx
+        put(0x1b, &[0x66, 0xff, 0xc0]); // inc ax
+        put(0x1e, &[0xff, 0x33]); // push qword [rbx]
+        put(0x20, &[0x5a]); // pop rdx
+        put(0x21, &[0xb8, 0x50, 0, 0, 0]); // mov eax, 0x50
+        put(0x26, &[0xff, 0xd0]); // call rax
+        put(0x28, &[0xff, 0x23]); // jmp qword [rbx]
+        put(0x2a, &[0xf4]); // hlt (not reached)
+        put(0x40, &[0xff, 0x4b, 0x08]); // dec dword [rbx+8]
+        put(0x43, &[0x41, 0xff, 0xc0]); // inc r8d
+        put(0x46, &[0xff, 0x74, 0x24, 0xf8]); // push qword [rsp-8]
+        put(0x4a, &[0xf4]); // hlt
+        put(0x50, &[0x48, 0xff, 0xc6]); // inc rsi
+        put(0x53, &[0xc3]); // ret
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            cpu.r[1] = 0x8000_0000;
+            cpu.r[8] = 0xffff_ffff;
+            assert_eq!(cpu.run(1000), Halt::Halted, "fast path {fast}");
+            let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+            (
+                regs,
+                cpu.rflags(),
+                cpu.insns(),
+                cpu.ram[0x800..0x810].to_vec(),
+                cpu.ram[0xfe0..0x1000].to_vec(),
+            )
+        };
+        let fast = run(true);
+        assert_eq!(fast, run(false));
+        assert_eq!(fast.0[6], 1, "the indirect call ran");
+        assert_eq!(fast.0[2], 0x40, "PUSH [rbx] pushed the target");
+    }
+
+    #[test]
+    fn the_fast_path_runs_xchg_group3_and_shifts_as_step_does() {
+        let code: Vec<u8> = [
+            &[0x48, 0xc7, 0xc4, 0x00, 0x10, 0, 0][..], // mov rsp, 0x1000
+            &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0],     // mov rbx, 0x800
+            &[0x48, 0xb8, 0xf1, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x92], // mov rax, imm64
+            &[0x48, 0x89, 0x03],                       // mov [rbx], rax
+            &[0x48, 0x87, 0xca],                       // xchg rdx, rcx
+            &[0x87, 0x43, 0x04],                       // xchg [rbx+4], eax
+            &[0x86, 0xe3],                             // xchg bl, ah
+            &[0x80, 0xc3, 0x00],                       // add bl, 0 (rbx back to a pointer below)
+            &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0],     // mov rbx, 0x800
+            &[0x41, 0x96],                             // xchg eax, r14d
+            &[0x66, 0x97],                             // xchg ax, di
+            &[0xf7, 0xc6, 0x0f, 0x00, 0xf0, 0x00],     // test esi, 0xf0000f
+            &[0xf6, 0x43, 0x01, 0x80],                 // test byte [rbx+1], 0x80
+            &[0x48, 0xf7, 0xd1],                       // not rcx
+            &[0xf6, 0x13],                             // not byte [rbx]
+            &[0x48, 0xf7, 0xda],                       // neg rdx
+            &[0xf7, 0x5b, 0x08],                       // neg dword [rbx+8]
+            &[0x66, 0xf7, 0xdf],                       // neg di
+            &[0x48, 0xc1, 0xe0, 0x05],                 // shl rax, 5
+            &[0xc1, 0xfe, 0x03],                       // sar esi, 3
+            &[0x48, 0xd1, 0xea],                       // shr rdx, 1
+            &[0xd0, 0xc4],                             // rol ah, 1
+            &[0xb1, 0x0d],                             // mov cl, 13
+            &[0x48, 0xd3, 0xc7],                       // rol rdi, cl
+            &[0xd3, 0x63, 0x0c],                       // shl dword [rbx+12], cl
+            &[0xc0, 0x4b, 0x02, 0x03],                 // ror byte [rbx+2], 3
+            &[0x66, 0xc1, 0xd7, 0x04],                 // rcl di, 4
+            &[0x41, 0xc1, 0xd8, 0x07],                 // rcr r8d, 7
+            &[0xf4],                                   // hlt
+        ]
+        .concat();
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            for (n, v) in [
+                (1, 0x1234_5678_9abc_def0u64),
+                (2, 7),
+                (6, 0xfff0_0f0f),
+                (7, 0x8001),
+                (8, 0xdead_beef),
+                (14, 0x55),
+            ] {
+                cpu.r[n] = v;
+            }
+            // One instruction at a time: every state on the way, not only the last.
+            let mut trace = Vec::new();
+            loop {
+                let halt = cpu.run(1);
+                let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+                trace.push((regs, cpu.rflags(), cpu.ram[0x800..0x810].to_vec()));
+                if halt != Halt::OutOfBudget {
+                    assert_eq!(halt, Halt::Halted, "fast path {fast}");
+                    break trace;
+                }
+            }
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn the_fast_path_leaves_what_step_leaves() {
+        let code = [
+            0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0, // mov rbx, 0x800
+            0x48, 0xb8, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23,
+            0x01, // mov rax, 0x0123456789abcdef
+            0x48, 0x89, 0x03, // mov [rbx], rax
+            0x66, 0x81, 0x43, 0x02, 0x34, 0x12, // add word [rbx+2], 0x1234
+            0x8a, 0x63, 0x01, // mov ah, [rbx+1]
+            0x00, 0xe0, // add al, ah
+            0x48, 0x8d, 0x4c, 0x43, 0x10, // lea rcx, [rbx+rax*2+0x10]
+            0x48, 0x0f, 0xbe, 0x13, // movsx rdx, byte [rbx]
+            0x0f, 0xb7, 0x73, 0x02, // movzx esi, word [rbx+2]
+            0x48, 0x63, 0x3b, // movsxd rdi, dword [rbx]
+            0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+            0x0f, 0x1f, 0x44, 0x00, 0x00, // nop dword [rax+rax+0]
+            0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, // nop word [rax+rax+0]
+            0x0f, 0x1f, 0x05, 0, 0, 0, 0, // nop dword [rip+0]
+            0x4c, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, // mov r8, [rip+0]
+            0x50, // push rax
+            0x41, 0x59, // pop r9
+            0x48, 0x39, 0xc8, // cmp rax, rcx
+            0x72, 0x02, // jb +2
+            0x31, 0xc0, // xor eax, eax (skipped when the branch is taken)
+            0xe8, 0x01, 0, 0, 0,    // call +1
+            0xf4, // hlt
+            0x48, 0x85, 0xd2, // test rdx, rdx
+            0x34, 0x5a, // xor al, 0x5a
+            0xc3, // ret
+        ];
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            assert_eq!(cpu.run(1000), Halt::Halted, "fast path {fast}");
+            let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+            (
+                regs,
+                cpu.rflags(),
+                cpu.insns(),
+                cpu.ram[0x800..0x810].to_vec(),
+            )
+        };
+        assert_eq!(run(true), run(false));
     }
 
     /// A machine suspended between an `STI` and the instruction after it resumes

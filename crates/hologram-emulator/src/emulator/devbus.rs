@@ -36,6 +36,10 @@ pub(super) struct GuestRam<'a> {
     /// For a machine whose RAM arrives by name: makes pages present before a
     /// device reads or writes them. `None` when all of RAM is there.
     pub present: Option<&'a mut dyn Present>,
+    /// A core that compiles guest code watches its code pages: one byte a
+    /// 4 KiB page of `ram`, and a generation that moves when a device writes
+    /// a page whose byte is set (the byte is then cleared). `None` otherwise.
+    pub watch: Option<(&'a mut [u8], &'a mut u64)>,
 }
 
 /// Makes RAM present before a device reaches it (the x86-64 pager).
@@ -77,9 +81,27 @@ impl GuestRam<'_> {
             None => 0,
         }
     }
+    /// Bytes `o..o + len` of `ram` are about to be written.
+    #[inline]
+    fn touch(&mut self, o: usize, len: usize) {
+        if let Some((bits, gen)) = self.watch.as_mut() {
+            if len == 0 {
+                return;
+            }
+            for page in o >> 12..=(o + len - 1) >> 12 {
+                if let Some(b) = bits.get_mut(page) {
+                    if *b != 0 {
+                        *b = 0;
+                        **gen = gen.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
     fn wr(&mut self, pa: u64, width: usize, v: u64) {
         self.ensure(pa, width);
         if let Some(o) = self.off(pa, width) {
+            self.touch(o, width);
             for i in 0..width {
                 self.ram[o + i] = (v >> (8 * i)) as u8;
             }
@@ -120,7 +142,10 @@ impl GuestRam<'_> {
     pub(super) fn write_bytes(&mut self, pa: u64, src: &[u8]) {
         self.ensure(pa, src.len());
         match self.off(pa, src.len()) {
-            Some(o) => self.ram[o..o + src.len()].copy_from_slice(src),
+            Some(o) => {
+                self.touch(o, src.len());
+                self.ram[o..o + src.len()].copy_from_slice(src);
+            }
             None => {
                 for (i, b) in src.iter().enumerate() {
                     self.wr(pa + i as u64, 1, u64::from(*b));
