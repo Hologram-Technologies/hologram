@@ -2698,14 +2698,26 @@ impl Cpu {
 
     /// Attach the **VirtIO network device** + the userspace TCP/IP NAT (`CC-16`
     /// parity): the guest drives a real NIC, its frames terminate in the shared
-    /// [`net`](super::net) NAT and stream out over `egress`.
+    /// [`net`](super::net) NAT and stream out over `egress`. A resumed machine
+    /// whose card the guest already drives keeps it, and takes `egress`.
     pub fn attach_net(&mut self, egress: Box<dyn super::net::Egress>) {
         if let Some(sys) = self.sys.as_mut() {
-            sys.virtionet = Some(super::VirtioNet::new(
-                egress,
-                Box::new(super::net::NoIngress),
-            ));
+            match sys.virtionet.as_mut() {
+                Some(dev) => dev.egress = egress,
+                None => {
+                    sys.virtionet = Some(super::VirtioNet::new(
+                        egress,
+                        Box::new(super::net::NoIngress),
+                    ));
+                }
+            }
         }
+    }
+
+    /// Whether the machine has a network card (one its guest may already drive).
+    #[must_use]
+    pub fn has_net(&self) -> bool {
+        self.sys.as_ref().is_some_and(|s| s.virtionet.is_some())
     }
 
     /// Enable the **in-process loopback bridge** (ADR-020, `CC-33` parity) on the
@@ -6222,12 +6234,12 @@ enum StringOp {
 /// The first bytes of an x86-64 snapshot, and the version of its layout.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
 /// 2: the x87 unit's state follows the XMM registers.
-const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_VERSION: u32 = 3;
 /// The first bytes of a manifest: a snapshot whose RAM and disk are names.
 const MANIFEST_MAGIC: &[u8; 4] = b"HX6M";
 /// The manifest's own version: 3 names the disk per 4 KiB block and writes
-/// each index as its gap from the one before.
-const MANIFEST_VERSION: u32 = 3;
+/// each index as its gap from the one before; 4 carries the network card.
+const MANIFEST_VERSION: u32 = 4;
 /// RAM is written a page at a time, and a page of zeros is not written.
 const SNAPSHOT_PAGE: usize = 4096;
 /// The `PCID` generation table has one entry per 12-bit PCID.
@@ -6291,6 +6303,13 @@ impl Cpu {
                 dev.snapshot_into(o);
             }
         }
+        match &sys.virtionet {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.registers_into(o);
+            }
+        }
 
         put64(o, self.ram.len() as u64);
         let live = self
@@ -6336,6 +6355,11 @@ impl Cpu {
         };
         sys.virtio9p = if flag(r.u8()?)? {
             Some(super::Virtio9p::restore(&mut r)?)
+        } else {
+            None
+        };
+        sys.virtionet = if flag(r.u8()?)? {
+            Some(super::VirtioNet::restore(&mut r)?)
         } else {
             None
         };
@@ -6742,6 +6766,13 @@ impl Cpu {
                 dev.snapshot_into(o);
             }
         }
+        match &sys.virtionet {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.registers_into(o);
+            }
+        }
         put64(o, self.ram.len() as u64);
         let live = self
             .ram
@@ -6812,6 +6843,11 @@ impl Cpu {
         };
         sys.virtio9p = if flag(r.u8()?)? {
             Some(super::Virtio9p::restore(&mut r)?)
+        } else {
+            None
+        };
+        sys.virtionet = if flag(r.u8()?)? {
+            Some(super::VirtioNet::restore(&mut r)?)
         } else {
             None
         };

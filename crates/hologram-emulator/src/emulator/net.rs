@@ -22,6 +22,7 @@
 use alloc::collections::BTreeMap;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
+use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -42,6 +43,12 @@ pub const GW_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 /// The MAC the `virtio-net` device reports to the guest (its NIC address); the
 /// guest sources its frames from it.
 pub const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+/// The network the NAT's DNS draws stand-in addresses from: 198.18.0.0/15,
+/// set aside for benchmarking (RFC 2544), so never a real host's address.
+const NAME_NET: [u8; 2] = [198, 18];
+/// How many names the NAT's DNS will answer for (the size of [`NAME_NET`], less its ends).
+const MAX_NAMES: usize = (1 << 17) - 2;
 
 const ET_IPV4: u16 = 0x0800;
 const ET_ARP: u16 = 0x0806;
@@ -109,6 +116,14 @@ pub trait Egress {
     /// uses for the lifetime of the connection. The connection may still be
     /// [`EgressStatus::Connecting`] when this returns.
     fn connect(&mut self, ip: [u8; 4], port: u16) -> u32;
+    /// Open a connection to `host:port`, a name the guest looked up through the
+    /// NAT's DNS: `ip` is the stand-in address the NAT answered with, which
+    /// names no real host. An egress that can reach a host by name does so;
+    /// the default opens `ip`.
+    fn connect_host(&mut self, ip: [u8; 4], host: &str, port: u16) -> u32 {
+        let _ = host;
+        self.connect(ip, port)
+    }
     /// The current status of connection `id`.
     fn status(&mut self, id: u32) -> EgressStatus;
     /// Drain whatever bytes have arrived from the host side (empty if none are
@@ -227,6 +242,9 @@ pub struct Nat {
     guest_mac: [u8; 6],
     /// A monotonically increasing source of initial sequence numbers.
     iss_gen: u32,
+    /// The names the guest looked up, in the order it first asked: name `i` is
+    /// answered with the stand-in address `i + 1` in [`NAME_NET`].
+    names: Vec<String>,
 }
 
 impl Default for Nat {
@@ -244,6 +262,7 @@ impl Nat {
             conns: Vec::new(),
             guest_mac: GUEST_MAC,
             iss_gen: 0x1000,
+            names: Vec::new(),
         }
     }
 
@@ -560,11 +579,107 @@ impl Nat {
         }
         let dport = u16::from_be_bytes([u[2], u[3]]);
         let payload = &u[8..];
-        // The only UDP service the NAT provides is DHCP (the guest's bootp client
-        // targets server port 67).
+        // The NAT's UDP services: DHCP (the guest's bootp client targets server
+        // port 67) and DNS at [`DNS_IP`].
         if dport == 67 {
             self.handle_dhcp(payload);
+        } else if dport == 53 && _dst == DNS_IP {
+            let sport = u16::from_be_bytes([u[0], u[1]]);
+            self.handle_dns(_src, sport, payload);
         }
+    }
+
+    /// The stand-in address for `name`, giving it one if it has none yet.
+    fn address_of(&mut self, name: &str) -> Option<[u8; 4]> {
+        let i = match self.names.iter().position(|n| n == name) {
+            Some(i) => i,
+            None if self.names.len() < MAX_NAMES => {
+                self.names.push(String::from(name));
+                self.names.len() - 1
+            }
+            None => return None,
+        };
+        let n = (i + 1) as u32;
+        Some([
+            NAME_NET[0],
+            NAME_NET[1] + (n >> 16) as u8,
+            (n >> 8) as u8,
+            n as u8,
+        ])
+    }
+
+    /// The name a stand-in address stands for, if the NAT's DNS gave it out.
+    #[must_use]
+    pub fn name_of(&self, ip: [u8; 4]) -> Option<&str> {
+        if ip[0] != NAME_NET[0] || ip[1] & !1 != NAME_NET[1] {
+            return None;
+        }
+        let n = (usize::from(ip[1] - NAME_NET[1]) << 16)
+            | (usize::from(ip[2]) << 8)
+            | usize::from(ip[3]);
+        n.checked_sub(1)
+            .and_then(|i| self.names.get(i))
+            .map(String::as_str)
+    }
+
+    /// The DNS server (RFC 1035): one question per query. A name's A record is
+    /// its stand-in address ([`NAME_NET`]); every other question has no answer.
+    /// The egress reaches the host by name ([`Egress::connect_host`]), so the
+    /// guest never needs the real address. A malformed query is ignored.
+    fn handle_dns(&mut self, src: [u8; 4], sport: u16, q: &[u8]) {
+        if q.len() < 12 || q[2] & 0x80 != 0 || u16::from_be_bytes([q[4], q[5]]) != 1 {
+            return;
+        }
+        let mut name = String::new();
+        let mut i = 12;
+        loop {
+            let Some(&len) = q.get(i) else { return };
+            let len = usize::from(len);
+            if len == 0 {
+                i += 1;
+                break;
+            }
+            if len > 63 || name.len() + len > 253 {
+                return; // a compression pointer or an oversized name: not a query's
+            }
+            let Some(label) = q.get(i + 1..i + 1 + len) else {
+                return;
+            };
+            if !name.is_empty() {
+                name.push('.');
+            }
+            for &b in label {
+                name.push(char::from(b.to_ascii_lowercase()));
+            }
+            i += 1 + len;
+        }
+        let Some(question) = q.get(12..i + 4) else {
+            return;
+        };
+        let qtype = u16::from_be_bytes([q[i], q[i + 1]]);
+        let qclass = u16::from_be_bytes([q[i + 2], q[i + 3]]);
+        let address = if qtype == 1 && qclass == 1 && !name.is_empty() {
+            self.address_of(&name)
+        } else {
+            None
+        };
+        let mut r = Vec::with_capacity(12 + question.len() + 16);
+        r.extend_from_slice(&q[0..2]); // id
+        r.push(0x80 | (q[2] & 0x01)); // QR, the query's RD
+        r.push(0x80); // RA, NOERROR
+        r.extend_from_slice(&[0, 1]); // one question
+        r.extend_from_slice(&[0, u8::from(address.is_some())]); // its answer, if any
+        r.extend_from_slice(&[0, 0, 0, 0]);
+        r.extend_from_slice(question);
+        if let Some(ip) = address {
+            r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]); // the question's name, A, IN
+            r.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            r.extend_from_slice(&[0, 4]);
+            r.extend_from_slice(&ip);
+        }
+        let udp = build_udp(53, sport, &r);
+        let ip = build_ipv4(DNS_IP, src, IP_PROTO_UDP, &udp);
+        self.rx.push_back(eth(self.guest_mac, GW_MAC, ET_IPV4, &ip));
     }
 
     /// The DHCP server (RFC 2131): answer DISCOVER with OFFER and REQUEST with
@@ -670,7 +785,10 @@ impl Nat {
             if self.conns.len() >= MAX_CONNS {
                 return;
             }
-            let eid = egress.connect(dst, dport);
+            let eid = match self.name_of(dst) {
+                Some(host) => egress.connect_host(dst, host, dport),
+                None => egress.connect(dst, dport),
+            };
             let iss = self.next_iss();
             self.conns.push(Conn {
                 g_ip: src,
@@ -963,6 +1081,8 @@ pub struct StdEgress {
     conns: std::collections::BTreeMap<u32, StdConn>,
     redirect: Vec<Redirect>,
     next_id: u32,
+    /// The name the next `connect` reaches, when the NAT gave one (`connect_host`).
+    host: Option<String>,
 }
 
 /// One host-side socket the native egress is bridging: its stream (absent once a
@@ -984,6 +1104,7 @@ impl StdEgress {
             conns: std::collections::BTreeMap::new(),
             redirect: Vec::new(),
             next_id: 1,
+            host: None,
         }
     }
 
@@ -1035,6 +1156,11 @@ impl Default for StdEgress {
 
 #[cfg(feature = "std")]
 impl Egress for StdEgress {
+    fn connect_host(&mut self, ip: [u8; 4], host: &str, port: u16) -> u32 {
+        self.host = Some(String::from(host));
+        self.connect(ip, port)
+    }
+
     fn connect(&mut self, ip: [u8; 4], port: u16) -> u32 {
         use std::net::{TcpStream, ToSocketAddrs};
         use std::time::Duration;
@@ -1046,9 +1172,13 @@ impl Egress for StdEgress {
             .iter()
             .find(|((gip, gp), _)| *gip == ip && *gp == port)
             .map(|(_, (host, hp))| format!("{host}:{hp}"));
-        let addr_iter = match &target {
-            Some(hostport) => hostport.to_socket_addrs(),
-            None => format!("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port).to_socket_addrs(),
+        let named = self.host.take();
+        let addr_iter = match (&target, &named) {
+            (Some(hostport), _) => hostport.to_socket_addrs(),
+            (None, Some(host)) => format!("{host}:{port}").to_socket_addrs(),
+            (None, None) => {
+                format!("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port).to_socket_addrs()
+            }
         };
         let stream = addr_iter
             .ok()
@@ -1279,6 +1409,10 @@ impl Egress for NoEgress {
 const EGRESS_OP_OPEN: u8 = 0x01;
 const EGRESS_OP_DATA: u8 = 0x02;
 const EGRESS_OP_CLOSE: u8 = 0x03;
+/// `OPEN_HOST`: open a connection to a host by name — `id` (u32), `port` (u16),
+/// then the name's bytes. Sent for a name the guest looked up through the NAT's
+/// DNS, whose stand-in address no router could reach.
+const EGRESS_OP_OPEN_HOST: u8 = 0x04;
 const EGRESS_OP_OPENED: u8 = 0x11;
 const EGRESS_OP_RDATA: u8 = 0x12;
 const EGRESS_OP_CLOSED: u8 = 0x13;
@@ -1381,6 +1515,26 @@ impl ChannelEgress {
 }
 
 impl Egress for ChannelEgress {
+    fn connect_host(&mut self, _ip: [u8; 4], host: &str, port: u16) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut s = self.shared.borrow_mut();
+        s.conns.insert(
+            id,
+            ChannelConn {
+                status: EgressStatus::Connecting,
+                inbound: VecDeque::new(),
+            },
+        );
+        let mut frame = Vec::with_capacity(7 + host.len());
+        frame.push(EGRESS_OP_OPEN_HOST);
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend_from_slice(&port.to_be_bytes());
+        frame.extend_from_slice(host.as_bytes());
+        s.outbound.push_back(frame);
+        id
+    }
+
     fn connect(&mut self, ip: [u8; 4], port: u16) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
@@ -1748,6 +1902,90 @@ mod tests {
         // Dig out the BOOTP yiaddr (offered address) — Eth(14) + IP(20) + UDP(8) + 16.
         let yiaddr = &reply[14 + 20 + 8 + 16..14 + 20 + 8 + 20];
         assert_eq!(yiaddr, &GUEST_IP, "the guest is offered 10.0.2.15");
+    }
+
+    /// A DNS query from the guest for `name`, type `qtype`, as its resolver sends it.
+    fn dns_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&id.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD, one question
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&[0, 1]); // IN
+        let udp = build_udp(40001, 53, &q);
+        let ip = build_ipv4(GUEST_IP, DNS_IP, IP_PROTO_UDP, &udp);
+        eth(GW_MAC, GUEST_MAC, ET_IPV4, &ip)
+    }
+
+    /// The DNS answer in a reply frame: (id, answer count, the A record's address if any).
+    fn dns_answer(frame: &[u8]) -> (u16, u16, Option<[u8; 4]>) {
+        let ip = &frame[14..];
+        assert_eq!(&ip[12..16], &DNS_IP, "from the NAT's DNS");
+        let d = &ip[20 + 8..];
+        let answers = u16::from_be_bytes([d[6], d[7]]);
+        let rdata = (answers == 1).then(|| d[d.len() - 4..].try_into().unwrap());
+        (u16::from_be_bytes([d[0], d[1]]), answers, rdata)
+    }
+
+    /// A name the guest looks up is answered with a stand-in address of its own;
+    /// a connection to that address reaches the egress by the name, not the address.
+    #[test]
+    fn a_name_is_answered_and_a_connection_to_it_reaches_the_egress_by_name() {
+        struct Named(Option<(String, u16)>);
+        impl Egress for Named {
+            fn connect(&mut self, _ip: [u8; 4], _port: u16) -> u32 {
+                1
+            }
+            fn connect_host(&mut self, _ip: [u8; 4], host: &str, port: u16) -> u32 {
+                self.0 = Some((String::from(host), port));
+                1
+            }
+            fn status(&mut self, _id: u32) -> EgressStatus {
+                EgressStatus::Connecting
+            }
+            fn recv(&mut self, _id: u32) -> Vec<u8> {
+                Vec::new()
+            }
+            fn send(&mut self, _id: u32, _data: &[u8]) {}
+            fn close(&mut self, _id: u32) {}
+        }
+        let mut nat = Nat::new();
+        let mut eg = Named(None);
+        nat.on_guest_frame(&dns_query(7, "dl-cdn.AlpineLinux.org", 1), &mut eg);
+        let (id, answers, cdn) = dns_answer(&nat.take_rx().expect("an answer"));
+        assert_eq!((id, answers), (7, 1));
+        let cdn = cdn.unwrap();
+        assert_eq!(cdn, [198, 18, 0, 1]);
+        // The same name, asked again (in any case), is the same address; another name is another.
+        nat.on_guest_frame(&dns_query(8, "dl-cdn.alpinelinux.org", 1), &mut eg);
+        assert_eq!(dns_answer(&nat.take_rx().unwrap()).2, Some(cdn));
+        nat.on_guest_frame(&dns_query(9, "example.org", 1), &mut eg);
+        assert_eq!(dns_answer(&nat.take_rx().unwrap()).2, Some([198, 18, 0, 2]));
+        // AAAA has no answer (the guest then uses the A record).
+        nat.on_guest_frame(&dns_query(10, "example.org", 28), &mut eg);
+        assert_eq!(dns_answer(&nat.take_rx().unwrap()).1, 0);
+
+        assert_eq!(nat.name_of(cdn), Some("dl-cdn.alpinelinux.org"));
+        assert_eq!(nat.name_of([198, 18, 0, 9]), None);
+        assert_eq!(nat.name_of([10, 0, 2, 9]), None);
+        nat.on_guest_frame(&guest_tcp(40000, cdn, 80, 1000, 0, F_SYN, b""), &mut eg);
+        assert_eq!(eg.0, Some((String::from("dl-cdn.alpinelinux.org"), 80)));
+    }
+
+    /// The router learns a looked-up name: `OPEN_HOST` carries the port and the name.
+    #[test]
+    fn channel_egress_opens_a_named_host_with_open_host() {
+        let (mut egress, channel) = ChannelEgress::new();
+        let id = egress.connect_host([198, 18, 0, 1], "dl-cdn.alpinelinux.org", 80);
+        let out = channel.drain_outbound();
+        assert_eq!(out[0][0], EGRESS_OP_OPEN_HOST);
+        assert_eq!(u32::from_be_bytes(out[0][1..5].try_into().unwrap()), id);
+        assert_eq!(u16::from_be_bytes([out[0][5], out[0][6]]), 80);
+        assert_eq!(&out[0][7..], b"dl-cdn.alpinelinux.org");
     }
 
     #[test]

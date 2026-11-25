@@ -2293,7 +2293,7 @@ impl X64Workspace {
     pub fn resume_lazy(manifest: &[u8], disk: js_sys::Function, page: js_sys::Function) -> Result<X64Workspace, JsValue> {
         let store = Box::new(PageStore { held: MemKappaStore::new(), fetch: disk });
         let cpu = x64::Cpu::resume_lazy(manifest, store, Box::new(PagePages { fetch: page })).map_err(js_err)?;
-        Ok(X64Workspace { cpu, halted: false, console_cursor: 0, router: None })
+        Ok(X64Workspace::routed(cpu))
     }
 
     /// Install RAM page `index` ahead of need; `false` when it is present already
@@ -2339,18 +2339,13 @@ impl X64Workspace {
 
     /// Resume a machine from the bytes [`suspend`](X64Workspace::suspend) gave,
     /// instead of booting it: it continues exactly where the suspended machine
-    /// stopped. The network is not part of a snapshot, so the resumed machine has
-    /// none; its disk is held in memory. The caller checks the bytes against the
+    /// stopped. Its network card, if it has one, is carried by the page's router
+    /// (connections open at the suspend are gone); its disk is held in memory. The caller checks the bytes against the
     /// name it trusts before calling this (Law L5): a snapshot is a whole machine.
     pub fn resume(snapshot: &[u8]) -> Result<X64Workspace, JsValue> {
         let cpu = x64::Cpu::restore(snapshot).map_err(js_err)?;
-        Ok(X64Workspace {
-            cpu,
-            halted: false,
-            // The terminal is drawn again from the start of the console.
-            console_cursor: 0,
-            router: None,
-        })
+        // The terminal is drawn again from the start of the console.
+        Ok(X64Workspace::routed(cpu))
     }
 
     /// Boot a provisioned amd64 image, **streaming** its κ-disk from OPFS (no full
@@ -2529,12 +2524,21 @@ impl X64Workspace {
     pub fn boot_with_initrd(kernel: &[u8], initrd: &[u8], disk: Vec<u8>, cmdline: &str) -> X64Workspace {
         let mut cpu = x64::Cpu::boot_linux_initrd(512 * 1024 * 1024, kernel, initrd, Some(disk), cmdline);
         cpu.attach_workspace(&[]);
-        X64Workspace {
-            cpu,
-            halted: false,
-            console_cursor: 0,
-            router: None,
-        }
+        // The network card: a guest that declares `virtio_mmio.device=0x200@0xd0000400:12` drives it.
+        cpu.attach_net(Box::new(net::NoEgress));
+        X64Workspace::routed(cpu)
+    }
+
+    /// The machine with its network card, if it has one, carried by the page's
+    /// router: the page drains [`egress_outbound`](X64Workspace::egress_outbound)
+    /// and feeds [`egress_inbound`](X64Workspace::egress_inbound).
+    fn routed(mut cpu: x64::Cpu) -> X64Workspace {
+        let router = cpu.has_net().then(|| {
+            let (egress, router) = net::ChannelEgress::new();
+            cpu.attach_net(Box::new(egress));
+            router
+        });
+        X64Workspace { cpu, halted: false, console_cursor: 0, router }
     }
 
     /// Boot a devcontainer from an **in-RAM** assembled rootfs (`rootfs`) — the

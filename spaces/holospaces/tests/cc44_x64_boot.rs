@@ -1461,6 +1461,11 @@ fn alpine_own_kernel_and_initramfs_probe() {
         })
     });
     let mut cpu = Cpu::boot_linux_initrd(768 * 1024 * 1024, &kernel, &initrd, rootfs, &cmdline);
+    // ALPINE_NET=1: the network card, its NAT carried out over this host's own sockets (a guest that
+    // declares virtio_mmio.device=0x200@0xd0000400:12 drives it).
+    if std::env::var("ALPINE_NET").is_ok() {
+        cpu.attach_net(Box::new(holospaces::emulator::net::StdEgress::new()));
+    }
     let started = std::time::Instant::now();
     let mut halt = cpu.run(steps);
     // ALPINE_TYPE: lines, split at `@@`, typed at the console one by one once the budget is spent, each

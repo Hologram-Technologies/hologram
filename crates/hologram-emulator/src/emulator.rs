@@ -1601,6 +1601,55 @@ struct VirtioNet {
 }
 
 impl VirtioNet {
+    /// The transport registers, as a snapshot carries them: what the guest's
+    /// driver set up (features, queues, where they are in RAM, how far it got).
+    /// The NAT's connections and the egress are not machine state; a resumed
+    /// machine gets an egress from its host ([`net::NoEgress`] until then).
+    fn registers_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.mac);
+        for v in [
+            self.status,
+            self.device_features_sel,
+            self.driver_features_sel,
+            self.driver_features[0],
+            self.driver_features[1],
+            self.queue_sel,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for q in 0..2 {
+            out.extend_from_slice(&self.queue_num[q].to_le_bytes());
+            out.extend_from_slice(&self.queue_ready[q].to_le_bytes());
+            out.extend_from_slice(&self.desc_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.avail_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.used_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.last_avail[q].to_le_bytes());
+        }
+        out.extend_from_slice(&self.interrupt_status.to_le_bytes());
+    }
+
+    /// The device from the registers [`VirtioNet::registers_into`] wrote, with no
+    /// egress yet.
+    fn restore(r: &mut SnapshotReader) -> Result<Self, SnapshotError> {
+        let mut dev = Self::new(Box::new(net::NoEgress), Box::new(net::NoIngress));
+        dev.mac.copy_from_slice(r.bytes(6)?);
+        dev.status = r.u32()?;
+        dev.device_features_sel = r.u32()?;
+        dev.driver_features_sel = r.u32()?;
+        dev.driver_features = [r.u32()?, r.u32()?];
+        dev.queue_sel = r.u32()?;
+        for q in 0..2 {
+            dev.queue_num[q] = r.u32()?;
+            dev.queue_ready[q] = r.u32()?;
+            dev.desc_addr[q] = r.u64()?;
+            dev.avail_addr[q] = r.u64()?;
+            dev.used_addr[q] = r.u64()?;
+            dev.last_avail[q] = r.u16()?;
+        }
+        dev.interrupt_status = r.u32()?;
+        Ok(dev)
+    }
+
     fn new(egress: Box<dyn net::Egress>, ingress: Box<dyn net::Ingress>) -> Self {
         VirtioNet {
             nat: net::Nat::new(),
