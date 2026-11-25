@@ -650,6 +650,17 @@ pub struct Cpu {
     rflags: u64,
     /// Where a compiled block is handed the value it read from memory.
     jit_val: u64,
+    /// Compiled code's own translation cache (`x64_jit`): per TLB set, a read
+    /// and a write entry of (page tag, host offset). Empty without compiled code.
+    jtlb: Vec<u64>,
+    /// Where `jtlb` starts in memory, for compiled code to read; 0 without it.
+    jtlb_ptr: u64,
+    /// The jtlb's current epoch, odd; an entry is live only while its tag
+    /// carries it. Bumping it drops every entry at once.
+    jtlb_epoch: u64,
+    /// What the jtlb's entries were made under (`x64_jit`): when it changes,
+    /// the epoch moves.
+    jtlb_key: (u64, u16, u64, u8, u64),
     /// Retired-instruction counter — a monotonic count of guest instructions the
     /// core has executed (informational; the x86-64 analogue of the RISC-V
     /// `INSTRET` CSR).
@@ -873,6 +884,10 @@ impl Cpu {
             rip: RAM_BASE,
             rflags: 0x2, // bit 1 is reserved-1
             jit_val: 0,
+            jtlb: Vec::new(),
+            jtlb_ptr: 0,
+            jtlb_epoch: 1,
+            jtlb_key: (u64::MAX, 0, 0, 0, 0),
             insns: 0,
             int_counts: Box::new([0; 256]),
             mmu_stats: MmuStats::default(),
@@ -1133,6 +1148,7 @@ impl Cpu {
                 match self.walk(vaddr) {
                     Ok((pa, w, u, lf, x)) => {
                         self.mmu_stats.tlb_fills += 1;
+                        self.jtlb_drop(set);
                         self.tlb[set] = TlbEntry {
                             tag: page,
                             frame: pa & !0xfff,
@@ -1168,6 +1184,7 @@ impl Cpu {
             if from_tlb {
                 self.ensure_walk(vaddr);
                 if let Ok((pa, w, u, lf, x)) = self.walk(vaddr) {
+                    self.jtlb_drop(set);
                     self.tlb[set] = TlbEntry {
                         tag: page,
                         frame: pa & !0xfff,
@@ -5413,6 +5430,7 @@ impl Cpu {
                 let page = addr & !0xfff;
                 let set = (page >> 12) as usize & (TLB_SETS - 1);
                 self.tlb[set].valid = false;
+                self.jtlb_drop(set);
             }
             _ => {}
         }

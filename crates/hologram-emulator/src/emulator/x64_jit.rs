@@ -50,6 +50,9 @@ const STATE_RIP: u32 = core::mem::offset_of!(Cpu, rip) as u32;
 const STATE_RFLAGS: u32 = core::mem::offset_of!(Cpu, rflags) as u32;
 /// Where `env.rd` leaves the value it read.
 const STATE_VAL: u32 = core::mem::offset_of!(Cpu, jit_val) as u32;
+/// Where the jtlb is, and its epoch (see [`Cpu::jtlb_fill`]).
+const STATE_JTLB: u32 = core::mem::offset_of!(Cpu, jtlb_ptr) as u32;
+const STATE_JEPOCH: u32 = core::mem::offset_of!(Cpu, jtlb_epoch) as u32;
 /// Where the `FS` and `GS` bases are, for operands with those prefixes.
 const STATE_FS: u32 = (core::mem::offset_of!(Cpu, seg)
     + SegId::Fs as usize * core::mem::size_of::<Seg>()
@@ -193,6 +196,10 @@ const L_ADDR: u32 = 9;
 const L_N: u32 = 10;
 /// (i32) The note ([`note`]) of the last instruction of the last piece finished.
 const L_REX: u32 = 11;
+/// (i32) The jtlb set a memory operand's page falls in.
+const L_E: u32 = 12;
+/// (i32) A shift's last bit out (its CF).
+const L_C: u32 = 13;
 
 /// What a block reports of the last instruction it ran, as `step_fast` would
 /// leave it: bit 0 its REX prefix, bits 1-2 its segment prefix.
@@ -461,8 +468,76 @@ impl Code {
         self.op(0x72); // i32.or
         self.op(0x0f); // return
     }
-    /// Push `size` bytes of guest memory at the address in `L_ADDR`.
+    /// Whether the jtlb holds the page of `L_ADDR` for an access of `size`
+    /// bytes inside it (an i32), with the set's address left in `L_E`. `tag`
+    /// is the entry's offset in its set: 0 for reads, 16 for writes. A machine
+    /// whose state carries no jtlb (an even epoch) never holds anything.
+    fn jtlb_hit(&mut self, size: u8, tag: u32) {
+        // Inside one page.
+        self.get(L_ADDR);
+        self.const64(0xfff);
+        self.and();
+        self.const64(u64::from(size));
+        self.add();
+        self.const64(0x1000);
+        self.op(0x58); // i64.le_u
+                       // The set: jtlb + ((addr >> 12) & (TLB_SETS - 1)) * 32.
+        self.get(L_STATE);
+        self.load64(STATE_JTLB);
+        self.op(0xa7); // i32.wrap_i64
+        self.get(L_ADDR);
+        self.const64(12);
+        self.shr_u();
+        self.op(0xa7);
+        self.const32((TLB_SETS - 1) as u32);
+        self.op(0x71); // i32.and
+        self.const32(5);
+        self.op(0x74); // i32.shl
+        self.op(0x6a); // i32.add
+        self.op(0x22); // local.tee
+        self.uleb(u64::from(L_E));
+        self.load64(tag);
+        // ... tagged with this page and the current epoch.
+        self.get(L_ADDR);
+        self.const64(!0xfff);
+        self.and();
+        self.get(L_STATE);
+        self.load64(STATE_JEPOCH);
+        self.or();
+        self.op(0x51); // i64.eq
+        self.op(0x71);
+        self.get(L_STATE);
+        self.load64(STATE_JEPOCH);
+        self.op(0xa7);
+        self.const32(1);
+        self.op(0x71);
+        self.op(0x71);
+    }
+    /// The host address of `L_ADDR` through the jtlb entry at `L_E` + `tag` (an i32).
+    fn jtlb_host(&mut self, tag: u32) {
+        self.get(L_ADDR);
+        self.get(L_E);
+        self.load64(tag + 8);
+        self.add();
+        self.op(0xa7);
+    }
+    /// Push `size` bytes of guest memory at the address in `L_ADDR`: from RAM
+    /// when the jtlb holds its page, else through `env.rd`.
     fn read(&mut self, size: u8, here: Here) {
+        self.jtlb_hit(size, 0);
+        self.op(0x04); // if (result i64)
+        self.op(0x7e);
+        self.jtlb_host(0);
+        let (op, align) = match size {
+            1 => (0x31, 0), // i64.load8_u
+            2 => (0x33, 1), // i64.load16_u
+            4 => (0x35, 2), // i64.load32_u
+            _ => (0x29, 3), // i64.load
+        };
+        self.op(op);
+        self.uleb(align);
+        self.uleb(0);
+        self.op(0x05); // else
         self.get(L_STATE);
         self.get(L_ADDR);
         self.const32(u32::from(size));
@@ -471,9 +546,26 @@ impl Code {
         self.stop_unless(here);
         self.get(L_STATE);
         self.load64(STATE_VAL);
+        self.op(0x0b); // end
     }
-    /// Write the low `size` bytes of local `from` at the address in `L_ADDR`.
+    /// Write the low `size` bytes of local `from` at the address in `L_ADDR`:
+    /// into RAM when the jtlb holds its page for writing, else through `env.wr`.
     fn write(&mut self, size: u8, from: u32, here: Here) {
+        self.jtlb_hit(size, 16);
+        self.op(0x04); // if
+        self.op(0x40);
+        self.jtlb_host(16);
+        self.get(from);
+        let (op, align) = match size {
+            1 => (0x3c, 0), // i64.store8
+            2 => (0x3d, 1), // i64.store16
+            4 => (0x3e, 2), // i64.store32
+            _ => (0x37, 3), // i64.store
+        };
+        self.op(op);
+        self.uleb(align);
+        self.uleb(0);
+        self.op(0x05); // else
         self.get(L_STATE);
         self.get(L_ADDR);
         self.get(from);
@@ -481,6 +573,7 @@ impl Code {
         self.op(0x10);
         self.uleb(u64::from(F_WR));
         self.stop_unless(here);
+        self.op(0x0b); // end
     }
     /// Put the address of a memory operand in `L_ADDR`, with the `FS` or
     /// `GS` base added for an operand with that prefix, as `step_fast` adds it.
@@ -620,6 +713,8 @@ fn covers(e: &Fast) -> bool {
         K_INCDEC | K_PUSH_RM | K_CALL_RM | K_JMP_RM => true,
         K_XCHG => !high(e.reg, e.size) && !high_rm(e.size),
         K_GROUP3 => !high_rm(e.size),
+        // SHL/SAL, SHR, SAR of 32 or 64 bits (8- and 16-bit counts can pass the width).
+        K_SHIFT => matches!(e.sub, 4..=7) && matches!(e.size, 4 | 8),
         _ => false,
     }
 }
@@ -830,6 +925,170 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 here.pending = c.alu_done(5, size);
             }
         },
+        K_SHIFT => {
+            // As `shift_rotate`: the count is cut to 5 or 6 bits; a count of 0
+            // changes no flag and touches no memory, and only zero-extends a
+            // 32-bit register; otherwise CF is the last bit out, ZF, SF and PF
+            // follow the result, AF is left, and OF is set only for a count of 1.
+            let bits = u64::from(size) * 8;
+            let top = bits - 1;
+            let m = Cpu::mask(size);
+            if e.imm == SHIFT_BY_CL {
+                c.reg(RCX as u8, 8);
+                c.const64(bits - 1);
+                c.and();
+            } else {
+                c.const64(e.imm & (bits - 1));
+            }
+            c.set(L_B);
+            // The flags before it, settled: both ways out leave them in `rflags`.
+            c.flags(at.pending);
+            c.get(L_B);
+            c.op(0x50); // i64.eqz
+            c.op(0x04); // if
+            c.op(0x40);
+            if e.mode == M_REG && size == 4 {
+                c.reg(e.rm, 4);
+                c.set(L_R);
+                c.set_reg(e.rm, 4, L_R);
+            }
+            c.op(0x05); // else
+            c.load_rm(e, size, at);
+            c.set(L_A);
+            // The value as signed, for SAR: in L_R for now.
+            if e.sub == 7 {
+                c.get(L_A);
+                if size == 4 {
+                    c.const64(32);
+                    c.shl();
+                    c.const64(32);
+                    c.op(0x87); // i64.shr_s
+                }
+                c.set(L_R);
+            }
+            // CF: the last bit shifted out.
+            match e.sub {
+                5 => {
+                    c.get(L_A);
+                    c.get(L_B);
+                    c.const64(1);
+                    c.sub();
+                    c.shr_u();
+                }
+                7 => {
+                    c.get(L_R);
+                    c.get(L_B);
+                    c.const64(1);
+                    c.sub();
+                    c.op(0x87);
+                }
+                _ => {
+                    c.get(L_A);
+                    c.const64(bits);
+                    c.get(L_B);
+                    c.sub();
+                    c.shr_u();
+                }
+            }
+            c.const64(1);
+            c.and();
+            c.op(0xa7); // i32.wrap_i64
+            c.op(0x21); // local.set
+            c.uleb(u64::from(L_C));
+            // The result.
+            match e.sub {
+                5 => {
+                    c.get(L_A);
+                    c.get(L_B);
+                    c.shr_u();
+                }
+                7 => {
+                    c.get(L_R);
+                    c.get(L_B);
+                    c.op(0x87);
+                    c.const64(m);
+                    c.and();
+                }
+                _ => {
+                    c.get(L_A);
+                    c.get(L_B);
+                    c.shl();
+                    c.const64(m);
+                    c.and();
+                }
+            }
+            c.set(L_R);
+            c.store_rm(e, size, L_R, at);
+            // CF, ZF, SF and PF.
+            c.get(L_STATE);
+            c.get(L_STATE);
+            c.load64(STATE_RFLAGS);
+            c.const64(!(flag::CF | flag::ZF | flag::SF | flag::PF));
+            c.and();
+            c.op(0x20); // local.get
+            c.uleb(u64::from(L_C));
+            c.op(0xad); // i64.extend_i32_u
+            c.or();
+            c.get(L_R);
+            c.op(0x50);
+            c.op(0xad);
+            c.const64(6);
+            c.shl();
+            c.or();
+            c.get(L_R);
+            c.const64(top);
+            c.shr_u();
+            c.const64(7);
+            c.shl();
+            c.or();
+            c.get(L_R);
+            c.const64(0xff);
+            c.and();
+            c.op(0x7b); // i64.popcnt
+            c.const64(1);
+            c.and();
+            c.const64(1);
+            c.xor();
+            c.const64(2);
+            c.shl();
+            c.or();
+            c.store64(STATE_RFLAGS);
+            // OF, for a count of 1 only: SHL the sign out XOR CF, SHR the old sign, SAR 0.
+            c.get(L_B);
+            c.const64(1);
+            c.op(0x51); // i64.eq
+            c.op(0x04);
+            c.op(0x40);
+            c.get(L_STATE);
+            c.get(L_STATE);
+            c.load64(STATE_RFLAGS);
+            c.const64(!flag::OF);
+            c.and();
+            match e.sub {
+                5 => {
+                    c.get(L_A);
+                    c.const64(top);
+                    c.shr_u();
+                }
+                7 => c.const64(0),
+                _ => {
+                    c.get(L_R);
+                    c.const64(top);
+                    c.shr_u();
+                    c.op(0x20);
+                    c.uleb(u64::from(L_C));
+                    c.op(0xad);
+                    c.xor();
+                }
+            }
+            c.const64(11);
+            c.shl();
+            c.or();
+            c.store64(STATE_RFLAGS);
+            c.op(0x0b); // end (count 1)
+            c.op(0x0b); // end (count 0 or not)
+            here.pending = Pending::None;
+        }
         K_PUSH_RM => {
             c.load_rm(e, 8, at);
             c.set(L_R);
@@ -1066,7 +1325,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     body.uleb(2); // two runs of locals:
     body.uleb(7); //   seven i64
     body.op(0x7e);
-    body.uleb(2); //   two i32
+    body.uleb(4); //   four i32
     body.op(0x7f);
     body.b.extend_from_slice(&c.b);
 
@@ -1132,6 +1391,18 @@ impl Cpu {
     /// Like the fast path it is an optimisation only: a machine runs the same
     /// with or without it.
     pub fn set_block_host(&mut self, host: Option<Box<dyn BlockHost>>) {
+        // Compiled code's own translation cache, while there is compiled code.
+        self.jtlb = if host.is_some() {
+            vec![0; TLB_SETS * 4]
+        } else {
+            Vec::new()
+        };
+        self.jtlb_ptr = if host.is_some() {
+            self.jtlb.as_ptr() as u64
+        } else {
+            0
+        };
+        self.jtlb_key = (u64::MAX, 0, 0, 0, 0);
         self.blocks = host;
         self.jit_cache = Vec::new();
         self.jit_pages = Vec::new();
@@ -1295,6 +1566,7 @@ impl Cpu {
         word[..size as usize].copy_from_slice(&self.ram[at..at + size as usize]);
         let value = u64::from_le_bytes(word);
         self.jit_val = value;
+        self.jtlb_fill(addr, at, false);
         Some(value)
     }
 
@@ -1318,7 +1590,70 @@ impl Cpu {
             return false;
         }
         self.ram[at..at + size as usize].copy_from_slice(&value.to_le_bytes()[..size as usize]);
+        self.jtlb_fill(addr, at, true);
         true
+    }
+
+    /// Remember, for compiled code, that the page of `addr` is RAM at `at` for
+    /// reads (or writes): the emulator has just said yes to this access there.
+    ///
+    /// The jtlb mirrors the TLB set for set, so an entry is never right where
+    /// [`Cpu::quiet_ram`] would say no:
+    /// - a fill or a single-page invalidation of a TLB set drops the jtlb's
+    ///   ([`Cpu::jtlb_drop`]);
+    /// - everything else `quiet_ram` looks at (the TLB and PCID generations,
+    ///   the active PCID, CPL, `CR0.WP`, paging) is the jtlb's key, and the
+    ///   epoch moves when it changes ([`Cpu::jtlb_sync`]);
+    /// - a page that becomes code drops every entry, so no write entry maps
+    ///   code (`block_write` refuses code pages, as before).
+    fn jtlb_fill(&mut self, addr: u64, at: usize, write: bool) {
+        if self.jtlb.is_empty() {
+            return;
+        }
+        let page = addr & !0xfff;
+        let set = (page >> 12) as usize & (TLB_SETS - 1);
+        let host = self.ram.as_ptr() as u64 + (at as u64 & !0xfff);
+        let o = set * 4 + if write { 2 } else { 0 };
+        self.jtlb[o] = page | self.jtlb_epoch;
+        self.jtlb[o + 1] = host.wrapping_sub(page);
+    }
+
+    /// Drop the jtlb's entries for TLB set `set`.
+    pub(super) fn jtlb_drop(&mut self, set: usize) {
+        if !self.jtlb.is_empty() {
+            self.jtlb[set * 4] = 0;
+            self.jtlb[set * 4 + 2] = 0;
+        }
+    }
+
+    /// Drop every jtlb entry: the epoch moves (and the table is cleared when
+    /// the epoch's 11 bits wrap, so an old tag can never be current again).
+    fn jtlb_bump(&mut self) {
+        let next = ((self.jtlb_epoch >> 1) + 1) & 0x7ff;
+        if next == 0 {
+            self.jtlb.fill(0);
+        }
+        self.jtlb_epoch = (next << 1) | 1;
+    }
+
+    /// Before compiled code runs: the epoch moves if what the jtlb's entries
+    /// were made under has changed.
+    fn jtlb_sync(&mut self) {
+        if self.jtlb.is_empty() {
+            return;
+        }
+        let pcid = self.active_pcid();
+        let key = (
+            self.tlb_gen,
+            pcid as u16,
+            self.pcid_gen[pcid],
+            self.cpl,
+            (self.cr0 & CR0_WP) | u64::from(self.paging()),
+        );
+        if key != self.jtlb_key {
+            self.jtlb_key = key;
+            self.jtlb_bump();
+        }
     }
 
     /// How many quiet instructions may run from step `i` before one of the
@@ -1526,6 +1861,10 @@ impl Cpu {
         if self.code_bits.is_empty() {
             self.code_bits = vec![0; self.ram.len().div_ceil(0x1000)];
         }
+        if self.code_bits[frame >> 12] == 0 {
+            // No write entry may map a page compiled code came from.
+            self.jtlb_bump();
+        }
         self.code_bits[frame >> 12] = 1;
         let page = PageCode {
             va: key.0,
@@ -1576,6 +1915,10 @@ impl Cpu {
         if self.ram[from..from + page.bytes.len()] == page.bytes[..] {
             let frame = page.frame;
             self.jit_pages[id as usize].gen = gen;
+            if self.code_bits[frame >> 12] == 0 {
+                // No write entry may map a page compiled code came from.
+                self.jtlb_bump();
+            }
             self.code_bits[frame >> 12] = 1;
             return true;
         }
@@ -1678,6 +2021,7 @@ impl Cpu {
             return 0;
         };
         let room = room.min(u64::from(u32::MAX >> 2)) as u32;
+        self.jtlb_sync();
         let raw = host.run(name, self, room, u32::from(slot.entry));
         self.blocks = Some(host);
         let (ran, last_rex, last_seg) = ((raw >> 3).min(room), raw & 1 == 1, raw >> 1 & 3);
@@ -1958,7 +2302,28 @@ mod tests {
         };
         let sized = |op: u8, width: u64| if width == 0 { op & !1 } else { op };
         let imm_len = |width: u64| [1usize, 2, 4, 4][width as usize];
-        match rng.below(22) {
+        match rng.below(25) {
+            21..=23 => {
+                // SHL, SHR, SAR, SAL (and ROL/ROR, which a block leaves to the
+                // interpreter): by 1, by an immediate of any count, or by CL.
+                let digit = rng.pick(&[4u8, 5, 6, 7, 4, 5, 7, 0, 1]);
+                lead(out, 0, rm_ext, width);
+                match rng.below(3) {
+                    0 => {
+                        out.extend([sized(0xd1, width), md_rm | digit << 3]);
+                        out.extend(&tail);
+                    }
+                    1 => {
+                        out.extend([sized(0xc1, width), md_rm | digit << 3]);
+                        out.extend(&tail);
+                        out.push(rng.pick(&[0u8, 1, 2, 7, 31, 32, 33, 63, 64, 200]));
+                    }
+                    _ => {
+                        out.extend([sized(0xd3, width), md_rm | digit << 3]);
+                        out.extend(&tail);
+                    }
+                }
+            }
             0 | 1 => {
                 lead(out, reg, rm_ext, width);
                 out.extend([sized(alu << 3 | 1, width), md_rm | (reg & 7) << 3]);
