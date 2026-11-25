@@ -2311,12 +2311,12 @@ impl x64::BlockHost for PageBlocks {
         Some(at)
     }
 
-    fn run(&mut self, block: u32, cpu: &mut x64::Cpu, room: u32) -> u32 {
+    fn run(&mut self, block: u32, cpu: &mut x64::Cpu, room: u32, entry: u32) -> u32 {
         // SAFETY: `block` is a table index `install` returned, where the page put
         // a function of exactly this type.
-        let f: extern "C" fn(*mut x64::Cpu, u32) -> u32 =
+        let f: extern "C" fn(*mut x64::Cpu, u32, u32) -> u32 =
             unsafe { core::mem::transmute(block as usize) };
-        f(cpu, room)
+        f(cpu, room, entry)
     }
 }
 
@@ -2630,7 +2630,7 @@ impl X64Workspace {
             "{{\"runs\":{},\"emptyRuns\":{},\"stoppedEarly\":{},\"compiles\":{},\
              \"moduleBytes\":{},\"refused\":{},\"codeChanged\":{},\"roomShort\":{},\
              \"fetchMiss\":{},\"reads\":{},\"writes\":{},\"refusedAccesses\":{},\
-             \"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3}}}",
+             \"rechecks\":{},\"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3}}}",
             s.runs,
             s.empty_runs,
             s.stopped_early,
@@ -2643,6 +2643,7 @@ impl X64Workspace {
             s.reads,
             s.writes,
             s.refused_accesses,
+            s.rechecks,
             self.cpu.block_insns(),
             self.cpu.insns(),
             installs,

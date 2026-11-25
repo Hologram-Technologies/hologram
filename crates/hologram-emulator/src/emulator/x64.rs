@@ -702,8 +702,15 @@ pub struct Cpu {
     /// What runs compiled blocks, when something does; see [`jit`].
     blocks: Option<Box<dyn jit::BlockHost>>,
     jit_cache: Vec<jit::Slot>,
-    /// Where in RAM the running block's own code is, and how long.
-    jit_span: (usize, usize),
+    /// Compiled pages of guest code, and where each is by guest page and frame.
+    jit_pages: Vec<jit::PageCode>,
+    jit_page_index: BTreeMap<(u64, usize), Vec<u32>>,
+    /// One byte a page of RAM: compiled code was made from this page and it
+    /// has not been stored to since. A store to such a page moves `code_gen`.
+    code_bits: Vec<u8>,
+    /// Moves whenever RAM compiled code came from may have changed; a compiled
+    /// page checked at the current generation needs no checking again.
+    code_gen: u64,
     /// Instructions compiled blocks have run.
     jit_insns: u64,
     /// How often an address is reached before it is compiled.
@@ -869,7 +876,10 @@ impl Cpu {
             fast_cache: Vec::new(),
             blocks: None,
             jit_cache: Vec::new(),
-            jit_span: (0, 0),
+            jit_pages: Vec::new(),
+            jit_page_index: BTreeMap::new(),
+            code_bits: Vec::new(),
+            code_gen: 0,
             jit_insns: 0,
             jit_hot: jit::HOT,
             jit_stats: jit::BlockStats::default(),
@@ -1015,6 +1025,7 @@ impl Cpu {
         if want != pte {
             let a = leaf as usize;
             if a + 8 <= self.ram.len() {
+                self.note_write(a);
                 self.ram[a..a + 8].copy_from_slice(&want.to_le_bytes());
             }
         }
@@ -1269,6 +1280,7 @@ impl Cpu {
         let a = addr as usize;
         let n = image.len().min(self.ram.len().saturating_sub(a));
         self.ram[a..a + n].copy_from_slice(&image[..n]);
+        self.note_ram_changed();
         self.rip = addr;
         self.r[RSP] = self.ram.len() as u64; // a stack at the top of RAM
     }
@@ -1488,12 +1500,14 @@ impl Cpu {
         // Ordinary RAM, all of the access inside it: one store, not a byte loop.
         if (addr >> 12) == (last >> 12) && pa < VIRTIO_BLK_BASE {
             let at = pa as usize;
+            self.note_write(at);
             if let Some(bytes) = self.ram.get_mut(at..at + size as usize) {
                 bytes.copy_from_slice(&val.to_le_bytes()[..size as usize]);
                 return;
             }
         }
         if (addr >> 12) == (last >> 12) {
+            self.note_write(pa as usize);
             for i in 0..u64::from(size) {
                 if let Some(b) = self.ram.get_mut((pa + i) as usize) {
                     *b = (val >> (8 * i)) as u8;
@@ -1502,6 +1516,7 @@ impl Cpu {
         } else {
             for i in 0..u64::from(size) {
                 let p = self.translate_acc(addr.wrapping_add(i), true, user) as usize;
+                self.note_write(p);
                 if let Some(b) = self.ram.get_mut(p) {
                     *b = (val >> (8 * i)) as u8;
                 }
@@ -2573,9 +2588,14 @@ impl Cpu {
     /// A guest-RAM view for the shared devbus to walk virtqueues over (x86-64 RAM
     /// is based at [`RAM_BASE`] = 0).
     fn guest_ram(&mut self) -> super::devbus::GuestRam<'_> {
+        // A device's stores to pages compiled code came from move the code
+        // generation, as the guest's own do.
+        let watch =
+            (!self.code_bits.is_empty()).then_some((&mut self.code_bits[..], &mut self.code_gen));
         super::devbus::GuestRam {
             ram: &mut self.ram,
             base: RAM_BASE,
+            watch,
         }
     }
 
@@ -2906,6 +2926,7 @@ impl Cpu {
     pub fn vv_ram_write(&mut self, pa: u64, bytes: &[u8]) {
         let o = (pa - RAM_BASE) as usize;
         self.ram[o..o + bytes.len()].copy_from_slice(bytes);
+        self.note_ram_changed();
     }
 
     /// **V&V hook** (`CC-46`): read `len` bytes of guest RAM at guest-physical

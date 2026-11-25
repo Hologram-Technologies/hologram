@@ -73,12 +73,12 @@ pub trait BlockHost {
     /// number it returns names it to [`BlockHost::run`]. `None` says this host
     /// cannot run blocks, and it is not asked again.
     fn install(&mut self, module: &[u8]) -> Option<u32>;
-    /// Run a block over `cpu`, allowing it `room` instructions: its
+    /// Run a block over `cpu` from its piece `entry`, allowing it `room` instructions: its
     /// registers, `rip` and `rflags` are the block's state, and its `env.rd` /
     /// `env.wr` are [`Cpu::block_read`] and [`Cpu::block_write`]. Returns what
     /// the block returns: the instructions it ran, shifted left by one, with
     /// bit 0 saying whether the last of them had a REX prefix.
-    fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32) -> u32;
+    fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32, entry: u32) -> u32;
 }
 
 /// What the compiler tier did, counted, so a host can see where its time goes.
@@ -99,6 +99,8 @@ pub struct BlockStats {
     pub refused: u64,
     /// Blocks dropped because their guest code had changed.
     pub code_changed: u64,
+    /// Compiled pages compared with memory because a code page was stored to.
+    pub rechecks: u64,
     /// Blocks not run because they were longer than the room before the next check.
     pub room_short: u64,
     /// Blocks not run because their code page was not in the TLB.
@@ -113,63 +115,82 @@ pub struct BlockStats {
 pub(super) struct Block {
     /// A WebAssembly module exporting `block`.
     pub bytes: Vec<u8>,
-    /// How many guest instructions its first piece runs.
-    pub count: u32,
     /// The guest code it was compiled from: from `lo`, `span` bytes, all in
     /// one page.
     pub lo: u64,
     pub span: u32,
+    /// Where each piece starts, by its number, and how many instructions it has.
+    pub entries: Vec<(u64, u8)>,
 }
 
 /// A remembered address: how often it was reached, and its block once it has one.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(super) struct Slot {
     tag: u64,
     heat: u32,
-    block: u32,
-    /// Instructions in the block's first piece.
+    /// The compiled page this address enters, or `NO_BLOCK`; which compile of
+    /// it, and which piece.
+    page: u32,
+    version: u32,
+    entry: u16,
+    /// Instructions in that piece.
     count: u8,
-    /// Where its guest code starts, from the entry address (it may start
-    /// before it, a loop's head being earlier in the page).
-    back: u16,
-    /// The guest code the block was compiled from. It is compared with memory
-    /// before every run, so a block cannot run code that has changed.
-    bytes: Vec<u8>,
 }
 
 impl Slot {
     const EMPTY: Slot = Slot {
         tag: u64::MAX,
         heat: 0,
-        block: NO_BLOCK,
+        page: NO_BLOCK,
+        version: 0,
+        entry: 0,
         count: 0,
-        back: 0,
-        bytes: Vec::new(),
     };
 }
 
-// The locals of a block's function. 0 and 1 are its parameters: the state,
-// and how many instructions it may run.
+/// The compiled code of one page of guest code, entered at any of its pieces.
+pub(super) struct PageCode {
+    /// The page, in guest addresses, and where it is in RAM.
+    va: u64,
+    frame: usize,
+    /// The block the host made of it, and the how-manyth compile that is.
+    block: u32,
+    version: u32,
+    recompiles: u8,
+    /// Its pieces' starts and sizes, by piece number.
+    entries: Vec<(u64, u8)>,
+    /// The guest code it was compiled from, from `lo` in the frame.
+    lo: usize,
+    bytes: Vec<u8>,
+    /// The code generation ([`Cpu::code_gen`]) it was last checked at: while
+    /// that has not moved, no store has touched a page any code came from.
+    gen: u64,
+    alive: bool,
+}
+
+// The locals of a block's function. 0, 1 and 2 are its parameters: the
+// state, how many instructions it may run, and the piece to enter at.
 const L_STATE: u32 = 0;
 const L_ROOM: u32 = 1;
-const L_A: u32 = 2;
-const L_B: u32 = 3;
-const L_R: u32 = 4;
-const L_FA: u32 = 5;
-const L_FB: u32 = 6;
-const L_FR: u32 = 7;
-const L_ADDR: u32 = 8;
+/// (i32, the third parameter) The piece to run next, for the dispatch at the
+/// top of the loop: first the entry the caller asks for.
+const L_PC: u32 = 2;
+const L_A: u32 = 3;
+const L_B: u32 = 4;
+const L_R: u32 = 5;
+const L_FA: u32 = 6;
+const L_FB: u32 = 7;
+const L_FR: u32 = 8;
+const L_ADDR: u32 = 9;
 /// (i32) Instructions run before the piece now running.
-const L_N: u32 = 9;
-/// (i32) The piece to run next, for the dispatch at the top of the loop.
-const L_PC: u32 = 10;
+const L_N: u32 = 10;
 /// (i32) Whether the last instruction of the last piece finished had a REX prefix.
 const L_REX: u32 = 11;
 
-/// The most pieces in one region, and the most bytes of the code page from
-/// its first to its last instruction.
-const MAX_PIECES: usize = 32;
-const MAX_REGION_SPAN: u64 = 1024;
+/// The most pieces in one compiled page.
+const MAX_PIECES: usize = 64;
+/// How many times a page's code is compiled again with more entries.
+const MAX_RECOMPILES: u8 = 12;
 
 // The functions a block imports, by index.
 const F_RD: u32 = 0;
@@ -834,6 +855,8 @@ pub(super) struct Piece {
     /// a closing `Jcc`, the target of a `JMP`, the next address after a piece
     /// that just stops. Empty after a `CALL` or `RET`, which set `rip` themselves.
     pub next: Vec<u64>,
+    /// After a `CALL`: where its `RET` will come back to, worth compiling too.
+    pub back: Option<u64>,
 }
 
 impl Piece {
@@ -860,7 +883,8 @@ impl Piece {
             K_CALL | K_RET | K_CALL_RM | K_JMP_RM => Vec::new(),
             _ => vec![after],
         };
-        Some(Piece { recs, next })
+        let back = matches!(last.kind, K_CALL | K_CALL_RM).then_some(after);
+        Some(Piece { recs, next, back })
     }
     fn start(&self) -> u64 {
         self.recs[0].tag
@@ -886,7 +910,7 @@ pub(super) fn compile(records: &[Fast]) -> Option<Block> {
 /// `room` instructions and stops only between instructions, as the
 /// interpreter would.
 pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
-    let first = pieces.first()?;
+    pieces.first()?;
     let k = pieces.len();
     let index = |a: u64| pieces.iter().position(|p| p.start() == a);
     let mut c = Code { b: Vec::new() };
@@ -988,7 +1012,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     body.uleb(2); // two runs of locals:
     body.uleb(7); //   seven i64
     body.op(0x7e);
-    body.uleb(3); //   three i32
+    body.uleb(2); //   two i32
     body.op(0x7f);
     body.b.extend_from_slice(&c.b);
 
@@ -1005,7 +1029,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
         1,
         &[
             3, // three
-            0x60, 2, 0x7f, 0x7f, 1, 0x7f, // (i32, i32) -> i32
+            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, // (i32, i32, i32) -> i32
             0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i32) -> i32
             0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i64, i32) -> i32
         ],
@@ -1040,9 +1064,12 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     let hi = pieces.iter().map(Piece::end).max()?;
     Some(Block {
         bytes: m.b,
-        count: first.recs.len() as u32,
         lo,
         span: (hi - lo) as u32,
+        entries: pieces
+            .iter()
+            .map(|p| (p.start(), p.recs.len() as u8))
+            .collect(),
     })
 }
 
@@ -1053,6 +1080,9 @@ impl Cpu {
     pub fn set_block_host(&mut self, host: Option<Box<dyn BlockHost>>) {
         self.blocks = host;
         self.jit_cache = Vec::new();
+        self.jit_pages = Vec::new();
+        self.jit_page_index = BTreeMap::new();
+        self.code_bits = Vec::new();
     }
 
     /// How many times an address must be reached before it is compiled. Making
@@ -1215,10 +1245,14 @@ impl Cpu {
             self.jit_stats.refused_accesses += 1;
             return false;
         };
-        // A store into the running block's own code: the interpreter does that
-        // one, and the block is found changed before it runs again.
-        let (code, span) = self.jit_span;
-        if at < code + span && code < at + size as usize {
+        // A store into a page compiled code was made from: the interpreter
+        // does that one, and the code is checked before it runs again.
+        if self.code_bits.get(at >> 12).is_some_and(|b| *b != 0)
+            || self
+                .code_bits
+                .get((at + size as usize - 1) >> 12)
+                .is_some_and(|b| *b != 0)
+        {
             self.jit_stats.refused_accesses += 1;
             return false;
         }
@@ -1309,11 +1343,12 @@ impl Cpu {
             .then_some((t.frame | (start & 0xfff)) as usize)
     }
 
-    /// Decode and compile the code at `start`, which is at `p` in RAM.
-    fn compile_at(&self, start: u64, p: usize) -> Option<Block> {
-        // The code page, in guest addresses and in RAM.
-        let page = start & !0xfff;
-        let page_p = p - (start & 0xfff) as usize;
+    /// Decode and compile the code of one page, from `roots` (entry
+    /// addresses in it), with the page at `frame` in RAM: the pieces reachable
+    /// from them by the branches they end in, and the return addresses of
+    /// the calls they make.
+    fn compile_page(&self, roots: &[u64], frame: usize) -> Option<Block> {
+        let page = roots.first()? & !0xfff;
         let piece_at = |a: u64| -> Option<Piece> {
             let mut records = Vec::with_capacity(MAX_INSNS);
             let mut off = 0usize;
@@ -1324,7 +1359,7 @@ impl Cpu {
                 if at & !0xfff != page || at & 0xfff > 0xff0 {
                     break;
                 }
-                let q = page_p + (at & 0xfff) as usize;
+                let q = frame + (at & 0xfff) as usize;
                 if q + 16 > self.ram.len() {
                     break;
                 }
@@ -1341,34 +1376,160 @@ impl Cpu {
             }
             Piece::from(&records)
         };
-        // The pieces reachable from `start` by the branches they end in,
-        // breadth first, within the page and a span of it.
-        let mut pieces = vec![piece_at(start)?];
-        let (mut lo, mut hi) = (pieces[0].start(), pieces[0].end());
+        // Breadth first from the roots, within the page.
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut todo: Vec<u64> = roots.to_vec();
         let mut i = 0;
-        while i < pieces.len() {
-            for a in pieces[i].next.clone() {
-                if pieces.len() >= MAX_PIECES {
-                    break;
-                }
-                if a & !0xfff != page || pieces.iter().any(|q| q.start() == a) {
-                    continue;
-                }
-                let Some(q) = piece_at(a) else { continue };
-                let (l, h) = (lo.min(q.start()), hi.max(q.end()));
-                if h - l > MAX_REGION_SPAN {
-                    continue;
-                }
-                (lo, hi) = (l, h);
-                pieces.push(q);
-            }
+        while i < todo.len() && pieces.len() < MAX_PIECES {
+            let a = todo[i];
             i += 1;
+            if a & !0xfff != page || pieces.iter().any(|q| q.start() == a) {
+                continue;
+            }
+            let Some(q) = piece_at(a) else { continue };
+            todo.extend(q.next.iter().copied());
+            todo.extend(q.back);
+            pieces.push(q);
         }
         compile_region(&pieces)
     }
 
-    /// Run the compiled block at `rip`, if there is one and it is at most
-    /// `room` instructions; returns how many instructions ran. An address
+    /// The compiled page and piece for `start`, at `p` in RAM, if its page has
+    /// been compiled with a piece there; links `slot` to it.
+    fn link(&mut self, at: usize, start: u64, p: usize) -> bool {
+        let frame = p & !0xfff;
+        let Some(ids) = self.jit_page_index.get(&(start & !0xfff, frame)) else {
+            return false;
+        };
+        let Some((id, entry)) = ids.iter().find_map(|&id| {
+            let e = self.jit_pages[id as usize]
+                .entries
+                .iter()
+                .position(|e| e.0 == start)?;
+            Some((id, e))
+        }) else {
+            return false;
+        };
+        let page = &self.jit_pages[id as usize];
+        let slot = &mut self.jit_cache[at];
+        slot.page = id;
+        slot.version = page.version;
+        slot.entry = entry as u16;
+        slot.count = page.entries[entry].1;
+        true
+    }
+
+    /// Compile the code at `start` into its page's newest module, with the
+    /// entries that one already has, or into a new module for the page when
+    /// that one is full; `false` when there is nothing to compile at `start`.
+    fn compile_entry(&mut self, start: u64, p: usize) -> bool {
+        let frame = p & !0xfff;
+        let key = (start & !0xfff, frame);
+        // The page's newest module, while it may grow.
+        let mut old = self.jit_page_index.get(&key).and_then(|ids| {
+            let id = *ids.last()?;
+            let page = &self.jit_pages[id as usize];
+            (page.recompiles < MAX_RECOMPILES && page.entries.len() < MAX_PIECES / 2).then_some(id)
+        });
+        let mut b = None;
+        if let Some(id) = old {
+            let mut roots = vec![start];
+            roots.extend(self.jit_pages[id as usize].entries.iter().map(|e| e.0));
+            b = self.compile_page(&roots, frame).filter(|b| {
+                // Every entry it had must still be one, or start afresh.
+                roots.iter().all(|r| b.entries.iter().any(|e| e.0 == *r))
+            });
+            if b.is_none() {
+                old = None;
+            }
+        }
+        if b.is_none() {
+            b = self.compile_page(&[start], frame);
+        }
+        let Some(b) = b else {
+            return false;
+        };
+        if !b.entries.iter().any(|e| e.0 == start) {
+            return false;
+        }
+        self.jit_stats.compiles += 1;
+        self.jit_stats.module_bytes += b.bytes.len() as u64;
+        let Some(name) = self.blocks.as_mut().and_then(|h| h.install(&b.bytes)) else {
+            // A host that cannot take a block is no host: every further
+            // attempt would cost a compile and give nothing.
+            self.set_block_host(None);
+            return false;
+        };
+        let lo = (b.lo & 0xfff) as usize;
+        let bytes = self.ram[frame + lo..frame + lo + b.span as usize].to_vec();
+        if self.code_bits.is_empty() {
+            self.code_bits = vec![0; self.ram.len().div_ceil(0x1000)];
+        }
+        self.code_bits[frame >> 12] = 1;
+        let page = PageCode {
+            va: key.0,
+            frame,
+            block: name,
+            version: 0,
+            recompiles: 0,
+            entries: b.entries,
+            lo,
+            bytes,
+            gen: self.code_gen,
+            alive: true,
+        };
+        match old {
+            Some(id) => {
+                let was = &self.jit_pages[id as usize];
+                let (version, recompiles) = (was.version + 1, was.recompiles + 1);
+                self.jit_pages[id as usize] = PageCode {
+                    version,
+                    recompiles,
+                    ..page
+                };
+            }
+            None => {
+                let id = self.jit_pages.len() as u32;
+                self.jit_page_index.entry(key).or_default().push(id);
+                self.jit_pages.push(page);
+            }
+        }
+        true
+    }
+
+    /// Whether the compiled page `id` was made from the code now in memory:
+    /// at once while no store has touched a code page since it was last
+    /// checked, by comparing its code otherwise. A page whose code changed is
+    /// forgotten.
+    fn page_is_current(&mut self, id: u32) -> bool {
+        let gen = self.code_gen;
+        let page = &self.jit_pages[id as usize];
+        if !page.alive {
+            return false;
+        }
+        if page.gen == gen {
+            return true;
+        }
+        self.jit_stats.rechecks += 1;
+        let from = page.frame + page.lo;
+        if self.ram[from..from + page.bytes.len()] == page.bytes[..] {
+            let frame = page.frame;
+            self.jit_pages[id as usize].gen = gen;
+            self.code_bits[frame >> 12] = 1;
+            return true;
+        }
+        self.jit_stats.code_changed += 1;
+        let page = &mut self.jit_pages[id as usize];
+        page.alive = false;
+        let key = (page.va, page.frame);
+        if let Some(ids) = self.jit_page_index.get_mut(&key) {
+            ids.retain(|&i| i != id);
+        }
+        false
+    }
+
+    /// Run compiled code at `rip`, if there is some and its piece there fits
+    /// in `room` instructions; returns how many instructions ran. An address
     /// reached often enough is compiled here first.
     pub(super) fn run_block(&mut self, room: u64) -> u64 {
         if self.blocks.is_none() || !self.fast {
@@ -1379,15 +1540,38 @@ impl Cpu {
             self.jit_cache = vec![Slot::EMPTY; SLOTS];
         }
         let at = ((start ^ (start >> 12)) as usize) & (SLOTS - 1);
+        let Some(p) = self.quiet_fetch(start) else {
+            self.jit_stats.fetch_miss += 1;
+            return 0;
+        };
+        if p + 16 > self.ram.len() {
+            return 0;
+        }
         if self.jit_cache[at].tag != start {
             self.jit_cache[at] = Slot {
                 tag: start,
                 heat: 1,
                 ..Slot::EMPTY
             };
-            return 0;
+            // An address that is already a piece of a compiled page needs no
+            // heat of its own.
+            if !self.link(at, start, p) {
+                return 0;
+            }
         }
-        if self.jit_cache[at].block == NO_BLOCK {
+        // A link to a page compiled again since: find the piece anew.
+        let slot = self.jit_cache[at];
+        if slot.page != NO_BLOCK {
+            let page = &self.jit_pages[slot.page as usize];
+            if !page.alive || page.version != slot.version || page.frame != p & !0xfff {
+                self.jit_cache[at].page = NO_BLOCK;
+                if !self.link(at, start, p) {
+                    self.jit_cache[at].heat = 1;
+                    return 0;
+                }
+            }
+        }
+        if self.jit_cache[at].page == NO_BLOCK {
             let heat = self.jit_cache[at].heat;
             if heat == REFUSED {
                 return 0;
@@ -1396,59 +1580,23 @@ impl Cpu {
                 self.jit_cache[at].heat = heat + 1;
                 return 0;
             }
-            let Some(p) = self.quiet_fetch(start) else {
-                return 0;
-            };
-            if p + 16 > self.ram.len() {
-                return 0;
-            }
-            let Some(b) = self.compile_at(start, p) else {
+            if !(self.compile_entry(start, p) && self.link(at, start, p)) {
                 self.jit_cache[at].heat = REFUSED;
                 self.jit_stats.refused += 1;
                 return 0;
-            };
-            self.jit_stats.compiles += 1;
-            self.jit_stats.module_bytes += b.bytes.len() as u64;
-            let Some(name) = self.blocks.as_mut().and_then(|h| h.install(&b.bytes)) else {
-                // A host that cannot take a block is no host: every further
-                // attempt would cost a compile and give nothing.
-                self.set_block_host(None);
-                return 0;
-            };
-            // The region's code is all in the page `p` is in.
-            let back = (start - b.lo) as usize;
-            let from = p - back;
-            let bytes = self.ram[from..from + b.span as usize].to_vec();
-            self.jit_cache[at] = Slot {
-                tag: start,
-                heat: self.jit_hot,
-                block: name,
-                count: b.count as u8,
-                back: back as u16,
-                bytes,
-            };
+            }
         }
-        let slot = &self.jit_cache[at];
-        let (name, count, back) = (slot.block, slot.count, slot.back as usize);
-        let span = slot.bytes.len();
-        if u64::from(count) > room {
+        let slot = self.jit_cache[at];
+        if u64::from(slot.count) > room {
             self.jit_stats.room_short += 1;
             return 0;
         }
-        let Some(p) = self.quiet_fetch(start) else {
-            self.jit_stats.fetch_miss += 1;
-            return 0;
-        };
-        let from = p - back;
-        if from + span > self.ram.len() {
+        if !self.page_is_current(slot.page) {
+            self.jit_cache[at].page = NO_BLOCK;
+            self.jit_cache[at].heat = 1;
             return 0;
         }
-        if self.ram[from..from + span] != slot.bytes[..] {
-            // The code changed: forget the block.
-            self.jit_cache[at].tag = u64::MAX;
-            self.jit_stats.code_changed += 1;
-            return 0;
-        }
+        let name = self.jit_pages[slot.page as usize].block;
         // The code-page cache, refreshed as `step_fast` refreshes it.
         if self.paging() {
             let page = start & !0xfff;
@@ -1465,20 +1613,18 @@ impl Cpu {
                 self.ifetch_pgen = self.pcid_gen[pcid];
             }
         }
-        self.jit_span = (from, span);
         let Some(mut host) = self.blocks.take() else {
             return 0;
         };
         let room = room.min(u64::from(u32::MAX >> 2)) as u32;
-        let raw = host.run(name, self, room);
+        let raw = host.run(name, self, room, u32::from(slot.entry));
         self.blocks = Some(host);
         let (ran, last_rex) = ((raw >> 1).min(room), raw & 1 == 1);
-        self.jit_span = (0, 0);
         if ran == 0 {
             self.jit_stats.empty_runs += 1;
         } else {
             self.jit_stats.runs += 1;
-            if ran < u32::from(count) {
+            if ran < u32::from(slot.count) {
                 self.jit_stats.stopped_early += 1;
             }
         }
@@ -1489,6 +1635,24 @@ impl Cpu {
             self.noisy = false;
         }
         u64::from(ran)
+    }
+
+    /// A store at `pa` in RAM: when compiled code was made from that page,
+    /// every compiled page is checked against memory before it runs again.
+    #[inline]
+    pub(super) fn note_write(&mut self, pa: usize) {
+        if let Some(b) = self.code_bits.get_mut(pa >> 12) {
+            if *b != 0 {
+                *b = 0;
+                self.code_gen = self.code_gen.wrapping_add(1);
+            }
+        }
+    }
+
+    /// RAM was written other than by the guest's stores (a device, a loader):
+    /// every compiled page is checked against memory before it runs again.
+    pub(super) fn note_ram_changed(&mut self) {
+        self.code_gen = self.code_gen.wrapping_add(1);
     }
 }
 
@@ -1513,7 +1677,7 @@ pub mod wasmi_host {
         store: Store<*mut Cpu>,
         linker: Linker<*mut Cpu>,
         memory: Memory,
-        blocks: Vec<TypedFunc<(i32, i32), i32>>,
+        blocks: Vec<TypedFunc<(i32, i32, i32), i32>>,
         /// Modules already installed, by their bytes.
         known: BTreeMap<Vec<u8>, u32>,
     }
@@ -1594,7 +1758,7 @@ pub mod wasmi_host {
                 .instantiate_and_start(&mut self.store, &parsed)
                 .ok()?;
             let block = instance
-                .get_typed_func::<(i32, i32), i32>(&self.store, "block")
+                .get_typed_func::<(i32, i32, i32), i32>(&self.store, "block")
                 .ok()?;
             let name = self.blocks.len() as u32;
             self.blocks.push(block);
@@ -1602,7 +1766,7 @@ pub mod wasmi_host {
             Some(name)
         }
 
-        fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32) -> u32 {
+        fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32, entry: u32) -> u32 {
             let Some(&f) = self.blocks.get(block as usize) else {
                 return 0;
             };
@@ -1622,7 +1786,10 @@ pub mod wasmi_host {
             // runs. A region that loops would run until `room` is spent; this
             // host allows each call a few laps, which the machine cannot tell.
             let room = room.min(WASMI_ROOM);
-            let ran = f.call(&mut self.store, (STATE_AT as i32, room as i32));
+            let ran = f.call(
+                &mut self.store,
+                (STATE_AT as i32, room as i32, entry as i32),
+            );
             *self.store.data_mut() = core::ptr::null_mut();
             // A trap leaves the state as it was handed over: nothing ran.
             let Ok(ran) = ran else { return 0 };
@@ -1963,6 +2130,50 @@ mod tests {
         );
     }
 
+    /// Code changed by something other than the guest's own stores (a loader,
+    /// a device writing RAM) between two runs: compiled code made from the
+    /// old bytes must not run the new ones.
+    #[test]
+    fn compiled_code_sees_code_a_device_rewrote() {
+        // top: mov eax, 1 ; add ebx, eax ; sub r15, 1 ; jnz top ; hlt
+        let code = [
+            0xb8, 0x01, 0x00, 0x00, 0x00, // 00 top: mov eax, 1
+            0x01, 0xc3, // 05 add ebx, eax
+            0x49, 0x83, 0xef, 0x01, // 07 sub r15, 1
+            0x0f, 0x85, 0xef, 0xff, 0xff, 0xff, // 0b jnz top
+            0xf4, // 11 hlt
+        ];
+        let build = || {
+            let mut cpu = Cpu::new(RAM);
+            cpu.load_at(CODE, &code);
+            cpu.r[RSP] = STACK;
+            cpu.r[15] = 3000;
+            cpu.rflags = 2;
+            cpu
+        };
+        let (mut plain, mut blocks) = (build(), build());
+        blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
+        // A thousand whole laps of four: both stop at `top`.
+        assert_eq!(plain.run(4000), blocks.run(4000));
+        assert_eq!((plain.rip, blocks.rip), (CODE, CODE));
+        assert!(blocks.block_insns() > 1000, "the loop ran compiled");
+        // The immediate becomes 7, written straight into RAM.
+        for cpu in [&mut plain, &mut blocks] {
+            cpu.vv_ram_write(CODE + 1, &[7]);
+        }
+        let before = blocks.block_insns();
+        assert_eq!(plain.run(10_000), Halt::Halted);
+        assert_eq!(blocks.run(10_000), Halt::Halted);
+        assert!(blocks.block_insns() > before, "compiled code ran after it");
+        assert!(
+            blocks.block_stats().code_changed > 0,
+            "the compiled page was found changed"
+        );
+        assert_eq!(blocks.r, plain.r);
+        assert_eq!(blocks.insns, plain.insns);
+        assert!(plain.r[3] > 1000 + 7 * 500, "the new code ran");
+    }
+
     /// A loop whose body and branches are in one region goes round inside one
     /// call, as many laps as the room allows, and stops between instructions
     /// exactly where the interpreter would be after as many.
@@ -2028,7 +2239,11 @@ mod tests {
             .map(|&at| Fast::decode(at as u64, code[at..at + 16].try_into().unwrap()))
             .collect();
         let block = compile(&records).expect("the first instruction compiles");
-        assert_eq!((block.count, block.span), (1, 2), "it stops at the ADC");
+        assert_eq!(
+            (block.entries[0].1, block.span),
+            (1, 2),
+            "it stops at the ADC"
+        );
         assert!(
             compile(&records[1..]).is_none(),
             "and compiles nothing that starts there"
