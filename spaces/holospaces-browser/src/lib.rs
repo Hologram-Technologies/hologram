@@ -2254,7 +2254,7 @@ impl X64Workspace {
 
     /// Suspend to names: `[manifest, labels, pieces]`, where the manifest holds
     /// the machine's state and, in place of RAM and the disk, the BLAKE3 name of
-    /// every non-zero 4 KiB page and every occupied sector; `labels[i]` names
+    /// every non-zero 4 KiB page and every occupied 4 KiB disk block; `labels[i]` names
     /// `pieces[i]`. A build publishes the pieces by name; [`resume_lazy`] takes
     /// them back one by one as the machine reaches them.
     ///
@@ -2304,16 +2304,16 @@ impl X64Workspace {
     }
 
     /// Every piece a machine resumed by name may still fetch, 37 bytes each: a
-    /// kind (0 a 4 KiB RAM page, 1 a 512-byte disk sector), its index (u32,
+    /// kind (0 a RAM page, 1 a disk block, both 4 KiB), its index (u32,
     /// little-endian) and its BLAKE3 digest. RAM pages first, in index order,
-    /// then sectors in sector order: one canonical order a build and a page
+    /// then blocks in block order: one canonical order a build and a page
     /// both derive, so packs of pieces need no index of their own.
     #[must_use]
     pub fn names(&self) -> Vec<u8> {
         let pages = self.cpu.absent_page_names();
-        let sectors = self.cpu.disk_sector_names();
-        let mut out = Vec::with_capacity((pages.len() + sectors.len()) * 37);
-        for (kind, list) in [(0u8, pages), (1u8, sectors)] {
+        let blocks = self.cpu.disk_block_names();
+        let mut out = Vec::with_capacity((pages.len() + blocks.len()) * 37);
+        for (kind, list) in [(0u8, pages), (1u8, blocks)] {
             for (i, d) in list {
                 out.push(kind);
                 out.extend_from_slice(&(i as u32).to_le_bytes());

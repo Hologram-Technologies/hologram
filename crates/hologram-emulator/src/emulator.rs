@@ -593,6 +593,20 @@ impl core::error::Error for ResumeError {}
 
 /// A little-endian cursor over [`Emulator::snapshot`] bytes — the deserialization
 /// dual of the `to_le_bytes` writes `snapshot` performs, in the same order.
+/// Append `v` as unsigned LEB128: seven bits a byte, low first. A manifest
+/// writes each index as its gap from the one before, so most take one byte.
+fn put_leb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
 struct SnapshotReader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -625,6 +639,18 @@ impl<'a> SnapshotReader<'a> {
     }
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], SnapshotError> {
         self.take(n)
+    }
+    /// An unsigned LEB128 number, as [`put_leb`] writes it.
+    fn leb(&mut self) -> Result<u64, SnapshotError> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err(SnapshotError::Malformed)
     }
     fn rest(&self) -> &'a [u8] {
         &self.bytes[self.pos..]
@@ -699,6 +725,15 @@ impl Plic {
 /// The byte size of a disk sector (`virtio-blk` LBA unit).
 const DISK_SECTOR: usize = 512;
 
+/// The disk's named unit: a 4 KiB block, eight sectors. A manifest names the
+/// disk a block at a time, as it names RAM a page at a time, so a page of the
+/// guest's page cache and the disk block it was read from share one name.
+const DISK_BLOCK: usize = 4096;
+const SECTORS_PER_BLOCK: u64 = (DISK_BLOCK / DISK_SECTOR) as u64;
+
+/// Fixed capacity of the named-block read cache, in 4 KiB blocks (2 MiB).
+const BLOCK_CACHE_BLOCKS: usize = 512;
+
 /// The system emulator's block-device backing — the **κ-disk** (`CC-7`): every
 /// 512-byte sector is *content-addressed in an owned [`KappaStore`]*, not held as
 /// an in-RAM image. The KappaStore IS the memory (Law L3): identical sectors dedup
@@ -735,6 +770,14 @@ struct KappaBacking {
     /// is the memory, this is just a cache). Interior-mutable so the hot read path
     /// stays `&self`.
     read_cache: core::cell::RefCell<SectorCache>,
+    /// **Named blocks not yet split**: block index → κ of its 4 KiB. A disk
+    /// resumed from a manifest starts with every block here and none of its
+    /// sectors in `index`; a read is served from the block, fetched once by
+    /// name, and the first write into a block splits it into `index`. No
+    /// sector of a block here is in `index`.
+    blocks: BTreeMap<u64, KappaLabel71>,
+    /// The bounded read cache of named blocks, as `read_cache` is of sectors.
+    block_cache: core::cell::RefCell<SectorCache<DISK_BLOCK>>,
 }
 
 /// Fixed capacity of the κ-disk read-through cache, in 512-byte sectors. Bounds
@@ -746,27 +789,34 @@ const READ_CACHE_SECTORS: usize = 4096;
 /// [`READ_CACHE_SECTORS`]; on overflow the **single** oldest entry is evicted
 /// (never a wholesale clear), so a hot working set stays resident while total
 /// residency is bounded.
-struct SectorCache {
-    map: BTreeMap<KappaLabel71, [u8; DISK_SECTOR]>,
+struct SectorCache<const N: usize = DISK_SECTOR> {
+    map: BTreeMap<KappaLabel71, [u8; N]>,
     /// Insertion order of the keys currently in `map`, oldest at the front.
     order: alloc::collections::VecDeque<KappaLabel71>,
+    /// How many entries it holds at most.
+    cap: usize,
 }
 
-impl SectorCache {
+impl<const N: usize> SectorCache<N> {
     fn new() -> Self {
+        Self::with_capacity(READ_CACHE_SECTORS)
+    }
+
+    fn with_capacity(cap: usize) -> Self {
         SectorCache {
+            cap,
             map: BTreeMap::new(),
             order: alloc::collections::VecDeque::new(),
         }
     }
 
     /// The cached sector for `k`, if present.
-    fn get(&self, k: &KappaLabel71) -> Option<&[u8; DISK_SECTOR]> {
+    fn get(&self, k: &KappaLabel71) -> Option<&[u8; N]> {
         self.map.get(k)
     }
 
     /// Insert `sector` for `k`, evicting the single oldest entry if at capacity.
-    fn insert(&mut self, k: KappaLabel71, sector: [u8; DISK_SECTOR]) {
+    fn insert(&mut self, k: KappaLabel71, sector: [u8; N]) {
         use alloc::collections::btree_map::Entry;
         match self.map.entry(k) {
             Entry::Occupied(mut e) => {
@@ -779,7 +829,7 @@ impl SectorCache {
             }
         }
         // Evict the single oldest entry while over capacity (FIFO, never a clear).
-        while self.order.len() > READ_CACHE_SECTORS {
+        while self.order.len() > self.cap {
             if let Some(old) = self.order.pop_front() {
                 self.map.remove(&old);
             }
@@ -819,44 +869,62 @@ impl KappaBacking {
         Ok(disk)
     }
 
-    /// The disk as names: its declared sector count, then the index and the
-    /// BLAKE3 digest of each occupied sector, in index order. Every such sector
-    /// is in `into` when this returns; one already there is not read again.
+    /// The disk as names: its declared sector count, the number of occupied 4 KiB
+    /// blocks, then for each in block order its gap from the one before (LEB128)
+    /// and the BLAKE3 digest of its 4,096 bytes. Every such block is in `into`
+    /// when this returns; a named block already there is not read again.
     fn names_into(
         &self,
         into: &dyn KappaStore,
         out: &mut Vec<u8>,
     ) -> Result<(), hologram_space::StoreError> {
         use hologram_space::StoreError;
-        out.extend_from_slice(&self.sector_count.to_le_bytes());
-        out.extend_from_slice(&(self.index.len() as u64).to_le_bytes());
-        for (i, k) in &self.index {
+        let mut names = BTreeMap::new();
+        for (b, k) in &self.blocks {
             if !into.contains(k) {
                 let bytes = self.store.get(k)?.ok_or(StoreError::BackendFailure(
-                    "κ-disk: a sector is not in its store",
+                    "κ-disk: a block is not in its store",
                 ))?;
                 into.put("blake3", bytes.as_ref())?;
             }
+            names.insert(*b, *k);
+        }
+        let split: alloc::collections::BTreeSet<u64> =
+            self.index.keys().map(|i| i / SECTORS_PER_BLOCK).collect();
+        for b in split {
+            let mut block = [0u8; DISK_BLOCK];
+            for (j, at) in block.chunks_mut(DISK_SECTOR).enumerate() {
+                at.copy_from_slice(&self.read_sector(b * SECTORS_PER_BLOCK + j as u64));
+            }
+            names.insert(b, into.put("blake3", &block)?);
+        }
+        out.extend_from_slice(&self.sector_count.to_le_bytes());
+        out.extend_from_slice(&(names.len() as u64).to_le_bytes());
+        let mut next = 0u64;
+        for (b, k) in &names {
             let digest =
                 hologram_space::piece::blake3_digest(k).map_err(|_| StoreError::UnknownAxis)?;
-            out.extend_from_slice(&i.to_le_bytes());
+            put_leb(out, b - next);
             out.extend_from_slice(&digest);
+            next = b + 1;
         }
         Ok(())
     }
 
     /// The disk from the names [`KappaBacking::names_into`] wrote, over a store
-    /// that holds what they name. No sector is read: the index is the names, and
-    /// a sector is fetched when the guest first reads it.
+    /// that holds what they name. Nothing is read: the blocks are the names, and
+    /// a block is fetched when the guest first reads a sector of it.
     fn from_names(store: Box<dyn KappaStore>, r: &mut SnapshotReader) -> Result<Self, ResumeError> {
         let sector_count = r.u64()?;
         let n = r.u64()?;
-        let mut index = BTreeMap::new();
+        let mut blocks = BTreeMap::new();
         let mut next = 0u64;
         for _ in 0..n {
-            let i = r.u64()?;
-            // Sectors ascend and lie on the disk, as `names_into` writes them.
-            if i < next || i >= sector_count {
+            let i = next.checked_add(r.leb()?).ok_or(SnapshotError::Malformed)?;
+            // Blocks ascend and lie on the disk, as `names_into` writes them.
+            if i.checked_mul(SECTORS_PER_BLOCK)
+                .is_none_or(|s| s >= sector_count)
+            {
                 return Err(SnapshotError::Malformed.into());
             }
             next = i + 1;
@@ -868,13 +936,15 @@ impl KappaBacking {
             if !store.contains(&k) {
                 return Err(ResumeError::Missing);
             }
-            index.insert(i, k);
+            blocks.insert(i, k);
         }
         Ok(KappaBacking {
             store,
             sector_count,
-            index,
+            index: BTreeMap::new(),
             read_cache: core::cell::RefCell::new(SectorCache::new()),
+            blocks,
+            block_cache: core::cell::RefCell::new(SectorCache::with_capacity(BLOCK_CACHE_BLOCKS)),
         })
     }
 
@@ -905,6 +975,8 @@ impl KappaBacking {
             sector_count: sector_count as u64,
             index,
             read_cache: core::cell::RefCell::new(SectorCache::new()),
+            blocks: BTreeMap::new(),
+            block_cache: core::cell::RefCell::new(SectorCache::with_capacity(BLOCK_CACHE_BLOCKS)),
         }
     }
 
@@ -932,6 +1004,8 @@ impl KappaBacking {
             sector_count,
             index,
             read_cache: core::cell::RefCell::new(SectorCache::new()),
+            blocks: BTreeMap::new(),
+            block_cache: core::cell::RefCell::new(SectorCache::with_capacity(BLOCK_CACHE_BLOCKS)),
         }
     }
 
@@ -968,6 +1042,8 @@ impl KappaBacking {
             sector_count,
             index,
             read_cache: core::cell::RefCell::new(SectorCache::new()),
+            blocks: BTreeMap::new(),
+            block_cache: core::cell::RefCell::new(SectorCache::with_capacity(BLOCK_CACHE_BLOCKS)),
         }
     }
 
@@ -1014,6 +1090,8 @@ impl KappaBacking {
             sector_count,
             index,
             read_cache: core::cell::RefCell::new(SectorCache::new()),
+            blocks: BTreeMap::new(),
+            block_cache: core::cell::RefCell::new(SectorCache::with_capacity(BLOCK_CACHE_BLOCKS)),
         }
     }
 
@@ -1040,7 +1118,12 @@ impl KappaBacking {
     /// round-trip (Law L3: the store is the memory, this is the RAM cache).
     fn read_sector(&self, i: u64) -> [u8; DISK_SECTOR] {
         let Some(k) = self.index.get(&i) else {
-            return [0u8; DISK_SECTOR]; // sparse all-zero sector (absent ⇔ all-zero)
+            let mut out = [0u8; DISK_SECTOR]; // sparse all-zero sector (absent ⇔ all-zero)
+            if let Some(b) = self.blocks.get(&(i / SECTORS_PER_BLOCK)) {
+                let at = (i % SECTORS_PER_BLOCK) as usize * DISK_SECTOR;
+                out.copy_from_slice(&self.read_block(b)[at..at + DISK_SECTOR]);
+            }
+            return out;
         };
         if let Some(hit) = self.read_cache.borrow().get(k) {
             return *hit;
@@ -1055,6 +1138,41 @@ impl KappaBacking {
         out.copy_from_slice(bytes.as_ref());
         self.read_cache.borrow_mut().insert(*k, out);
         out
+    }
+
+    /// A named block's 4 KiB, through the bounded block cache.
+    fn read_block(&self, k: &KappaLabel71) -> [u8; DISK_BLOCK] {
+        if let Some(hit) = self.block_cache.borrow().get(k) {
+            return *hit;
+        }
+        let bytes = self
+            .store
+            .get(k)
+            .ok()
+            .flatten()
+            .expect("κ-disk: a block's content resolves for its κ");
+        let mut out = [0u8; DISK_BLOCK];
+        out.copy_from_slice(bytes.as_ref());
+        self.block_cache.borrow_mut().insert(*k, out);
+        out
+    }
+
+    /// Split named block `b` into its sectors, before one of them is written.
+    fn split(&mut self, b: u64) {
+        let Some(k) = self.blocks.remove(&b) else {
+            return;
+        };
+        let block = self.read_block(&k);
+        for (j, bytes) in block.chunks(DISK_SECTOR).enumerate() {
+            let si = b * SECTORS_PER_BLOCK + j as u64;
+            if si >= self.sector_count {
+                break;
+            }
+            let sector: [u8; DISK_SECTOR] = bytes.try_into().expect("a sector of a block");
+            if let Some(sk) = Self::store_sector(self.store.as_ref(), &sector) {
+                self.index.insert(si, sk);
+            }
+        }
     }
 
     /// Read `buf.len()` bytes from byte offset `off` (spanning sectors). `off` is
@@ -1079,6 +1197,7 @@ impl KappaBacking {
         while done < data.len() {
             let pos = off + done as u64;
             let si = pos / DISK_SECTOR as u64;
+            self.split(si / SECTORS_PER_BLOCK);
             let mut sector = self.read_sector(si);
             let so = (pos % DISK_SECTOR as u64) as usize;
             let n = (DISK_SECTOR - so).min(data.len() - done);
@@ -1112,15 +1231,9 @@ impl KappaBacking {
         let len = usize::try_from(self.len())
             .expect("κ-disk: declared size exceeds usize — use the sparse snapshot path");
         let mut image = vec![0u8; len];
-        for (&i, k) in self.index.iter() {
-            let bytes = self
-                .store
-                .get(k)
-                .ok()
-                .flatten()
-                .expect("κ-disk: a sector's content resolves for its κ");
+        for (i, sector) in self.occupied().1 {
             let i = i as usize;
-            image[i * DISK_SECTOR..(i + 1) * DISK_SECTOR].copy_from_slice(bytes.as_ref());
+            image[i * DISK_SECTOR..(i + 1) * DISK_SECTOR].copy_from_slice(&sector);
         }
         image
     }
@@ -1131,7 +1244,7 @@ impl KappaBacking {
     /// safe for a multi-GiB/TiB declared disk holding little content.
     fn occupied(&self) -> (u64, Vec<(u64, [u8; DISK_SECTOR])>) {
         let sectors = self.len() / DISK_SECTOR as u64;
-        let occ = self
+        let mut occ: Vec<(u64, [u8; DISK_SECTOR])> = self
             .index
             .iter()
             .map(|(&i, k)| {
@@ -1146,6 +1259,15 @@ impl KappaBacking {
                 (i, s)
             })
             .collect();
+        for (b, k) in &self.blocks {
+            for (j, bytes) in self.read_block(k).chunks(DISK_SECTOR).enumerate() {
+                let si = b * SECTORS_PER_BLOCK + j as u64;
+                if si < sectors && bytes.iter().any(|x| *x != 0) {
+                    occ.push((si, bytes.try_into().expect("a sector of a block")));
+                }
+            }
+        }
+        occ.sort_unstable_by_key(|(i, _)| *i);
         (sectors, occ)
     }
 }
@@ -5723,6 +5845,75 @@ fn j_imm(inst: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk named per 4 KiB block resumes as the same disk: reads come from
+    /// the named blocks, a write into a block keeps its other sectors, and the
+    /// disk's names do not depend on which blocks a write has split.
+    #[test]
+    fn a_disk_named_per_block_reads_writes_and_names_as_its_sectors() {
+        // 21 sectors (the last block short); block 1 all zero; block 2 holds sectors 17 and 20.
+        let mut image = vec![0u8; 21 * DISK_SECTOR];
+        for (i, b) in image.iter_mut().enumerate() {
+            let s = i / DISK_SECTOR;
+            if s < 8 || s == 17 || s == 20 {
+                *b = ((i * 7 + s) % 253) as u8 | 1;
+            }
+        }
+        let disk = KappaBacking::from_image(&image);
+        let store = MemKappaStore::new();
+        let mut names = Vec::new();
+        disk.names_into(&store, &mut names).expect("names");
+        // Two occupied blocks, 0 and 2: 16 bytes of counts, then 33 a block.
+        assert_eq!(names.len(), 16 + 2 * 33);
+        assert_eq!(
+            store.approximate_count(),
+            2,
+            "the store holds blocks, not sectors"
+        );
+
+        let named = || {
+            let mut r = SnapshotReader::new(&names);
+            let copy = MemKappaStore::new();
+            for k in store.iterate() {
+                copy.put("blake3", store.get(&k).unwrap().unwrap().as_ref())
+                    .unwrap();
+            }
+            KappaBacking::from_names(Box::new(copy), &mut r).expect("from names")
+        };
+        let mut lazy = named();
+        assert!(lazy.index.is_empty() && lazy.blocks.len() == 2);
+        assert_eq!(lazy.to_image(), image, "the named disk reads as the disk");
+        let mut again = Vec::new();
+        lazy.names_into(&MemKappaStore::new(), &mut again)
+            .expect("names");
+        assert_eq!(again, names, "an unsplit disk names itself as it was named");
+
+        // A write of two bytes across sectors 16 and 17: block 2 splits, the rest stay named.
+        lazy.write_from(17 * DISK_SECTOR as u64 - 1, &[0xAA, 0xBB]);
+        image[17 * DISK_SECTOR - 1] = 0xAA;
+        image[17 * DISK_SECTOR] = 0xBB;
+        assert_eq!(lazy.blocks.len(), 1);
+        assert_eq!(lazy.to_image(), image);
+        let mut buf = vec![0u8; 3 * DISK_SECTOR];
+        lazy.read_into(15 * DISK_SECTOR as u64, &mut buf);
+        assert_eq!(buf, image[15 * DISK_SECTOR..18 * DISK_SECTOR]);
+
+        // Its names are those of the same content written whole.
+        let mut split = Vec::new();
+        lazy.names_into(&MemKappaStore::new(), &mut split)
+            .expect("names");
+        let mut whole = Vec::new();
+        KappaBacking::from_image(&image)
+            .names_into(&MemKappaStore::new(), &mut whole)
+            .expect("names");
+        assert_eq!(split, whole);
+
+        // A block past the disk's end is refused.
+        let mut bad = names.clone();
+        bad[16] = 9;
+        let mut r = SnapshotReader::new(&bad);
+        assert!(KappaBacking::from_names(Box::new(MemKappaStore::new()), &mut r).is_err());
+    }
 
     /// The κ-disk backing (`CC-7` over the substrate store) round-trips byte
     /// ranges faithfully, keeps all-zero sectors sparse, and dedups identical

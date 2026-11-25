@@ -6225,6 +6225,9 @@ const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
 const SNAPSHOT_VERSION: u32 = 2;
 /// The first bytes of a manifest: a snapshot whose RAM and disk are names.
 const MANIFEST_MAGIC: &[u8; 4] = b"HX6M";
+/// The manifest's own version: 3 names the disk per 4 KiB block and writes
+/// each index as its gap from the one before.
+const MANIFEST_VERSION: u32 = 3;
 /// RAM is written a page at a time, and a page of zeros is not written.
 const SNAPSHOT_PAGE: usize = 4096;
 /// The `PCID` generation table has one entry per 12-bit PCID.
@@ -6723,7 +6726,7 @@ impl Cpu {
         let mut out = Vec::new();
         let o = &mut out;
         o.extend_from_slice(MANIFEST_MAGIC);
-        put32(o, SNAPSHOT_VERSION);
+        put32(o, MANIFEST_VERSION);
         self.state_into(o);
         match &sys.virtio {
             None => put8(o, 0),
@@ -6746,13 +6749,15 @@ impl Cpu {
             .filter(|p| p.iter().any(|b| *b != 0))
             .count();
         put64(o, live as u64);
+        let mut next = 0u64;
         for (i, page) in self.ram.chunks(SNAPSHOT_PAGE).enumerate() {
             if page.iter().any(|b| *b != 0) {
                 let k = store.put("blake3", page)?;
                 let digest = hologram_space::piece::blake3_digest(&k)
                     .map_err(|_| StoreError::UnknownAxis)?;
-                put64(o, i as u64);
+                super::put_leb(o, i as u64 - next);
                 o.extend_from_slice(&digest);
+                next = i as u64 + 1;
             }
         }
         Ok(out)
@@ -6787,7 +6792,7 @@ impl Cpu {
         let mut names = BTreeMap::new();
         use super::SnapshotError::{Malformed, Truncated};
         let mut r = super::SnapshotReader::new(manifest);
-        if r.bytes(4)? != MANIFEST_MAGIC || r.u32()? != SNAPSHOT_VERSION {
+        if r.bytes(4)? != MANIFEST_MAGIC || r.u32()? != MANIFEST_VERSION {
             return Err(Malformed.into());
         }
         let flag = |v: u8| match v {
@@ -6819,7 +6824,7 @@ impl Cpu {
         let len = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
         let live = r.u64()?;
         let pages_total = len.div_ceil(SNAPSHOT_PAGE) as u64;
-        if live > pages_total || live > (r.rest().len() / 40) as u64 {
+        if live > pages_total || live > (r.rest().len() / 33) as u64 {
             return Err(Truncated.into());
         }
         let mut ram = Vec::new();
@@ -6827,8 +6832,8 @@ impl Cpu {
         ram.resize(len, 0u8);
         let mut next = 0u64;
         for _ in 0..live {
-            let i = r.u64()?;
-            if i < next || i >= pages_total {
+            let i = next.checked_add(r.leb()?).ok_or(Malformed)?;
+            if i >= pages_total {
                 return Err(Malformed.into());
             }
             next = i + 1;

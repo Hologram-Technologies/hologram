@@ -163,19 +163,30 @@ impl Cpu {
     #[must_use]
     pub fn absent_page_names(&self) -> Vec<(u64, [u8; 32])> {
         self.pager.as_ref().map_or_else(Vec::new, |p| {
-            p.names.iter().filter(|(i, _)| p.is_absent(**i)).map(|(i, d)| (*i, *d)).collect()
+            p.names
+                .iter()
+                .filter(|(i, _)| p.is_absent(**i))
+                .map(|(i, d)| (*i, *d))
+                .collect()
         })
     }
 
-    /// The names of the disk's occupied sectors, `(sector, BLAKE3 digest)` in
-    /// sector order: what a disk resumed by name reads when the guest does.
+    /// The names of the disk's named 4 KiB blocks not yet split by a write,
+    /// `(block, BLAKE3 digest)` in block order: what a disk resumed by name
+    /// reads when the guest does.
     #[must_use]
-    pub fn disk_sector_names(&self) -> Vec<(u64, [u8; 32])> {
-        let Some(dev) = self.sys.as_ref().and_then(|s| s.virtio.as_ref()) else { return Vec::new() };
+    pub fn disk_block_names(&self) -> Vec<(u64, [u8; 32])> {
+        let Some(dev) = self.sys.as_ref().and_then(|s| s.virtio.as_ref()) else {
+            return Vec::new();
+        };
         dev.disk
-            .index
+            .blocks
             .iter()
-            .filter_map(|(i, k)| hologram_space::piece::blake3_digest(k).ok().map(|d| (*i, d)))
+            .filter_map(|(i, k)| {
+                hologram_space::piece::blake3_digest(k)
+                    .ok()
+                    .map(|d| (*i, d))
+            })
             .collect()
     }
 
