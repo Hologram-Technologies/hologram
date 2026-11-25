@@ -13,6 +13,8 @@ repository.workspace = true
 [dependencies]
 hologram-space = { workspace = true }
 libm = { workspace = true }
+# The x87 unit's 80-bit extended arithmetic, exactly rounded (LLVM's APFloat, ported to Rust).
+rustc_apfloat = "=0.2.3"
 spin = { workspace = true }
 # `codemodule` heap (feature-gated): the no_std wasm container's global allocator. Optional so it is
 # absent from every non-codemodule build.

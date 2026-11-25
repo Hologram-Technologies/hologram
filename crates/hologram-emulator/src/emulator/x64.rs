@@ -630,6 +630,9 @@ pub struct MmuStats {
     pub tlb_fills: u64,
 }
 
+#[path = "x64_fpu.rs"]
+mod fpu;
+
 /// The x86-64 long-mode integer core.
 pub struct Cpu {
     /// The 16 general-purpose registers (`rax`,`rcx`,`rdx`,`rbx`,`rsp`,`rbp`,
@@ -672,6 +675,8 @@ pub struct Cpu {
     /// …) are SSE2, and `movd`/`movq`/`movdqa` appear from process startup. The
     /// integer + data-movement SSE/SSE2 instructions operate on these (`sse_0f`).
     xmm: [u128; 16],
+    /// The x87 floating-point unit (`x64_fpu.rs`).
+    fpu: fpu::Fpu,
     /// The six segment registers (`ES,CS,SS,DS,FS,GS` — indexed by [`SegId`]).
     /// In long mode the bases are 0 except `FS`/`GS`; `CS.long` selects 64-bit.
     seg: [Seg; 6],
@@ -826,6 +831,7 @@ impl Cpu {
             mmu_stats: MmuStats::default(),
             dr: [0; 8],
             xmm: [0; 16],
+            fpu: fpu::Fpu::default(),
             cr0: 0,
             cr2: 0,
             cr3: 0,
@@ -3672,32 +3678,8 @@ impl Cpu {
                 self.deliver_interrupt(vec, 0, false);
             }
             0x9b => {} // FWAIT/WAIT — no pending unmasked FP exception to service.
-            0xd8..=0xdf => {
-                // x87 FPU escape opcodes. The integer boot path only *initialises*
-                // the FPU (`fpu__init_cpu_generic`: `FNINIT`) and probes the control
-                // word; it never depends on an x87 *computation*. With `CR0.TS/EM`
-                // clear the FPU is "present and usable", so these execute as no-ops
-                // here — but their operands must still be consumed so decoding stays
-                // aligned. A register-form escape (`DB E3` = FNINIT, `DF E0` =
-                // FNSTSW AX, …) is `op,modrm`; a memory form carries a full ModRM.
-                let modrm = self.fetch_u8();
-                if modrm < 0xc0 {
-                    // Memory operand: re-decode it (consume SIB/disp). The byte was
-                    // already fetched, so step rip back over it first.
-                    self.rip = self.rip.wrapping_sub(1);
-                    let (_r, rm) = self.modrm(rex);
-                    // FNSTCW/FNSTSW store a benign control/status word so the
-                    // kernel's read-back probe sees a sane FPU (`0x037f` default CW,
-                    // `0` status); other memory forms are ignored.
-                    match (op, (modrm >> 3) & 7) {
-                        (0xd9, 7) => self.store_rm(rm, 2, 0x037f),        // FNSTCW
-                        (0xdd, 7) | (0xdf, 7) => self.store_rm(rm, 2, 0), // FNSTSW
-                        _ => {}
-                    }
-                }
-                // Register-form escapes (modrm >= 0xc0) are pure FPU-internal ops;
-                // the second byte is already consumed — nothing more to do.
-            }
+            // x87: the floating-point unit (x64_fpu.rs).
+            0xd8..=0xdf => self.x87(op, rex),
             _ => return Err(Halt::Undefined(start)),
         }
         // A page fault latched while executing this instruction: discard its
@@ -3777,6 +3759,41 @@ impl Cpu {
     #[must_use]
     pub fn boot_linux(ram_bytes: usize, kernel: &[u8], cmdline: &str) -> Self {
         Self::boot_linux_inner(ram_bytes, kernel, cmdline, None)
+    }
+
+    /// Boot like [`Cpu::boot_linux_disk`] (or with no disk), and hand the kernel
+    /// an **initramfs**: `initrd` is placed at the top of low RAM, page-aligned,
+    /// and named in `boot_params` (`ramdisk_image` / `ramdisk_size`), as a boot
+    /// loader does. This is how a distribution's own kernel boots: Alpine's
+    /// `vmlinuz-virt` carries its disk and network drivers as modules in its
+    /// initramfs, and its `/init` finds the root and switches to it.
+    #[must_use]
+    pub fn boot_linux_initrd(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        rootfs: Option<Vec<u8>>,
+        cmdline: &str,
+    ) -> Self {
+        let mut cpu = Self::boot_linux_inner(
+            ram_bytes,
+            kernel,
+            cmdline,
+            rootfs.map(super::VirtioBlk::new),
+        );
+        // The top of the RAM below the device window, less a page of slack.
+        let low_end = (ram_bytes as u64).min(VIRTIO_BLK_BASE) - 0x1000;
+        let at = (low_end - initrd.len() as u64) & !0xfff;
+        assert!(
+            at >= 0x0400_0000,
+            "an initramfs of {} bytes does not fit above the kernel in {ram_bytes} bytes of RAM",
+            initrd.len()
+        );
+        cpu.ram[at as usize..at as usize + initrd.len()].copy_from_slice(initrd);
+        let zp = ZERO_PAGE as usize;
+        cpu.ram[zp + 0x218..zp + 0x21c].copy_from_slice(&(at as u32).to_le_bytes());
+        cpu.ram[zp + 0x21c..zp + 0x220].copy_from_slice(&(initrd.len() as u32).to_le_bytes());
+        cpu
     }
 
     /// Boot like [`Cpu::boot_linux`], additionally attaching a **`virtio-blk`
@@ -5223,11 +5240,8 @@ impl Cpu {
                             // the XMM state is REQUIRED: the kernel FXSAVE/FXRSTORs it
                             // around a context switch, so without it a preempted SSE
                             // task's XMM registers are silently corrupted.
-                            self.wr(addr, 8, 0x0000_0000_0000_037f); // FCW (+FSW/FTW=0)
+                            self.fxsave_x87(addr);
                             self.wr(addr + 24, 8, 0xffff_0000_0000_1f80); // MXCSR|MASK
-                            for i in 4..20u64 {
-                                self.wr(addr + i * 8, 8, 0); // x87 ST/MM region
-                            }
                             for i in 0..16u64 {
                                 let x = self.xmm[i as usize];
                                 self.wr(addr + 160 + i * 16, 8, x as u64);
@@ -5235,7 +5249,8 @@ impl Cpu {
                             }
                         }
                         1 => {
-                            // FXRSTOR — reload the 16 XMM registers the kernel saved.
+                            // FXRSTOR — reload the x87 unit and the 16 XMM registers.
+                            self.fxrstor_x87(addr);
                             for i in 0..16u64 {
                                 let lo = self.rd(addr + 160 + i * 16, 8);
                                 let hi = self.rd(addr + 168 + i * 16, 8);
@@ -6155,7 +6170,8 @@ enum StringOp {
 
 /// The first bytes of an x86-64 snapshot, and the version of its layout.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
-const SNAPSHOT_VERSION: u32 = 1;
+/// 2: the x87 unit's state follows the XMM registers.
+const SNAPSHOT_VERSION: u32 = 2;
 /// The first bytes of a manifest: a snapshot whose RAM and disk are names.
 const MANIFEST_MAGIC: &[u8; 4] = b"HX6M";
 /// RAM is written a page at a time, and a page of zeros is not written.
@@ -6327,6 +6343,7 @@ impl Cpu {
         for v in self.xmm {
             o.extend_from_slice(&v.to_le_bytes());
         }
+        self.fpu.snapshot_into(o);
         for s in &self.seg {
             put16(o, s.selector);
             put64(o, s.base);
@@ -6485,6 +6502,7 @@ impl Cpu {
         for v in &mut cpu.xmm {
             *v = u128::from_le_bytes(r.bytes(16)?.try_into().map_err(|_| Truncated)?);
         }
+        cpu.fpu = fpu::Fpu::restore(r)?;
         for s in &mut cpu.seg {
             s.selector = r.u16()?;
             s.base = r.u64()?;
@@ -7199,7 +7217,7 @@ mod tests {
             Some(crate::emulator::SnapshotError::Malformed)
         );
         let mut newer = good.clone();
-        newer[4] = 2;
+        newer[4] = SNAPSHOT_VERSION as u8 + 1;
         assert!(Cpu::restore(&newer).is_err());
         // Bytes after the last page.
         let mut longer = good.clone();
