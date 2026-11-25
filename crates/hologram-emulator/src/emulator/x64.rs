@@ -6378,6 +6378,12 @@ const K_RET: u8 = 17;
 const K_PUSH: u8 = 18;
 const K_POP: u8 = 19;
 const K_NOP: u8 = 20;
+/// `INC` / `DEC` r/m (`FF /0`, `/1`); `sub` is 0 or 1.
+const K_INCDEC: u8 = 21;
+/// `CALL` / `JMP` / `PUSH` r/m64 (`FF /2`, `/4`, `/6`).
+const K_CALL_RM: u8 = 22;
+const K_JMP_RM: u8 = 23;
+const K_PUSH_RM: u8 = 24;
 
 /// The operand is a register.
 const M_REG: u8 = 0;
@@ -6797,6 +6803,39 @@ impl Fast {
                     .wrapping_add(v as i8 as i64 as u64);
                 kind = K_JMP;
             }
+            0xff => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                // As `step`: CALL, JMP and PUSH take 64 bits whatever the prefixes.
+                match f.reg & 7 {
+                    0 | 1 => {
+                        f.sub = f.reg & 7;
+                        f.size = size;
+                        f.dst = if f.mode == M_REG {
+                            backing(f, f.rm, size)
+                        } else {
+                            0
+                        };
+                        kind = K_INCDEC;
+                    }
+                    2 => {
+                        f.size = 8;
+                        f.dst = RSP as u8;
+                        kind = K_CALL_RM;
+                    }
+                    4 => {
+                        f.size = 8;
+                        kind = K_JMP_RM;
+                    }
+                    6 => {
+                        f.size = 8;
+                        f.dst = RSP as u8;
+                        kind = K_PUSH_RM;
+                    }
+                    _ => return,
+                }
+            }
             0x0f => {
                 let Some(&op2) = b.get(i) else { return };
                 i += 1;
@@ -7056,6 +7095,29 @@ impl Cpu {
             K_POP => {
                 let v = self.pop();
                 self.r[reg] = v;
+            }
+            K_INCDEC => {
+                let a = self.load_rm(rm, size);
+                let sub = e.sub == 1;
+                let r = if sub {
+                    a.wrapping_sub(1)
+                } else {
+                    a.wrapping_add(1)
+                };
+                let cf = self.rflags & flag::CF;
+                self.flags_arith(a, 1, r, size, sub);
+                self.rflags = (self.rflags & !flag::CF) | cf;
+                self.store_rm(rm, size, r);
+            }
+            K_CALL_RM => {
+                let t = self.load_rm(rm, 8);
+                self.push(next);
+                self.rip = t;
+            }
+            K_JMP_RM => self.rip = self.load_rm(rm, 8),
+            K_PUSH_RM => {
+                let v = self.load_rm(rm, 8);
+                self.push(v);
             }
             _ => {}
         }
@@ -7557,6 +7619,50 @@ mod tests {
     /// The same program, by the fast path and by `step`, leaves the same
     /// registers and flags: here over every kind of instruction the fast path
     /// takes, with byte, word and high-byte registers and each addressing form.
+    #[test]
+    fn the_fast_path_runs_the_ff_group_as_step_does() {
+        let mut code = vec![0x90u8; 0x60];
+        let mut put = |at: usize, bytes: &[u8]| code[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0x00, &[0x48, 0xc7, 0xc4, 0x00, 0x10, 0, 0]); // mov rsp, 0x1000
+        put(0x07, &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0]); // mov rbx, 0x800
+        put(0x0e, &[0x48, 0xc7, 0x03, 0x40, 0, 0, 0]); // mov qword [rbx], 0x40
+        put(0x15, &[0xff, 0x43, 0x08]); // inc dword [rbx+8]
+        put(0x18, &[0x48, 0xff, 0xc9]); // dec rcx
+        put(0x1b, &[0x66, 0xff, 0xc0]); // inc ax
+        put(0x1e, &[0xff, 0x33]); // push qword [rbx]
+        put(0x20, &[0x5a]); // pop rdx
+        put(0x21, &[0xb8, 0x50, 0, 0, 0]); // mov eax, 0x50
+        put(0x26, &[0xff, 0xd0]); // call rax
+        put(0x28, &[0xff, 0x23]); // jmp qword [rbx]
+        put(0x2a, &[0xf4]); // hlt (not reached)
+        put(0x40, &[0xff, 0x4b, 0x08]); // dec dword [rbx+8]
+        put(0x43, &[0x41, 0xff, 0xc0]); // inc r8d
+        put(0x46, &[0xff, 0x74, 0x24, 0xf8]); // push qword [rsp-8]
+        put(0x4a, &[0xf4]); // hlt
+        put(0x50, &[0x48, 0xff, 0xc6]); // inc rsi
+        put(0x53, &[0xc3]); // ret
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            cpu.r[1] = 0x8000_0000;
+            cpu.r[8] = 0xffff_ffff;
+            assert_eq!(cpu.run(1000), Halt::Halted, "fast path {fast}");
+            let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+            (
+                regs,
+                cpu.rflags(),
+                cpu.insns(),
+                cpu.ram[0x800..0x810].to_vec(),
+                cpu.ram[0xfe0..0x1000].to_vec(),
+            )
+        };
+        let fast = run(true);
+        assert_eq!(fast, run(false));
+        assert_eq!(fast.0[6], 1, "the indirect call ran");
+        assert_eq!(fast.0[2], 0x40, "PUSH [rbx] pushed the target");
+    }
+
     #[test]
     fn the_fast_path_leaves_what_step_leaves() {
         let code = [

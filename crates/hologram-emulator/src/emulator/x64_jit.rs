@@ -555,6 +555,11 @@ impl Code {
     }
 }
 
+/// Whether an instruction ends a piece: a branch, direct or not.
+fn ends_piece(kind: u8) -> bool {
+    matches!(kind, K_JCC | K_JMP | K_CALL | K_RET | K_CALL_RM | K_JMP_RM)
+}
+
 /// Whether the instruction is one a block can hold.
 fn covers(e: &Fast) -> bool {
     // AH, CH, DH or BH: a byte register 4..8 without REX.
@@ -575,6 +580,7 @@ fn covers(e: &Fast) -> bool {
         K_LEA => e.mode != M_REG,
         K_MOVZX | K_MOVSX => !high_rm(e.sub),
         K_MOVSXD => true,
+        K_INCDEC | K_PUSH_RM | K_CALL_RM | K_JMP_RM => true,
         _ => false,
     }
 }
@@ -707,6 +713,82 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 return true;
             }
         }
+        K_INCDEC => {
+            c.load_rm(e, size, at);
+            c.set(L_A);
+            c.get(L_A);
+            c.const64(1);
+            if e.sub == 1 {
+                c.sub();
+            } else {
+                c.add();
+            }
+            c.mask(size);
+            c.set(L_R);
+            c.store_rm(e, size, L_R, at);
+            // The flags of an ADD or SUB of 1, but CF as it was: work out the
+            // pending flags first, keep CF, then these.
+            c.flags(at.pending);
+            c.get(L_A);
+            c.set(L_FA);
+            c.const64(1);
+            c.set(L_FB);
+            c.get(L_R);
+            c.set(L_FR);
+            c.get(L_STATE);
+            c.load64(STATE_RFLAGS);
+            c.const64(flag::CF);
+            c.and();
+            c.set(L_ADDR);
+            c.flags(if e.sub == 1 {
+                Pending::Sub(size)
+            } else {
+                Pending::Add(size)
+            });
+            c.get(L_STATE);
+            c.get(L_STATE);
+            c.load64(STATE_RFLAGS);
+            c.const64(!flag::CF);
+            c.and();
+            c.get(L_ADDR);
+            c.or();
+            c.store64(STATE_RFLAGS);
+            here.pending = Pending::None;
+        }
+        K_PUSH_RM => {
+            c.load_rm(e, 8, at);
+            c.set(L_R);
+            c.reg(RSP as u8, 8);
+            c.const64(8);
+            c.sub();
+            c.set(L_ADDR);
+            c.write(8, L_R, at);
+            c.set_reg(RSP as u8, 8, L_ADDR);
+        }
+        K_JMP_RM => {
+            c.load_rm(e, 8, at);
+            c.set(L_R);
+            c.get(L_STATE);
+            c.get(L_R);
+            c.store64(STATE_RIP);
+            return true;
+        }
+        K_CALL_RM => {
+            c.load_rm(e, 8, at);
+            c.set(L_B);
+            c.const64(next);
+            c.set(L_R);
+            c.reg(RSP as u8, 8);
+            c.const64(8);
+            c.sub();
+            c.set(L_ADDR);
+            c.write(8, L_R, at);
+            c.set_reg(RSP as u8, 8, L_ADDR);
+            c.get(L_STATE);
+            c.get(L_B);
+            c.store64(STATE_RIP);
+            return true;
+        }
         K_CALL => {
             c.const64(next);
             c.set(L_R);
@@ -766,7 +848,7 @@ impl Piece {
             }
             span += e.len as usize;
             recs.push(*e);
-            if matches!(e.kind, K_JCC | K_JMP | K_CALL | K_RET) {
+            if ends_piece(e.kind) {
                 break;
             }
         }
@@ -775,7 +857,7 @@ impl Piece {
         let next = match last.kind {
             K_JCC => vec![last.target, after],
             K_JMP => vec![last.target],
-            K_CALL | K_RET => Vec::new(),
+            K_CALL | K_RET | K_CALL_RM | K_JMP_RM => Vec::new(),
             _ => vec![after],
         };
         Some(Piece { recs, next })
@@ -1253,7 +1335,7 @@ impl Cpu {
                 }
                 off += e.len as usize;
                 records.push(e);
-                if matches!(e.kind, K_JCC | K_JMP | K_CALL | K_RET) {
+                if ends_piece(e.kind) {
                     break;
                 }
             }
@@ -1644,7 +1726,7 @@ mod tests {
         };
         let sized = |op: u8, width: u64| if width == 0 { op & !1 } else { op };
         let imm_len = |width: u64| [1usize, 2, 4, 4][width as usize];
-        match rng.below(16) {
+        match rng.below(18) {
             0 | 1 => {
                 lead(out, reg, rm_ext, width);
                 out.extend([sized(alu << 3 | 1, width), md_rm | (reg & 7) << 3]);
@@ -1730,6 +1812,20 @@ mod tests {
                 out.extend([0x63, md_rm | (reg & 7) << 3]);
                 out.extend(&tail);
             }
+            15 => {
+                // INC or DEC r/m (FF /0, /1), 16 to 64 bits.
+                let width = width.max(1);
+                lead(out, 0, rm_ext, width);
+                out.extend([0xff, md_rm | (rng.below(2) as u8) << 3]);
+                out.extend(&tail);
+            }
+            16 => {
+                // PUSH r/m (FF /6), then POP into a free register.
+                lead(out, 0, rm_ext, 3);
+                out.extend([0xff, md_rm | 6 << 3]);
+                out.extend(&tail);
+                out.extend([0x40 | reg >> 3, 0x58 | (reg & 7)]);
+            }
             _ => {
                 // PUSH one register, POP into a free one.
                 let from = rng.below(16) as u8;
@@ -1772,6 +1868,29 @@ mod tests {
                 2 => {
                     // JMP short over a byte that is never run.
                     code.extend([0xeb, 0x01, 0xf4]);
+                }
+                3 | 4 => {
+                    // LEA a free register with an address, then CALL the
+                    // function through it (FF /2) or JMP (FF /4) past a HLT.
+                    let reg = rng.pick(&FREE);
+                    let call = rng.below(2) == 0;
+                    let jmp_len = 2 + usize::from(reg >= 8);
+                    code.extend([0x48 | (reg >> 3) << 2, 0x8d, 0x05 | (reg & 7) << 3]);
+                    // RIP-relative from the end of the LEA.
+                    let lea_end = code.len() + 4;
+                    let to = if call {
+                        function_at
+                    } else {
+                        lea_end + jmp_len + 1
+                    };
+                    code.extend(((to as i64 - lea_end as i64) as i32).to_le_bytes());
+                    if reg >= 8 {
+                        code.push(0x41);
+                    }
+                    code.extend([0xff, if call { 0xd0 } else { 0xe0 } | (reg & 7)]);
+                    if !call {
+                        code.push(0xf4);
+                    }
                 }
                 _ => instruction(rng, &mut code),
             }
