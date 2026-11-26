@@ -199,15 +199,26 @@ impl Cpu {
             sys.pic.base_slave = 0x70;
             sys.pic.mask = 0;
             sys.pit.enabled = true;
-            sys.pit.reload = 0xffff;
-            sys.pit.counter = 0xffff;
+            sys.pit.reload = 0x10000;
+            sys.pit.counter = 0x10000;
             sys.pit.ch0_periodic = true;
         }
         cpu.sys_mut().pc = Some(Box::new(m.board));
         cpu.pc_boot = drive;
+        // The machine's display is the canonical bochs-display, its frame the
+        // top 8 MiB of RAM, which the BIOS then leaves out of the memory map.
+        let fb_base = (cpu.ram.len() as u64).saturating_sub(FB_SIZE);
+        let with_display = fb_base >= 8 << 20;
+        if with_display {
+            cpu.sys_mut().display = Some(Display::new(fb_base));
+            cpu.write_vbe_rom();
+        }
         // This core has the x87 unit; the BIOS reports it.
         cpu.with_board(|b, _| {
             b.fpu = true;
+            if with_display {
+                b.mem_limit = Some(fb_base as usize);
+            }
             b.update_equipment();
         });
         cpu.pc_power_on();
@@ -385,9 +396,8 @@ impl Cpu {
     /// [`Cpu::take_pending_interrupt`] for a legacy PC.
     pub(super) fn take_pending_legacy(&mut self) -> bool {
         // The keyboard controller hands the next byte over when its buffer is empty.
-        let raise_kbd = self.board_mut().kbc.pump();
-        if raise_kbd {
-            self.sys_mut().pic.raise(1);
+        if let Some(irq) = self.board_mut().kbc.pump() {
+            self.sys_mut().pic.raise(irq);
         }
         if self.rflags & RFLAGS_IF == 0 {
             return false;
@@ -438,8 +448,8 @@ impl Cpu {
             return Err(gp(idx as u16 + 2));
         }
         let a = (idt_base as u32).wrapping_add(idx);
-        let lo = self.l_rd(a, 4)?;
-        let hi = self.l_rd(a.wrapping_add(4), 4)?;
+        let lo = self.sys_rd(a, 4)?;
+        let hi = self.sys_rd(a.wrapping_add(4), 4)?;
         let kind = (hi >> 8) & 0x1f;
         if hi & 0x8000 == 0 {
             return Err(LFault {
@@ -465,8 +475,8 @@ impl Cpu {
         if dpl < old_cpl {
             // Inward: the stack from the TSS for the new privilege level.
             let tss = self.sys().tr_base as u32;
-            let esp = self.l_rd(tss + 4 + 8 * u32::from(dpl), 4)?;
-            let ss = self.l_rd(tss + 8 + 8 * u32::from(dpl), 2)? as u16;
+            let esp = self.sys_rd(tss + 4 + 8 * u32::from(dpl), 4)?;
+            let ss = self.sys_rd(tss + 8 + 8 * u32::from(dpl), 2)? as u16;
             let old_ss = u32::from(self.seg[SS].selector);
             let old_esp = self.r[RSP] as u32;
             self.cpl = dpl;
@@ -538,6 +548,9 @@ impl Cpu {
 
     fn rd8_phys(&mut self, pa: u64) -> u8 {
         if (0xa0000..0xb0000).contains(&pa) {
+            if let Some(a) = self.vbe_window(pa) {
+                return *self.ram.get(a).unwrap_or(&0);
+            }
             if let Some(b) = self.sys_mut().pc.as_deref_mut() {
                 if b.vga.planar_window() {
                     return b.vga.mem_read((pa - 0xa0000) as u32);
@@ -555,6 +568,12 @@ impl Cpu {
 
     fn wr8_phys(&mut self, pa: u64, v: u8) {
         if (0xa0000..0x100000).contains(&pa) {
+            if let Some(a) = self.vbe_window(pa) {
+                if a < self.ram.len() {
+                    self.ram[a] = v;
+                }
+                return;
+            }
             if pa < 0xb0000 {
                 if let Some(b) = self.sys_mut().pc.as_deref_mut() {
                     if b.vga.planar_window() {
@@ -596,6 +615,10 @@ impl Cpu {
             return Ok(v);
         }
         let pa = self.l_phys(lin, false, false)?;
+        if (VIRTIO_BLK_BASE..DEVICES_END).contains(&pa) {
+            // A device's registers: one access of the width asked.
+            return Ok(self.mmio_read(pa, n as usize) as u32);
+        }
         let mut v = 0u32;
         for i in 0..n {
             v |= u32::from(self.rd8_phys(pa + u64::from(i))) << (8 * i);
@@ -624,10 +647,37 @@ impl Cpu {
             return Ok(());
         }
         let pa = self.l_phys(lin, true, false)?;
+        if (VIRTIO_BLK_BASE..DEVICES_END).contains(&pa) {
+            self.mmio_write(pa, n as usize, u64::from(v));
+            return Ok(());
+        }
         for i in 0..n {
             self.wr8_phys(pa + u64::from(i), (v >> (8 * i)) as u8);
         }
         Ok(())
+    }
+
+    /// While a VBE mode is on, `A0000h`-`AFFFFh` is a 64 KiB window onto the
+    /// frame buffer, at the bank the guest chose: the RAM offset it reaches.
+    fn vbe_window(&self, pa: u64) -> Option<usize> {
+        if pa >= 0xb0000 {
+            return None;
+        }
+        let d = self.sys.as_ref()?.display.as_ref()?;
+        if d.regs[4] & 1 == 0 {
+            return None;
+        }
+        Some((d.fb_base + (u64::from(d.regs[5]) << 16) + (pa - 0xa0000)) as usize)
+    }
+
+    /// A read the processor itself makes of a system table (GDT, IDT, TSS):
+    /// always a supervisor access, whatever the current privilege level.
+    fn sys_rd(&mut self, lin: u32, sz: u8) -> R<u32> {
+        let cpl = self.cpl;
+        self.cpl = 0;
+        let r = self.l_rd(lin, sz);
+        self.cpl = cpl;
+        r
     }
 
     #[inline]
@@ -1017,8 +1067,8 @@ impl Cpu {
             return Err(gp(sel & !3));
         }
         let a = (base as u32).wrapping_add(idx);
-        let lo = u64::from(self.l_rd(a, 4)?);
-        let hi = u64::from(self.l_rd(a.wrapping_add(4), 4)?);
+        let lo = u64::from(self.sys_rd(a, 4)?);
+        let hi = u64::from(self.sys_rd(a.wrapping_add(4), 4)?);
         Ok(lo | hi << 32)
     }
 
@@ -1082,6 +1132,15 @@ impl Cpu {
     }
 
     fn l_in(&mut self, port: u16, sz: u8) -> u32 {
+        if (port == 0x1ce || port == 0x1cf) && self.sys().display.is_some() {
+            // The Bochs DISPI index and data ports, onto the display's registers.
+            if port == 0x1ce {
+                return u32::from(self.board().dispi_index);
+            }
+            let i = u64::from(self.board().dispi_index & 0xf);
+            let d = self.sys().display.as_ref().expect("display");
+            return d.read(0x500 + 2 * i, 2) as u32;
+        }
         if sz > 1 && !(0xcf8..=0xcff).contains(&port) {
             let mut v = 0u32;
             for i in 0..u32::from(sz) {
@@ -1132,6 +1191,17 @@ impl Cpu {
     }
 
     fn l_out(&mut self, port: u16, sz: u8, v: u32) {
+        if (port == 0x1ce || port == 0x1cf) && self.sys().display.is_some() {
+            if port == 0x1ce {
+                self.board_mut().dispi_index = v as u16;
+            } else {
+                let i = u64::from(self.board().dispi_index & 0xf);
+                if let Some(d) = self.sys_mut().display.as_mut() {
+                    d.write(0x500 + 2 * i, u64::from(v as u16));
+                }
+            }
+            return;
+        }
         if sz > 1 && !(0xcf8..=0xcff).contains(&port) {
             for i in 0..u32::from(sz) {
                 self.l_out(port.wrapping_add(i as u16), 1, (v >> (8 * i)) & 0xff);
@@ -1193,15 +1263,6 @@ impl Cpu {
             self.port_out_wide(port, sz, u64::from(v));
         } else {
             self.port_out(port, v8);
-        }
-        if port == 0x40 || port == 0x20 || port == 0xa0 {
-            // A count of 0 is 65536 on the 8254; the shared timer counts it as 65535.
-            let sys = self.sys_mut();
-            if port == 0x40 && !sys.pit.write_hi && sys.pit.reload == 0 {
-                sys.pit.reload = 0xffff;
-                sys.pit.counter = 0xffff;
-                sys.pit.enabled = true;
-            }
         }
     }
 
@@ -1932,11 +1993,15 @@ impl Cpu {
         let cs = self.l_pop(osz)? as u16;
         let outward =
             self.cr0 & CR0_PE != 0 && self.fl() & lfl::VM == 0 && (cs & 3) as u8 > self.cpl;
-        self.far_jump(cs, ip)?;
+        // The outer stack is popped from the inner one, before the privilege drops.
         self.adjust_sp(n);
+        let (esp, ss) = if outward {
+            (self.l_pop(osz)?, self.l_pop(osz)? as u16)
+        } else {
+            (0, 0)
+        };
+        self.far_jump(cs, ip)?;
         if outward {
-            let esp = self.l_pop(osz)?;
-            let ss = self.l_pop(osz)? as u16;
             self.l_load_seg(SS, ss)?;
             self.r[RSP] = u64::from(esp);
             self.adjust_sp(n);
@@ -2059,6 +2124,21 @@ impl Cpu {
                 // The host BIOS trap `0F FF nn`, in the ROM in real mode only.
                 if self.cr0 & CR0_PE == 0 && self.seg[CS].selector == 0xf000 {
                     let f = self.l_fetch8()?;
+                    if f == 0x10 && self.sys().display.is_some() {
+                        match self.get8(4) {
+                            0x4f => {
+                                self.vbe_bios()?;
+                                return Ok(());
+                            }
+                            // A VGA mode set turns the high-resolution frame off.
+                            0x00 => {
+                                if let Some(d) = self.sys_mut().display.as_mut() {
+                                    d.regs[4] = 0;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     self.with_board(|b, cpu| b.bios_call(cpu, f));
                     return Ok(());
                 }
@@ -2171,7 +2251,7 @@ impl Cpu {
                 if cnt != 0 {
                     let bits = u32::from(osz) * 8;
                     let r = if op < 0xa8 {
-                        let wide = ((u64::from(dv) << bits) | u64::from(s)) << cnt;
+                        let wide = ((u128::from(dv) << bits) | u128::from(s)) << cnt;
                         self.setf(lfl::CF, (wide >> (2 * bits)) & 1 != 0);
                         (wide >> bits) as u32
                     } else {
@@ -2249,6 +2329,29 @@ impl Cpu {
                 let r = self.l_alu(0, dv, s, sz);
                 self.setr(reg, sz, dv);
                 self.wr_rm(rm, sz, r)?;
+            }
+            0xc7 => {
+                // CMPXCHG8B m64: EDX:EAX against memory; equal stores ECX:EBX.
+                let (reg, rm) = self.l_modrm(d)?;
+                let Lrm::Mem(s, o) = rm else { return Err(UD) };
+                if reg != 1 {
+                    return Err(UD);
+                }
+                let lo = self.srd(s, o, 4)?;
+                let hi = self.srd(s, o.wrapping_add(4), 4)?;
+                if lo == self.r[RAX] as u32 && hi == self.r[RDX] as u32 {
+                    let (b, c) = (self.r[RBX] as u32, self.r[RCX] as u32);
+                    self.swr(s, o, 4, b)?;
+                    self.swr(s, o.wrapping_add(4), 4, c)?;
+                    self.setf(lfl::ZF, true);
+                } else {
+                    // The processor writes the operand back either way.
+                    self.swr(s, o, 4, lo)?;
+                    self.swr(s, o.wrapping_add(4), 4, hi)?;
+                    self.setr(RAX, 4, lo);
+                    self.setr(RDX, 4, hi);
+                    self.setf(lfl::ZF, false);
+                }
             }
             0xc8..=0xcf => {
                 let i = (op & 7) as usize;
@@ -2602,6 +2705,675 @@ impl Cpu {
             if c == 0 {
                 return Ok(());
             }
+        }
+    }
+
+    // ---- VBE on the canonical display ----------------------------------------
+
+    /// The VBE modes offered: number, width, height, bits per pixel.
+    const VBE_MODES: [(u16, u16, u16, u8); 12] = [
+        (0x100, 640, 400, 8),
+        (0x101, 640, 480, 8),
+        (0x103, 800, 600, 8),
+        (0x105, 1024, 768, 8),
+        (0x111, 640, 480, 16),
+        (0x114, 800, 600, 16),
+        (0x117, 1024, 768, 16),
+        (0x112, 640, 480, 32),
+        (0x115, 800, 600, 32),
+        (0x118, 1024, 768, 32),
+        (0x10e, 320, 200, 16),
+        (0x10f, 320, 200, 32),
+    ];
+    /// Where in the BIOS ROM the VBE mode list and OEM string are.
+    const VBE_LIST: u32 = 0xff100;
+    const VBE_OEM: u32 = 0xff180;
+
+    /// Put the VBE mode list and OEM string into the BIOS ROM.
+    fn write_vbe_rom(&mut self) {
+        let mut a = Self::VBE_LIST as usize;
+        for (n, ..) in Self::VBE_MODES {
+            self.ram[a..a + 2].copy_from_slice(&n.to_le_bytes());
+            a += 2;
+        }
+        self.ram[a..a + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+        let oem = b"Hologram canonical VBE\0";
+        let o = Self::VBE_OEM as usize;
+        self.ram[o..o + oem.len()].copy_from_slice(oem);
+    }
+
+    /// `INT 10h AX=4Fxxh`, the VESA BIOS Extensions, answered on the canonical
+    /// display: a mode is its DISPI registers, and the linear frame is RAM.
+    #[allow(clippy::too_many_lines)]
+    fn vbe_bios(&mut self) -> R<()> {
+        // The stub returns with RETF 2: carry the IF and TF of the caller over.
+        let sp = self.r[RSP] as u32 & 0xffff;
+        let stacked = self.srd(SS, (sp + 4) & 0xffff, 2)?;
+        let keep = lfl::IF | lfl::TF;
+        self.rflags = u64::from((self.fl() & !keep) | (stacked & keep));
+        let al = self.get8(0);
+        let fb_base = self.sys().display.as_ref().map_or(0, |d| d.fb_base) as u32;
+        let es_di = self.sbase(ES).wrapping_add(self.r[RDI] as u32 & 0xffff);
+        let ok = |c: &mut Cpu| c.setr(RAX, 2, 0x004f);
+        match al {
+            0x00 => {
+                // Controller information (512 bytes for VBE 2.0 callers).
+                for i in 0..512u32 {
+                    self.l_wr(es_di + i, 1, 0)?;
+                }
+                for (i, b) in b"VESA".iter().enumerate() {
+                    self.l_wr(es_di + i as u32, 1, u32::from(*b))?;
+                }
+                self.l_wr(es_di + 4, 2, 0x0200)?;
+                self.l_wr(es_di + 6, 2, Self::VBE_OEM - 0xf0000)?;
+                self.l_wr(es_di + 8, 2, 0xf000)?;
+                self.l_wr(es_di + 10, 4, 0)?;
+                self.l_wr(es_di + 14, 2, Self::VBE_LIST - 0xf0000)?;
+                self.l_wr(es_di + 16, 2, 0xf000)?;
+                self.l_wr(es_di + 18, 2, (FB_SIZE >> 16) as u32)?;
+                ok(self);
+            }
+            0x01 => {
+                let n = self.r[RCX] as u16 & 0x1ff;
+                let Some(&(_, w, h, bpp)) = Self::VBE_MODES.iter().find(|m| m.0 == n) else {
+                    self.setr(RAX, 2, 0x014f);
+                    return Ok(());
+                };
+                for i in 0..256u32 {
+                    self.l_wr(es_di + i, 1, 0)?;
+                }
+                let pitch = u32::from(w) * u32::from(bpp).div_ceil(8);
+                let pages = (FB_SIZE as u32 / (pitch * u32::from(h)))
+                    .saturating_sub(1)
+                    .min(255);
+                let fields: [(u32, u8, u32); 18] = [
+                    (0x00, 2, 0x9b),
+                    (0x02, 1, 7),
+                    (0x04, 2, 64),
+                    (0x06, 2, 64),
+                    (0x08, 2, 0xa000),
+                    (0x10, 2, pitch),
+                    (0x12, 2, u32::from(w)),
+                    (0x14, 2, u32::from(h)),
+                    (0x16, 1, 8),
+                    (0x17, 1, 16),
+                    (0x18, 1, 1),
+                    (0x19, 1, u32::from(bpp)),
+                    (0x1a, 1, 1),
+                    (0x1b, 1, if bpp == 8 { 4 } else { 6 }),
+                    (0x1d, 1, pages),
+                    (0x1e, 1, 1),
+                    (0x28, 4, fb_base),
+                    (0x32, 2, pitch),
+                ];
+                for (o, sz, v) in fields {
+                    self.l_wr(es_di + o, sz, v)?;
+                }
+                // Direct colour: each mask size and position.
+                let masks: [u8; 8] = match bpp {
+                    16 => [5, 11, 6, 5, 5, 0, 0, 0],
+                    32 => [8, 16, 8, 8, 8, 0, 8, 24],
+                    _ => [0; 8],
+                };
+                for (i, m) in masks.iter().enumerate() {
+                    self.l_wr(es_di + 0x1f + i as u32, 1, u32::from(*m))?;
+                }
+                ok(self);
+            }
+            0x02 => {
+                let bx = self.r[RBX] as u16;
+                let n = bx & 0x1ff;
+                if n < 0x100 {
+                    // A VGA mode through the VBE call.
+                    self.set8(4, 0);
+                    self.set8(0, n as u8);
+                    if let Some(d) = self.sys_mut().display.as_mut() {
+                        d.regs[4] = 0;
+                    }
+                    self.with_board(|b, cpu| b.bios_call(cpu, 0x10));
+                    ok(self);
+                    return Ok(());
+                }
+                let Some(&(_, w, h, bpp)) = Self::VBE_MODES.iter().find(|m| m.0 == n) else {
+                    self.setr(RAX, 2, 0x014f);
+                    return Ok(());
+                };
+                let clear = bx & 0x8000 == 0;
+                if let Some(d) = self.sys_mut().display.as_mut() {
+                    d.regs[1] = w;
+                    d.regs[2] = h;
+                    d.regs[3] = u16::from(bpp);
+                    d.regs[5] = 0;
+                    d.regs[6] = w;
+                    d.regs[7] = h;
+                    d.regs[8] = 0;
+                    d.regs[9] = 0;
+                    d.regs[4] = 0x41 | if clear { 0 } else { 0x80 };
+                }
+                if clear {
+                    let a = fb_base as usize;
+                    self.ram[a..a + FB_SIZE as usize].fill(0);
+                }
+                self.board_mut().vbe_mode = bx;
+                ok(self);
+            }
+            0x03 => {
+                let on = self
+                    .sys()
+                    .display
+                    .as_ref()
+                    .is_some_and(|d| d.regs[4] & 1 != 0);
+                let n = if on {
+                    self.board().vbe_mode
+                } else {
+                    u16::from(self.with_board(|b, _| b.peek(0x449)))
+                };
+                self.setr(RBX, 2, u32::from(n));
+                ok(self);
+            }
+            0x05 => {
+                if self.get8(7) == 0 {
+                    let bank = self.r[RDX] as u16;
+                    if let Some(d) = self.sys_mut().display.as_mut() {
+                        d.regs[5] = bank;
+                    }
+                } else {
+                    let bank = self.sys().display.as_ref().map_or(0, |d| d.regs[5]);
+                    self.setr(RDX, 2, u32::from(bank));
+                }
+                ok(self);
+            }
+            0x06 => {
+                let bl = self.get8(3);
+                let cx = self.r[RCX] as u16;
+                let (bpp, line) = {
+                    let d = self.sys_mut().display.as_mut().expect("display");
+                    if bl == 0 {
+                        d.regs[6] = cx;
+                    }
+                    (d.regs[3], d.regs[6].max(d.regs[1]))
+                };
+                let pitch = u32::from(line) * u32::from(bpp).div_ceil(8);
+                self.setr(RBX, 2, pitch);
+                self.setr(RCX, 2, u32::from(line));
+                self.setr(RDX, 2, FB_SIZE as u32 / pitch.max(1));
+                ok(self);
+            }
+            0x07 => {
+                let bl = self.get8(3);
+                let (cx, dx) = (self.r[RCX] as u16, self.r[RDX] as u16);
+                if bl & 1 == 0 {
+                    if let Some(d) = self.sys_mut().display.as_mut() {
+                        d.regs[8] = cx;
+                        d.regs[9] = dx;
+                    }
+                } else {
+                    let (x, y) = self
+                        .sys()
+                        .display
+                        .as_ref()
+                        .map_or((0, 0), |d| (d.regs[8], d.regs[9]));
+                    self.setr(RCX, 2, u32::from(x));
+                    self.setr(RDX, 2, u32::from(y));
+                }
+                ok(self);
+            }
+            0x08 => {
+                self.set8(7, 6);
+                ok(self);
+            }
+            0x09 => {
+                // Palette entries as blue, green, red, padding; 6 bits each.
+                let n = self.r[RCX] as u32 & 0xffff;
+                let first = self.r[RDX] as u32 & 0xff;
+                for k in 0..n.min(256) {
+                    let e = self.l_rd(es_di + k * 4, 4)?;
+                    let i = ((first + k) & 0xff) as usize;
+                    self.board_mut().vga.dac[i] = [
+                        (e >> 16) as u8 & 0x3f,
+                        (e >> 8) as u8 & 0x3f,
+                        e as u8 & 0x3f,
+                    ];
+                }
+                ok(self);
+            }
+            _ => self.setr(RAX, 2, 0x014f),
+        }
+        Ok(())
+    }
+
+    /// Draw a legacy PC's screen for a host that reads [`Cpu::display_mode`] and
+    /// [`Cpu::framebuffer`]: a 32-bit VBE mode is the frame in RAM already; any
+    /// other mode (text, CGA, EGA, VGA, a VBE mode of fewer bits) is drawn here
+    /// into 32-bit BGRX. Call it before reading a frame; the guest sees no change.
+    pub fn refresh_display(&mut self) {
+        if !self.legacy {
+            return;
+        }
+        let mode = self.sys().display.as_ref().and_then(Display::mode);
+        if let Some((_, _, 32, _, _)) = mode {
+            return;
+        }
+        let (w, h, rgb) = if let Some((w, h, bpp, line, y0)) = mode {
+            let base = self.sys().display.as_ref().map_or(0, |d| d.fb_base) as usize;
+            let bytes = (bpp as usize).div_ceil(8);
+            let pitch = line as usize * bytes;
+            let mut px = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let o = base + (y + y0 as usize) * pitch + x * bytes;
+                    let b = |i: usize| *self.ram.get(o + i).unwrap_or(&0);
+                    let c = match bpp {
+                        8 => self.board().vga.rgb(b(0)),
+                        16 => {
+                            let v = u16::from(b(0)) | u16::from(b(1)) << 8;
+                            let (r, g, bl) = ((v >> 11) & 31, (v >> 5) & 63, v & 31);
+                            [
+                                (r << 3 | r >> 2) as u8,
+                                (g << 2 | g >> 4) as u8,
+                                (bl << 3 | bl >> 2) as u8,
+                            ]
+                        }
+                        15 => {
+                            let v = u16::from(b(0)) | u16::from(b(1)) << 8;
+                            let (r, g, bl) = ((v >> 10) & 31, (v >> 5) & 31, v & 31);
+                            [
+                                (r << 3 | r >> 2) as u8,
+                                (g << 3 | g >> 2) as u8,
+                                (bl << 3 | bl >> 2) as u8,
+                            ]
+                        }
+                        _ => [b(2), b(1), b(0)],
+                    };
+                    px.extend_from_slice(&c);
+                }
+            }
+            (w, h, px)
+        } else {
+            self.with_board(|b, _| b.framebuffer())
+        };
+        let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
+        for p in rgb.chunks_exact(3) {
+            out.extend_from_slice(&[p[2], p[1], p[0], 0]);
+        }
+        self.board_mut().scanout = (w, h, out);
+    }
+
+    /// [`Cpu::display_mode`] for a legacy PC: the drawn screen, unless a
+    /// 32-bit VBE mode is on.
+    pub(super) fn legacy_display_mode(&self) -> Option<(u32, u32, u32, u32, u32)> {
+        let m = self.sys.as_ref()?.display.as_ref().and_then(Display::mode);
+        if let Some(m @ (_, _, 32, _, _)) = m {
+            return Some(m);
+        }
+        let (w, h, _) = &self.sys.as_ref()?.pc.as_ref()?.scanout;
+        (*w > 0).then_some((*w, *h, 32, *w, 0))
+    }
+
+    /// [`Cpu::framebuffer`] for a legacy PC: the drawn screen, unless a 32-bit
+    /// VBE mode is on (then the frame in RAM).
+    pub(super) fn legacy_framebuffer(&self) -> Option<&[u8]> {
+        let d = self.sys.as_ref()?.display.as_ref();
+        if d.and_then(Display::mode).is_some_and(|m| m.2 == 32) {
+            let d = d?;
+            return self
+                .ram
+                .get(d.fb_base as usize..(d.fb_base + FB_SIZE) as usize);
+        }
+        Some(&self.sys.as_ref()?.pc.as_ref()?.scanout.2)
+    }
+
+    // ---- snapshots ---------------------------------------------------------------
+
+    /// The legacy PC's part of a snapshot, after RAM: `HXLG` and its length,
+    /// then the segment limits and sizes, the legacy flags, the interrupt
+    /// controller's in-service levels and the board. A long-mode machine writes
+    /// nothing here.
+    pub(super) fn legacy_into(&self, o: &mut Vec<u8>) {
+        self.legacy_section(o, None)
+            .expect("the byte form names nothing, so cannot fail");
+    }
+
+    /// [`Cpu::legacy_into`] for a manifest: the disks are written as the BLAKE3
+    /// names of their occupied 4 KiB blocks (blocks the guest changed are put in
+    /// `store`), each with its drive and length, as the virtio disk is named.
+    /// The disks must have been named with [`Cpu::pc_name_disks`].
+    pub(super) fn legacy_names_into(
+        &self,
+        store: &dyn hologram_space::KappaStore,
+        o: &mut Vec<u8>,
+    ) -> Result<(), hologram_space::StoreError> {
+        self.legacy_section(o, Some(store))
+    }
+
+    fn legacy_section(
+        &self,
+        o: &mut Vec<u8>,
+        store: Option<&dyn hologram_space::KappaStore>,
+    ) -> Result<(), hologram_space::StoreError> {
+        use hologram_space::StoreError;
+        if !self.legacy {
+            return Ok(());
+        }
+        let mut w = pc::snapshot::W::default();
+        for s in self.lseg {
+            w.u32(s.limit);
+            w.b(s.big);
+        }
+        w.b(self.a20);
+        w.b(self.halted_legacy);
+        w.opt16(self.lpit.0);
+        w.b(self.lpit.1);
+        w.u16(self.l_tr);
+        w.u8(self.pc_boot as u8);
+        let sys = self.sys();
+        w.u16(sys.pic.in_service);
+        w.u8(sys.pic.read_isr);
+        let board = sys.pc.as_deref().expect("a PC board");
+        pc::snapshot::board_state_into(board, &mut w, store.is_none());
+        if let Some(store) = store {
+            for (tag, disk) in [(0u8, &board.fda), (1, &board.hda), (2, &board.cd)] {
+                let Some(d) = disk else { continue };
+                let mut names = d
+                    .block_names()
+                    .ok_or(StoreError::BackendFailure(
+                        "a legacy disk is not named: call Cpu::pc_name_disks first",
+                    ))?
+                    .clone();
+                for &i in d.dirty.keys() {
+                    let b = d.block_bytes(i).expect("a changed block is held");
+                    if b.iter().all(|&x| x == 0) {
+                        names.remove(&i);
+                    } else {
+                        let k = store.put("blake3", b)?;
+                        let digest = hologram_space::piece::blake3_digest(&k)
+                            .map_err(|_| StoreError::UnknownAxis)?;
+                        names.insert(i, digest);
+                    }
+                }
+                w.u8(tag);
+                w.u64(d.len);
+                w.u64(names.len() as u64);
+                let mut next = 0u64;
+                for (i, digest) in &names {
+                    let mut gap = i - next;
+                    loop {
+                        let byte = (gap & 0x7f) as u8;
+                        gap >>= 7;
+                        w.u8(if gap == 0 { byte } else { byte | 0x80 });
+                        if gap == 0 {
+                            break;
+                        }
+                    }
+                    w.0.extend_from_slice(digest);
+                    next = i + 1;
+                }
+            }
+            w.u8(0xff);
+        }
+        o.extend_from_slice(b"HXLG");
+        put_bytes(o, &w.0);
+        Ok(())
+    }
+
+    /// Name a legacy PC's disks: put each occupied 4 KiB block in `store` under
+    /// its BLAKE3 name and keep the names on the disk, so a manifest can name
+    /// the disks as it names RAM. Run once before [`Cpu::suspend_into`]; the
+    /// disks read as before.
+    ///
+    /// # Errors
+    ///
+    /// The store's error, or a block the disk's source could not give.
+    pub fn pc_name_disks(
+        &mut self,
+        store: &dyn hologram_space::KappaStore,
+    ) -> Result<(), hologram_space::StoreError> {
+        use hologram_space::StoreError;
+        let mut board = self.sys_mut().pc.take().expect("a PC board");
+        let mut out = Ok(());
+        for disk in [&mut board.fda, &mut board.hda, &mut board.cd] {
+            let Some(d) = disk.as_mut() else { continue };
+            if d.block_names().is_some() {
+                continue;
+            }
+            let mut names = BTreeMap::new();
+            let mut block = [0u8; pc::BLOCK];
+            for i in 0..d.len.div_ceil(pc::BLOCK as u64) {
+                if !d.current_block(i, &mut block) {
+                    out = Err(StoreError::BackendFailure(
+                        "a legacy disk block could not be read",
+                    ));
+                    break;
+                }
+                if block.iter().any(|&x| x != 0) {
+                    match store.put("blake3", &block).and_then(|k| {
+                        hologram_space::piece::blake3_digest(&k)
+                            .map_err(|_| StoreError::UnknownAxis)
+                    }) {
+                        Ok(digest) => {
+                            names.insert(i, digest);
+                        }
+                        Err(e) => {
+                            out = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if out.is_err() {
+                break;
+            }
+            // The names now cover what the guest wrote: nothing is left over.
+            d.dirty.clear();
+            let inner = d.take_source();
+            d.set_source(Box::new(pc::disk::Named { inner, names }));
+        }
+        self.sys_mut().pc = Some(board);
+        out
+    }
+
+    /// The dual of [`Cpu::legacy_into`]: nothing to read for a long-mode machine.
+    /// The disks' media are not in a snapshot: [`Cpu::pc_attach`] puts them back.
+    pub(super) fn legacy_from(
+        &mut self,
+        sys: &mut Sys,
+        r: &mut crate::emulator::SnapshotReader,
+        store: Option<Box<dyn hologram_space::KappaStore>>,
+    ) -> Result<(), crate::emulator::SnapshotError> {
+        use crate::emulator::SnapshotError::Malformed;
+        if r.rest().is_empty() {
+            return Ok(());
+        }
+        if r.bytes(4)? != b"HXLG" {
+            return Err(Malformed);
+        }
+        let n = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
+        let body = r.bytes(n)?;
+        let mut rd = pc::snapshot::Rd { b: body, at: 0 };
+        let read = || -> Option<()> {
+            for s in self.lseg.iter_mut() {
+                *s = LSeg {
+                    limit: rd.u32()?,
+                    big: rd.b()?,
+                };
+            }
+            self.a20 = rd.b()?;
+            self.halted_legacy = rd.b()?;
+            self.lpit = (rd.opt16()?, rd.b()?);
+            self.l_tr = rd.u16()?;
+            self.pc_boot = match rd.u8()? {
+                0 => BootDrive::Floppy,
+                1 => BootDrive::Hard,
+                2 => BootDrive::Cdrom,
+                _ => return None,
+            };
+            sys.pic.in_service = rd.u16()?;
+            sys.pic.read_isr = rd.u8()?;
+            let mut board = Board::bare();
+            pc::snapshot::board_state_from(&mut board, &mut rd)?;
+            if let Some(store) = store {
+                // The named form: each disk over the store, by its blocks' names.
+                let shared: alloc::rc::Rc<dyn hologram_space::KappaStore> =
+                    alloc::rc::Rc::from(store);
+                loop {
+                    let tag = rd.u8()?;
+                    if tag == 0xff {
+                        break;
+                    }
+                    let drive = match tag {
+                        0 => BootDrive::Floppy,
+                        1 => BootDrive::Hard,
+                        2 => BootDrive::Cdrom,
+                        _ => return None,
+                    };
+                    let len = rd.u64()?;
+                    let n = rd.u64()?;
+                    if n > len.div_ceil(pc::BLOCK as u64) {
+                        return None;
+                    }
+                    let mut names = BTreeMap::new();
+                    let mut next = 0u64;
+                    for _ in 0..n {
+                        let mut gap = 0u64;
+                        let mut shift = 0;
+                        loop {
+                            let b = rd.u8()?;
+                            gap |= u64::from(b & 0x7f) << shift;
+                            shift += 7;
+                            if b & 0x80 == 0 || shift > 63 {
+                                break;
+                            }
+                        }
+                        let i = next.checked_add(gap)?;
+                        names.insert(i, rd.name()?);
+                        next = i + 1;
+                    }
+                    let src = pc::disk::StoreBlocks {
+                        store: shared.clone(),
+                        names,
+                    };
+                    board.attach(drive, len, Box::new(src));
+                }
+            }
+            sys.pc = Some(Box::new(board));
+            (rd.at == body.len()).then_some(())
+        };
+        read().ok_or(Malformed)?;
+        self.legacy = true;
+        Ok(())
+    }
+
+    /// Attach a disk image to a legacy PC, as `drive`: after a resume, its
+    /// media, with the blocks the snapshot changed put back on it.
+    pub fn pc_attach(&mut self, drive: BootDrive, len: u64, src: Box<dyn pc::BlockSource>) {
+        self.with_board(|b, _| {
+            b.attach(drive, len, src);
+            b.update_equipment();
+        });
+    }
+
+    // ---- input from the host ------------------------------------------------------
+
+    /// [`Cpu::input_event`] for a legacy PC: the keyboard (`device` 0) types on
+    /// the 8042 in scan code set 1; the tablet (`device` 1) moves the PS/2
+    /// mouse by the distance between the absolute positions it reports, so the
+    /// guest's pointer follows the host's without drifting. evdev's codes are
+    /// set 1 for the main keys; the rest carry an `E0h` prefix.
+    pub(super) fn legacy_input(&mut self, device: usize, kind: u16, code: u16, value: u32) -> bool {
+        const EV_SYN: u16 = 0;
+        const EV_KEY: u16 = 1;
+        const EV_REL: u16 = 2;
+        const EV_ABS: u16 = 3;
+        if self.sys.as_ref().and_then(|s| s.pc.as_ref()).is_none() {
+            return false;
+        }
+        match (device, kind) {
+            (0, EV_KEY) => {
+                let (e0, sc) = match code {
+                    1..=88 => (false, code as u8),
+                    96 => (true, 0x1c),
+                    97 => (true, 0x1d),
+                    98 => (true, 0x35),
+                    99 => (true, 0x37),
+                    100 => (true, 0x38),
+                    102 => (true, 0x47),
+                    103 => (true, 0x48),
+                    104 => (true, 0x49),
+                    105 => (true, 0x4b),
+                    106 => (true, 0x4d),
+                    107 => (true, 0x4f),
+                    108 => (true, 0x50),
+                    109 => (true, 0x51),
+                    110 => (true, 0x52),
+                    111 => (true, 0x53),
+                    125 => (true, 0x5b),
+                    126 => (true, 0x5c),
+                    127 => (true, 0x5d),
+                    _ => return false,
+                };
+                let up = value == 0;
+                let q = &mut self.board_mut().kbc.queue;
+                if e0 {
+                    q.push_back(0xe0);
+                }
+                q.push_back(if up { sc | 0x80 } else { sc });
+                true
+            }
+            (1, EV_KEY) => {
+                let bit = match code {
+                    0x110 => 1,
+                    0x111 => 2,
+                    0x112 => 4,
+                    _ => return false,
+                };
+                let t = &mut self.tablet;
+                if value != 0 {
+                    t.3 |= bit;
+                } else {
+                    t.3 &= !bit;
+                }
+                true
+            }
+            (1, EV_ABS) => {
+                match code {
+                    0 => self.tablet.1 = (value, self.tablet.1 .1),
+                    1 => self.tablet.1 = (self.tablet.1 .0, value),
+                    _ => return false,
+                }
+                true
+            }
+            (1, EV_REL) => {
+                // A wheel or a relative pointer: passed on as movement.
+                if code < 2 {
+                    let v = value as i32;
+                    let (dx, dy) = if code == 0 { (v, 0) } else { (0, -v) };
+                    let b = self.tablet.3;
+                    self.board_mut().kbc.mouse_move(dx, dy, b);
+                }
+                true
+            }
+            (_, EV_SYN) => {
+                if device == 1 {
+                    // A report ends: send the movement since the last one, in
+                    // screen pixels (the tablet's axes run 0 to TABLET_MAX).
+                    let (w, h) = self.display_mode().map_or((640, 480), |m| (m.0, m.1));
+                    let (x, y) = self.tablet.1;
+                    let (px, py) = (
+                        (u64::from(x) * u64::from(w) / u64::from(TABLET_MAX + 1)) as i32,
+                        (u64::from(y) * u64::from(h) / u64::from(TABLET_MAX + 1)) as i32,
+                    );
+                    let (lx, ly) = self.tablet.0.unwrap_or((px, py));
+                    self.tablet.0 = Some((px, py));
+                    let buttons = self.tablet.3;
+                    let changed = buttons != self.tablet.2;
+                    self.tablet.2 = buttons;
+                    if px != lx || py != ly || changed {
+                        self.board_mut().kbc.mouse_move(px - lx, ly - py, buttons);
+                    }
+                }
+                true
+            }
+            _ => false,
         }
     }
 

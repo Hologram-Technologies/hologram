@@ -345,7 +345,8 @@ impl Pic {
 /// modelled: the reload value and a step-driven down-counter that raises IRQ 0
 /// each time it wraps (the periodic tick the scheduler/clocksource run on).
 struct Pit {
-    reload: u16,
+    /// The count loaded on each period; a 0 written is 65536 (0x10000).
+    reload: u32,
     counter: u32,
     /// The latched low/high write toggle (the PIT is two byte-wide accesses).
     write_hi: bool,
@@ -1213,6 +1214,10 @@ pub struct Cpu {
     l_last_fault: Option<(u8, u16, u32)>,
     /// The drive a legacy PC boots from.
     pc_boot: crate::emulator::pc::BootDrive,
+    /// The host's tablet as a legacy PC's mouse sees it: the last position
+    /// reported (in screen pixels), the position being reported, the buttons
+    /// last sent and the buttons now.
+    tablet: (Option<(i32, i32)>, (u32, u32), u8, u8),
 }
 
 /// A page fault latched by the MMU during an instruction's memory access (`#12`):
@@ -1390,6 +1395,7 @@ impl Cpu {
             l_tr: 0,
             l_last_fault: None,
             pc_boot: crate::emulator::pc::BootDrive::Floppy,
+            tablet: (None, (0, 0), 0, 0),
         }
     }
 
@@ -1900,13 +1906,13 @@ impl Cpu {
         }
         if sys.pit.enabled && sys.pit.reload != 0 {
             if sys.pit.counter == 0 {
-                sys.pit.counter = u32::from(sys.pit.reload);
+                sys.pit.counter = sys.pit.reload;
             }
             sys.pit.counter = sys.pit.counter.saturating_sub(1);
             if sys.pit.counter == 0 {
                 sys.raise_irq(0);
                 if sys.pit.ch0_periodic {
-                    sys.pit.counter = u32::from(sys.pit.reload);
+                    sys.pit.counter = sys.pit.reload;
                 } else {
                     sys.pit.enabled = false;
                 }
@@ -2750,13 +2756,15 @@ impl Cpu {
             }
             0x40 => {
                 if sys.pit.write_hi {
-                    sys.pit.reload = (sys.pit.reload & 0x00ff) | (u16::from(val) << 8);
+                    // A count of 0 is the 8254's largest, 65536.
+                    let r = (sys.pit.reload & 0x00ff) | (u32::from(val) << 8);
+                    sys.pit.reload = if r == 0 { 0x10000 } else { r };
                     sys.pit.enabled = true;
                     // The high byte completes the count — (re)arm the down-counter.
                     // For one-shot this is the new deadline the tick handler set.
-                    sys.pit.counter = u32::from(sys.pit.reload);
+                    sys.pit.counter = sys.pit.reload;
                 } else {
-                    sys.pit.reload = (sys.pit.reload & 0xff00) | u16::from(val);
+                    sys.pit.reload = (sys.pit.reload & 0xff00) | u32::from(val);
                 }
                 sys.pit.write_hi = !sys.pit.write_hi;
             }
@@ -3444,6 +3452,9 @@ impl Cpu {
     /// is off.
     #[must_use]
     pub fn display_mode(&self) -> Option<(u32, u32, u32, u32, u32)> {
+        if self.legacy {
+            return self.legacy_display_mode();
+        }
         self.sys.as_ref()?.display.as_ref()?.mode()
     }
 
@@ -3453,6 +3464,9 @@ impl Cpu {
     /// It reaches the guest at once if the guest has a buffer posted, else when
     /// it posts one. `false` when the machine has no such device.
     pub fn input_event(&mut self, device: usize, kind: u16, code: u16, value: u32) -> bool {
+        if self.legacy {
+            return self.legacy_input(device, kind, code, value);
+        }
         let Some(dev) = self
             .sys_mut()
             .input
@@ -3491,6 +3505,9 @@ impl Cpu {
     /// B, G, R, unused, a line every `pixels a line` of [`Cpu::display_mode`]).
     #[must_use]
     pub fn framebuffer(&self) -> Option<&[u8]> {
+        if self.legacy {
+            return self.legacy_framebuffer();
+        }
         let d = self.sys.as_ref()?.display.as_ref()?;
         self.ram
             .get(d.fb_base as usize..(d.fb_base + FB_SIZE) as usize)
@@ -5166,7 +5183,7 @@ impl Cpu {
         // decrements once per `TICK_DIV` steps in `sys_tick`).
         let pit = (sys.pit.enabled && sys.pit.reload != 0).then(|| {
             u64::from(if sys.pit.counter == 0 {
-                u32::from(sys.pit.reload)
+                sys.pit.reload
             } else {
                 sys.pit.counter
             })
@@ -5204,7 +5221,7 @@ impl Cpu {
             if pt == ticks {
                 sys.raise_irq(0);
                 if sys.pit.ch0_periodic {
-                    sys.pit.counter = u32::from(sys.pit.reload);
+                    sys.pit.counter = sys.pit.reload;
                 } else {
                     sys.pit.counter = 0;
                     sys.pit.enabled = false;
@@ -8189,13 +8206,15 @@ impl Cpu {
 
 /// The first bytes of an x86-64 snapshot, and the version of its layout.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
-/// 2: the x87 unit's state follows the XMM registers.
-const SNAPSHOT_VERSION: u32 = 5;
+/// 2: the x87 unit's state follows the XMM registers. 6: the PIT's reload is
+/// 32 bits (0 written is 65536), and a legacy PC's section may follow RAM.
+const SNAPSHOT_VERSION: u32 = 6;
 /// The first bytes of a manifest: a snapshot whose RAM and disk are names.
 const MANIFEST_MAGIC: &[u8; 4] = b"HX6M";
 /// The manifest's own version: 3 names the disk per 4 KiB block and writes
-/// each index as its gap from the one before; 4 carries the network card; 5 the display; 6 its input.
-const MANIFEST_VERSION: u32 = 6;
+/// each index as its gap from the one before; 4 carries the network card; 5 the display; 6 its input;
+/// 7 the PIT's 32-bit reload, and a legacy PC's section after RAM.
+const MANIFEST_VERSION: u32 = 7;
 /// RAM is written a page at a time, and a page of zeros is not written.
 const SNAPSHOT_PAGE: usize = 4096;
 /// The `PCID` generation table has one entry per 12-bit PCID.
@@ -8296,6 +8315,7 @@ impl Cpu {
                 o.extend_from_slice(page);
             }
         }
+        self.legacy_into(o);
         out
     }
 
@@ -8376,6 +8396,9 @@ impl Cpu {
             }
             ram[at..at + n].copy_from_slice(page);
         }
+        let mut sys = cpu.sys.take().expect("the devices were read");
+        cpu.legacy_from(&mut sys, &mut r, None)?;
+        cpu.sys = Some(sys);
         if !r.rest().is_empty() {
             return Err(Malformed);
         }
@@ -8496,7 +8519,7 @@ impl Cpu {
             put8(o, v);
         }
 
-        put16(o, sys.pit.reload);
+        put32(o, sys.pit.reload);
         put32(o, sys.pit.counter);
         put8(o, u8::from(sys.pit.write_hi));
         put8(o, u8::from(sys.pit.enabled));
@@ -8671,7 +8694,7 @@ impl Cpu {
         sys.pic.init_master = r.u8()?;
         sys.pic.init_slave = r.u8()?;
 
-        sys.pit.reload = r.u16()?;
+        sys.pit.reload = r.u32()?;
         sys.pit.counter = r.u32()?;
         sys.pit.write_hi = flag(r.u8()?)?;
         sys.pit.enabled = flag(r.u8()?)?;
@@ -8791,6 +8814,7 @@ impl Cpu {
                 next = i as u64 + 1;
             }
         }
+        self.legacy_names_into(store, o)?;
         Ok(out)
     }
 
@@ -8906,6 +8930,7 @@ impl Cpu {
             }
             ram[at..at + n].copy_from_slice(page);
         }
+        cpu.legacy_from(&mut sys, &mut r, spare.take())?;
         if !r.rest().is_empty() {
             return Err(Malformed.into());
         }

@@ -16,6 +16,58 @@ pub const BLOCK: usize = 4096;
 pub trait BlockSource {
     /// Fill `out` with block `idx`. False when the block cannot be had.
     fn read_block(&mut self, idx: u64, out: &mut [u8; BLOCK]) -> bool;
+    /// The BLAKE3 digest of each occupied block, when the source is named.
+    fn block_names(&self) -> Option<&BTreeMap<u64, [u8; 32]>> {
+        None
+    }
+}
+
+/// A source with the BLAKE3 names of its occupied blocks beside it: what a
+/// legacy PC's disk becomes once [`Cpu::pc_name_disks`] has named it.
+///
+/// [`Cpu::pc_name_disks`]: crate::emulator::x64::Cpu::pc_name_disks
+pub struct Named {
+    pub inner: Box<dyn BlockSource>,
+    pub names: BTreeMap<u64, [u8; 32]>,
+}
+
+impl BlockSource for Named {
+    fn read_block(&mut self, idx: u64, out: &mut [u8; BLOCK]) -> bool {
+        self.inner.read_block(idx, out)
+    }
+    fn block_names(&self) -> Option<&BTreeMap<u64, [u8; 32]>> {
+        Some(&self.names)
+    }
+}
+
+/// A disk read from a store by the names of its blocks: each block is fetched
+/// when the guest first reaches it, and refused unless it is what its name says.
+pub struct StoreBlocks {
+    pub store: alloc::rc::Rc<dyn hologram_space::KappaStore>,
+    pub names: BTreeMap<u64, [u8; 32]>,
+}
+
+impl BlockSource for StoreBlocks {
+    fn read_block(&mut self, idx: u64, out: &mut [u8; BLOCK]) -> bool {
+        let Some(d) = self.names.get(&idx) else {
+            out.fill(0);
+            return true;
+        };
+        let k = hologram_space::piece::blake3_kappa(d);
+        match self.store.get(&k) {
+            Ok(Some(b))
+                if b.as_ref().len() == BLOCK
+                    && hologram_space::kappa::address_bytes(b.as_ref()) == k =>
+            {
+                out.copy_from_slice(b.as_ref());
+                true
+            }
+            _ => false,
+        }
+    }
+    fn block_names(&self) -> Option<&BTreeMap<u64, [u8; 32]>> {
+        Some(&self.names)
+    }
 }
 
 /// A whole image held in memory.
@@ -208,6 +260,31 @@ impl Disk {
     pub fn apply_block(&mut self, idx: u64, bytes: &[u8; BLOCK]) {
         self.blocks.insert(idx, Box::new(*bytes));
         self.dirty.insert(idx, ());
+    }
+
+    /// Block `idx` as the guest would read it now, without keeping it.
+    pub fn current_block(&mut self, idx: u64, out: &mut [u8; BLOCK]) -> bool {
+        if let Some(b) = self.blocks.get(&idx) {
+            out.copy_from_slice(&b[..]);
+            return true;
+        }
+        self.src.read_block(idx, out)
+    }
+
+    /// The source's block names, if it is named.
+    pub fn block_names(&self) -> Option<&BTreeMap<u64, [u8; 32]>> {
+        self.src.block_names()
+    }
+
+    /// Replace the source (the same bytes, now with names), keeping what the
+    /// guest has read and written.
+    pub fn set_source(&mut self, src: Box<dyn BlockSource>) {
+        self.src = src;
+    }
+
+    /// Take the source out, leaving an empty one.
+    pub fn take_source(&mut self) -> Box<dyn BlockSource> {
+        core::mem::replace(&mut self.src, Box::new(Vec::new()))
     }
 
     /// The blocks fetched so far, by index.

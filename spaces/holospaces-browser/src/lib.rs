@@ -2737,6 +2737,57 @@ impl X64Workspace {
         X64Workspace::routed(cpu)
     }
 
+    /// A legacy PC on this core: `image` booted from `drive` ("fda", "hda" or
+    /// "cdrom"), `ram_mib` MiB of RAM (16 or more gives it a display), the
+    /// clock starting at `epoch` (Unix seconds), and the 8x8 and 8x16 fonts of
+    /// a VGA BIOS when the page has one. The BIOS is the host's; there is
+    /// nothing else to fetch.
+    #[wasm_bindgen(js_name = bootPc)]
+    pub fn boot_pc(
+        image: Vec<u8>,
+        drive: &str,
+        ram_mib: u32,
+        epoch: f64,
+        font8: Option<Vec<u8>>,
+        font16: Option<Vec<u8>>,
+    ) -> Result<X64Workspace, JsValue> {
+        use holospaces::emulator::pc::{BootDrive, Machine};
+        let drive = pc_drive(drive)?;
+        let mut m = Machine::new(ram_mib);
+        if let (Some(f8), Some(f16)) = (font8, font16) {
+            let f8: [u8; 2048] = f8.try_into().map_err(|_| JsValue::from_str("font8 is 2048 bytes"))?;
+            let f16: [u8; 4096] = f16.try_into().map_err(|_| JsValue::from_str("font16 is 4096 bytes"))?;
+            m.set_fonts(&f8, &f16);
+        }
+        m.set_epoch(epoch as u64);
+        let len = image.len() as u64;
+        match drive {
+            BootDrive::Floppy => m.attach_floppy(len, Box::new(image)),
+            BootDrive::Hard => m.attach_hard(len, Box::new(image)),
+            BootDrive::Cdrom => m.attach_cdrom(len, Box::new(image)),
+        }
+        Ok(X64Workspace::routed(x64::Cpu::from_pc(m, drive)))
+    }
+
+    /// Attach a legacy PC's disk image again after a resume: the blocks the
+    /// snapshot changed are put back on it.
+    #[wasm_bindgen(js_name = pcAttach)]
+    pub fn pc_attach(&mut self, drive: &str, image: Vec<u8>) -> Result<(), JsValue> {
+        let len = image.len() as u64;
+        self.cpu.pc_attach(pc_drive(drive)?, len, Box::new(image));
+        Ok(())
+    }
+
+    /// Draw the screen of a legacy PC in a mode with no 32-bit frame in RAM
+    /// (text, VGA, a VBE mode of fewer bits), so that
+    /// [`displayMode`](X64Workspace::display_mode) and
+    /// [`framebuffer`](X64Workspace::framebuffer) give it. Call it before each
+    /// frame; it does nothing on other machines and nothing the guest can see.
+    #[wasm_bindgen(js_name = refreshDisplay)]
+    pub fn refresh_display(&mut self) {
+        self.cpu.refresh_display();
+    }
+
     /// The mode the guest set on its display, `[width, height, bits per pixel,
     /// pixels a line, first line shown]`; `undefined` without a display or while
     /// it is off.
@@ -3274,5 +3325,16 @@ impl x64::PageSource for PagePages {
             return None;
         }
         Some(js_sys::Uint8Array::new(&value).to_vec())
+    }
+}
+
+/// A legacy PC's drive by the name the page gives it.
+fn pc_drive(s: &str) -> Result<holospaces::emulator::pc::BootDrive, JsValue> {
+    use holospaces::emulator::pc::BootDrive;
+    match s {
+        "fda" | "floppy" => Ok(BootDrive::Floppy),
+        "hda" | "hard" => Ok(BootDrive::Hard),
+        "cdrom" | "cd" => Ok(BootDrive::Cdrom),
+        _ => Err(JsValue::from_str("drive is fda, hda or cdrom")),
     }
 }

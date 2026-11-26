@@ -84,20 +84,44 @@ fn main() {
         if std::env::var("PCCTRACE").is_ok() {
             // Step one instruction at a time until the first fault; print the last 60.
             let mut ring: std::collections::VecDeque<String> = Default::default();
+            // PCWATCH=<hex linear address>: report every change of the dword there.
+            let watch = std::env::var("PCWATCH")
+                .ok()
+                .map(|w| u64::from_str_radix(&w, 16).unwrap());
+            let mut watched = watch.map(|w| c.peek(w, 4)).unwrap_or_default();
             for _ in 0..400_000_000u64 {
                 let ip = c.rip();
                 let b = c.peek(ip, 8);
                 ring.push_back(format!(
-                    "{ip:08x} {b:02x?} eax={:08x} ecx={:08x} edx={:08x} esp={:08x}",
+                    "{ip:08x} {b:02x?} eax={:08x} ecx={:08x} edx={:08x} ebx={:08x} esp={:08x} ebp={:08x}",
                     c.reg(0),
                     c.reg(1),
                     c.reg(2),
-                    c.reg(4)
+                    c.reg(3),
+                    c.reg(4),
+                    c.reg(5)
                 ));
                 if ring.len() > 20000 {
                     ring.pop_front();
                 }
                 c.run(1);
+                if let Some(w) = watch {
+                    let now = c.peek(w, 4);
+                    if now != watched {
+                        eprintln!("watch {w:08x}: {watched:02x?} -> {now:02x?} by the instruction at {ip:08x} {b:02x?}");
+                        for l in ring
+                            .iter()
+                            .rev()
+                            .take(40)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                        {
+                            eprintln!("  {l}");
+                        }
+                        watched = now;
+                    }
+                }
                 if c.pc_last_fault().is_some() {
                     break;
                 }
@@ -129,9 +153,18 @@ fn main() {
             eprintln!("bytes at last fault ip: {:02x?}", c.peek(u64::from(ip), 12));
         }
         if let Some(p) = ppm {
-            let (w, h, px) = c.pc_framebuffer();
+            // The shell's path: refresh, then the mode and the 32-bit frame.
+            c.refresh_display();
+            let (w, h, _, line, y0) = c.display_mode().expect("a display");
+            let fb = c.framebuffer().expect("a frame");
             let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-            out.extend_from_slice(&px);
+            for y in 0..h {
+                for x in 0..w {
+                    let o = (((y + y0) * line + x) * 4) as usize;
+                    out.extend_from_slice(&[fb[o + 2], fb[o + 1], fb[o]]);
+                }
+            }
+            eprintln!("display {w}x{h} (line {line})");
             std::fs::write(p, out).unwrap();
         }
         return;

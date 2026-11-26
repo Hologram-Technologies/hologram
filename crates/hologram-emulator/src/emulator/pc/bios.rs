@@ -89,6 +89,13 @@ impl Board {
             self.poke16(i as u32 * 4, *v);
             self.poke16(i as u32 * 4 + 2, 0xf000);
         }
+        // Vectors 60h-66h are the user's, and 79h is left for copy protection:
+        // the PC BIOS (and SeaBIOS) leave them 0000:0000. Loaders test them,
+        // and ISOLINUX reads them as data.
+        for v in (0x60..=0x66).chain([0x79]) {
+            self.poke16(v * 4, 0);
+            self.poke16(v * 4 + 2, 0);
+        }
         // Data pointers in the vector table.
         let far = |b: &mut Board, v: u32, seg: u16, off: u16| {
             b.poke16(v * 4, off);
@@ -145,17 +152,10 @@ impl Board {
         self.poke(BDA + 0x87, 0x60);
         self.poke(BDA + 0x88, 0x09);
         self.poke(BDA + 0x89, 0x11);
-        self.update_equipment();
-        // Extended memory size in CMOS, in KiB above 1 MiB.
-        let ext = ((self.ram.len() as u64 >> 10) - 1024).min(0xffff) as u16;
-        self.cmos.ram[0x17] = ext as u8;
-        self.cmos.ram[0x18] = (ext >> 8) as u8;
-        self.cmos.ram[0x30] = ext as u8;
-        self.cmos.ram[0x31] = (ext >> 8) as u8;
         self.cmos.ram[0x15] = 0x80;
         self.cmos.ram[0x16] = 0x02;
         self.cmos.ram[0x10] = 0x40; // drive A: 1.44 MB
-        self.cmos.ram[0x14] = 0x0d;
+        self.update_equipment();
         self.set_mode(3);
     }
 
@@ -172,6 +172,12 @@ impl Board {
         self.cmos.ram[0x14] = if self.fpu { 0x0f } else { 0x0d };
         self.poke16(BDA + 0x10, eq);
         self.poke(BDA + 0x75, self.hda.is_some() as u8);
+        // Extended memory size in CMOS, in KiB above 1 MiB.
+        let ext = ((self.mem_size() as u64 >> 10) - 1024).min(0xffff) as u16;
+        self.cmos.ram[0x17] = ext as u8;
+        self.cmos.ram[0x18] = (ext >> 8) as u8;
+        self.cmos.ram[0x30] = ext as u8;
+        self.cmos.ram[0x31] = (ext >> 8) as u8;
     }
 
     pub(super) fn install_fonts(&mut self, f8: &[u8; 2048], f16: &[u8; 4096]) {
@@ -239,6 +245,7 @@ impl Board {
         };
         let count = u16::from_le_bytes([e[6], e[7]]) as usize;
         let rba = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64;
+        self.el_torito = Some((media, load_seg, count as u16, rba as u32));
         if (1..=3).contains(&media) {
             let size = [0usize, 1_228_800, 1_474_560, 2_949_120][media as usize];
             let mut img = alloc::vec![0u8; size];
@@ -686,14 +693,23 @@ impl Board {
                 status(self, cpu, 0);
             }
             0x4b => {
-                // Terminate disk emulation: report the boot CD's specification packet.
+                // Terminate disk emulation (AL=0) or report its status (AL=1): the
+                // El Torito specification packet of the entry the machine booted.
+                let Some((media, load_seg, count, rba)) = self.el_torito else {
+                    status(self, cpu, 0x01);
+                    return;
+                };
                 let p = cpu.seg_base(DS).wrapping_add(cpu.r16(ESI) as u32);
-                self.poke(p, 0x13);
-                self.poke(p + 1, 0);
-                self.poke(p + 2, dl);
-                for k in 3..0x13 {
+                for k in 0..0x13 {
                     self.poke(p + k, 0);
                 }
+                self.poke(p, 0x13);
+                self.poke(p + 1, media);
+                self.poke(p + 2, if media == 0 { 0xe0 } else { 0x00 });
+                self.poke16(p + 4, rba as u16);
+                self.poke16(p + 6, (rba >> 16) as u16);
+                self.poke16(p + 0x0c, load_seg);
+                self.poke16(p + 0x0e, count);
                 status(self, cpu, 0);
             }
             _ => status(self, cpu, 0x01),
@@ -760,7 +776,7 @@ impl Board {
 
     fn int15<C: Regs>(&mut self, cpu: &mut C) {
         let ah = cpu.r8(4);
-        let ram = self.ram.len() as u32;
+        let ram = self.mem_size() as u32;
         Self::set_cf(cpu, false);
         match ah {
             0x24 => {

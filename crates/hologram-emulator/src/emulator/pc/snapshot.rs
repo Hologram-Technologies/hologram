@@ -216,6 +216,11 @@ impl Kbc {
         w.b(self.a20);
         w.b(self.enabled);
         w.b(self.reset);
+        let aq: Vec<u8> = self.aux_queue.iter().copied().collect();
+        w.bytes(&aq);
+        w.b(self.out_aux);
+        w.b(self.mouse_on);
+        w.opt8(self.mouse_arg);
     }
     fn load(r: &mut Rd) -> Option<Self> {
         let mut k = Kbc::new();
@@ -228,6 +233,10 @@ impl Kbc {
         k.a20 = r.b()?;
         k.enabled = r.b()?;
         k.reset = r.b()?;
+        k.aux_queue = r.bytes()?.iter().copied().collect::<VecDeque<u8>>();
+        k.out_aux = r.b()?;
+        k.mouse_on = r.b()?;
+        k.mouse_arg = r.opt8()?;
         Some(k)
     }
 }
@@ -312,6 +321,114 @@ fn load_disk(d: &mut Option<Disk>, r: &mut Rd, fetch: &mut dyn Fetch) -> Option<
             return None;
         }
         disk.apply_block(i, b.as_slice().try_into().ok()?);
+    }
+    Some(())
+}
+
+/// The board's state, for the canonical engine's snapshot: everything but RAM
+/// (which the engine writes) and the disks' media (attached again by the host).
+pub fn board_state_into(b: &super::Board, w: &mut W, with_blocks: bool) {
+    b.kbc.save(w);
+    w.0.extend_from_slice(&b.cmos.ram);
+    w.u8(b.cmos.index);
+    w.u64(b.cmos.epoch);
+    b.vga.save_regs(w);
+    // Video memory: its non-zero 4 KiB pages.
+    let mut pages = Vec::new();
+    for (p, plane) in b.vga.planes.iter().enumerate() {
+        for (i, page) in plane.chunks(BLOCK).enumerate() {
+            if page.iter().any(|&x| x != 0) {
+                pages.push((p * 16 + i) as u8);
+            }
+        }
+    }
+    w.u32(pages.len() as u32);
+    for k in pages {
+        let (p, i) = (k as usize / 16, k as usize % 16);
+        w.u8(k);
+        w.0.extend_from_slice(&b.vga.planes[p][i * BLOCK..(i + 1) * BLOCK]);
+    }
+    w.u8(b.port61);
+    w.u8(b.port92);
+    w.b(b.kbd_e0);
+    w.b(b.fpu);
+    match b.el_torito {
+        Some((m, s, c, l)) => {
+            w.b(true);
+            w.u8(m);
+            w.u16(s);
+            w.u16(c);
+            w.u32(l);
+        }
+        None => w.b(false),
+    }
+    w.u64(b.mem_limit.map_or(u64::MAX, |m| m as u64));
+    w.u16(b.dispi_index);
+    w.u16(b.vbe_mode);
+    // Changed disk blocks, by drive, as bytes.
+    for (id, d) in [(0u8, &b.fda), (1, &b.hda), (2, &b.cd)] {
+        if !with_blocks {
+            // In the named form the disks are their names, changed blocks and all.
+            w.u32(0);
+            continue;
+        }
+        let dirty: Vec<u64> = d
+            .as_ref()
+            .map(|d| d.dirty.keys().copied().collect())
+            .unwrap_or_default();
+        w.u32(dirty.len() as u32);
+        for i in dirty {
+            w.u8(id);
+            w.u64(i);
+            w.0.extend_from_slice(
+                d.as_ref()
+                    .and_then(|d| d.block_bytes(i))
+                    .expect("a dirty block is held"),
+            );
+        }
+    }
+}
+
+/// The dual of [`board_state_into`], into a [`Board::bare`](super::Board::bare).
+/// Changed disk blocks are parked until their disk is attached.
+pub fn board_state_from(b: &mut super::Board, r: &mut Rd) -> Option<()> {
+    b.kbc = Kbc::load(r)?;
+    b.cmos.ram.copy_from_slice(r.take(128)?);
+    b.cmos.index = r.u8()?;
+    b.cmos.epoch = r.u64()?;
+    b.vga.load_regs(r)?;
+    for p in b.vga.planes.iter_mut() {
+        p.fill(0);
+    }
+    let n = r.u32()?;
+    for _ in 0..n {
+        let k = r.u8()? as usize;
+        let (p, i) = (k / 16, k % 16);
+        if p >= 4 {
+            return None;
+        }
+        b.vga.planes[p][i * BLOCK..(i + 1) * BLOCK].copy_from_slice(r.take(BLOCK)?);
+    }
+    b.port61 = r.u8()?;
+    b.port92 = r.u8()?;
+    b.kbd_e0 = r.b()?;
+    b.fpu = r.b()?;
+    b.el_torito = if r.b()? {
+        Some((r.u8()?, r.u16()?, r.u16()?, r.u32()?))
+    } else {
+        None
+    };
+    let lim = r.u64()?;
+    b.mem_limit = (lim != u64::MAX).then_some(lim as usize);
+    b.dispi_index = r.u16()?;
+    b.vbe_mode = r.u16()?;
+    for _ in 0..3 {
+        let n = r.u32()?;
+        for _ in 0..n {
+            let id = r.u8()?;
+            let i = r.u64()?;
+            b.parked.insert((id, i), r.take(BLOCK)?.to_vec());
+        }
     }
     Some(())
 }

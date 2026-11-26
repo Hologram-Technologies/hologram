@@ -79,6 +79,22 @@ pub struct Board {
     pub ns_per_insn: u64,
     /// The processor has an x87 unit: the equipment word and CMOS say so.
     pub fpu: bool,
+    /// The El Torito boot entry the machine booted: media type, load segment,
+    /// 512-byte sector count and the image's first 2048-byte block.
+    pub el_torito: Option<(u8, u16, u16, u32)>,
+    /// RAM the BIOS reports, when less than all of it (a display's frame
+    /// buffer takes the top).
+    pub mem_limit: Option<usize>,
+    /// The Bochs DISPI index port's value (`01CEh`).
+    pub dispi_index: u16,
+    /// The VBE mode number last set through the BIOS.
+    pub vbe_mode: u16,
+    /// The screen as 32-bit BGRX pixels, for hosts that draw a frame buffer:
+    /// width, height, pixels.
+    pub scanout: (u32, u32, Vec<u8>),
+    /// Disk blocks a resumed snapshot changed, by drive and block, waiting for
+    /// their disk to be attached.
+    pub parked: alloc::collections::BTreeMap<(u8, u64), Vec<u8>>,
     /// IRQ 0 raised, and taken by the BIOS's timer handler (diagnosis).
     pub irq0_counts: (u64, u64),
 }
@@ -291,9 +307,23 @@ pub struct Machine {
 impl Machine {
     /// A machine with `ram_mib` MiB of memory, the BIOS installed, and no disks.
     pub fn new(ram_mib: u32) -> Self {
-        let ram = vec![0u8; (ram_mib.max(2) as usize) << 20];
-        let mut board = Board {
-            ram,
+        let mut board = Board::bare();
+        board.ram = vec![0u8; (ram_mib.max(2) as usize) << 20];
+        board.install_bios();
+        Machine {
+            cpu: Cpu::new(),
+            board,
+            boot: BootDrive::Floppy,
+        }
+    }
+}
+
+impl Board {
+    /// A board with no RAM, no BIOS written and no disks: what a snapshot's
+    /// board state is read into.
+    pub fn bare() -> Self {
+        Board {
+            ram: Vec::new(),
             pics: dev::Pics::new(),
             pit: dev::Pit::new(),
             kbc: dev::Kbc::new(),
@@ -313,16 +343,45 @@ impl Machine {
             trace_bios: false,
             ns_per_insn: NS_PER_INSN,
             fpu: false,
+            el_torito: None,
+            mem_limit: None,
+            dispi_index: 0,
+            vbe_mode: 0,
+            scanout: (0, 0, Vec::new()),
             irq0_counts: (0, 0),
-        };
-        board.install_bios();
-        Machine {
-            cpu: Cpu::new(),
-            board,
-            boot: BootDrive::Floppy,
+            parked: alloc::collections::BTreeMap::new(),
         }
     }
 
+    /// Attach a disk image as `drive`, putting back any blocks a resumed
+    /// snapshot changed on it.
+    pub fn attach(&mut self, drive: BootDrive, len: u64, src: Box<dyn BlockSource>) {
+        let mut d = match drive {
+            BootDrive::Floppy => Disk::floppy(len, src),
+            BootDrive::Hard => Disk::hard(len, src),
+            BootDrive::Cdrom => Disk::cdrom(len, src),
+        };
+        let id = drive as u8;
+        let keys: Vec<(u8, u64)> = self
+            .parked
+            .range((id, 0)..=(id, u64::MAX))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            let b = self.parked.remove(&k).expect("parked");
+            if let Ok(block) = <&[u8; BLOCK]>::try_from(b.as_slice()) {
+                d.apply_block(k.1, block);
+            }
+        }
+        match drive {
+            BootDrive::Floppy => self.fda = Some(d),
+            BootDrive::Hard => self.hda = Some(d),
+            BootDrive::Cdrom => self.cd = Some(d),
+        }
+    }
+}
+
+impl Machine {
     /// Set the wall-clock time (Unix seconds) the machine's clock reads at
     /// virtual time zero. Part of a run's inputs: the same epoch, the same run.
     pub fn set_epoch(&mut self, unix_secs: u64) {
@@ -497,6 +556,11 @@ impl Machine {
 }
 
 impl Board {
+    /// The RAM the BIOS reports to the guest.
+    pub fn mem_size(&self) -> usize {
+        self.mem_limit.unwrap_or(self.ram.len())
+    }
+
     /// The guest asked for a processor reset.
     fn note_reset(&mut self, by: &str, v: u8) {
         self.reset = true;
@@ -540,8 +604,8 @@ impl Board {
             // One interrupt per period; a long gap does not queue a burst.
             self.pit.next_irq0 += p * ((now - self.pit.next_irq0) / p + 1);
         }
-        if self.kbc.pump() {
-            self.pics.raise(1);
+        if let Some(irq) = self.kbc.pump() {
+            self.pics.raise(irq);
         }
     }
 

@@ -280,10 +280,11 @@ fn real_images_reach_their_first_screen_on_the_canonical_engine() {
         ("mikeos", BootDrive::Cdrom, 6_000, "MikeOS"),
         ("snowdrop", BootDrive::Floppy, 6_000, "snowshell"),
         ("bluejay", BootDrive::Floppy, 8_000, "About Blue Jay"),
+        ("linux26", BootDrive::Cdrom, 40_000, "/root%"),
     ];
     for (app, drive, ms, want) in cases {
         let img = image(app).expect("PC_IMAGES must hold the image");
-        let mut m = Machine::new(32);
+        let mut m = Machine::new(if app.starts_with("linux") { 128 } else { 32 });
         let len = img.len() as u64;
         match drive {
             BootDrive::Floppy => m.attach_floppy(len, Box::new(img)),
@@ -299,4 +300,86 @@ fn real_images_reach_their_first_screen_on_the_canonical_engine() {
 {text}"
         );
     }
+}
+
+#[test]
+fn a_legacy_pc_on_the_canonical_engine_resumes_as_it_was() {
+    let img = echo_floppy();
+    // 32 MiB: the display takes the top 8 MiB, so it is in the snapshot too.
+    let mut m = Machine::new(32);
+    m.attach_floppy(img.len() as u64, Box::new(img.clone()));
+    let mut a = Canonical::from_pc(m, BootDrive::Floppy);
+    canonical_run_to(&mut a, 200);
+
+    // As bytes.
+    let bytes = a.snapshot();
+    let mut b = Canonical::restore(&bytes).expect("restore");
+    b.pc_attach(BootDrive::Floppy, img.len() as u64, Box::new(img.clone()));
+    assert_eq!(b.snapshot(), bytes);
+
+    // By name: the pages in a store, the manifest naming them.
+    // By name: the disk's blocks and RAM's pages in a store, the manifest naming
+    // them. The disk comes back from the store, with nothing attached by hand.
+    let store = hologram_space::MemKappaStore::new();
+    a.pc_name_disks(&store).expect("names the disk");
+    let manifest = a.suspend_into(&store).expect("suspends");
+    let mut c = Canonical::resume_from(&manifest, Box::new(store)).expect("resumes");
+    assert_eq!(c.snapshot(), bytes);
+    let _ = img;
+
+    for m in [&mut a, &mut b, &mut c] {
+        m.pc_type_text("same");
+        canonical_run_to(m, 500);
+    }
+    assert_eq!(a.pc_screen_text(), "Hi42same");
+    assert_eq!(b.snapshot(), a.snapshot());
+    assert_eq!(c.snapshot(), a.snapshot());
+}
+
+#[test]
+fn the_ps2_mouse_answers_its_driver_and_reports_movement() {
+    use hologram_emulator::emulator::pc::dev::Kbc;
+    let mut k = Kbc::new();
+    k.cmd_byte |= 2; // the mouse's interrupt, IRQ 12
+                     // Nothing is reported until the driver turns reporting on.
+    k.mouse_move(5, 5, 0);
+    assert_eq!(k.pump(), None);
+    k.write_cmd(0xd4);
+    k.write_data(0xf4);
+    assert_eq!(k.pump(), Some(12));
+    assert_eq!(k.status() & 0x21, 0x21, "the byte is the mouse's");
+    assert_eq!(k.read_data(), 0xfa);
+    // 300 right, 2 down, left button: two packets of at most 255 counts.
+    k.mouse_move(300, -2, 1);
+    let mut bytes = Vec::new();
+    while k.pump().is_some() {
+        bytes.push(k.read_data());
+    }
+    assert_eq!(bytes, [0x29, 255, 0xfe, 0x09, 45, 0]);
+}
+
+#[test]
+#[ignore = "needs PC_IMAGES"]
+fn freedos_resumed_by_name_on_the_canonical_engine_reads_its_disk_from_the_store() {
+    let img = image("freedos").expect("PC_IMAGES must hold the image");
+    let mut m = Machine::new(32);
+    m.attach_floppy(img.len() as u64, Box::new(img));
+    let mut a = Canonical::from_pc(m, BootDrive::Floppy);
+    canonical_run_to(&mut a, 12_000);
+    let store = hologram_space::MemKappaStore::new();
+    a.pc_name_disks(&store).expect("names the disk");
+    let manifest = a.suspend_into(&store).expect("suspends");
+    let mut b = Canonical::resume_from(&manifest, Box::new(store)).expect("resumes");
+    for m in [&mut a, &mut b] {
+        // DIR reads the floppy's directory: on b, blocks come from the store.
+        m.pc_type_text(
+            "dir
+",
+        );
+        canonical_run_to(m, 16_000);
+    }
+    let text = a.pc_screen_text();
+    assert!(text.contains("COMMAND"), "{text}");
+    assert_eq!(b.pc_screen_text(), text);
+    assert_eq!(b.snapshot(), a.snapshot());
 }

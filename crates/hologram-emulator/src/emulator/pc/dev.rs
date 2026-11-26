@@ -389,6 +389,14 @@ pub struct Kbc {
     pub enabled: bool,
     /// The guest asked for a system reset.
     pub reset: bool,
+    /// Bytes from the PS/2 mouse on the auxiliary port, waiting for the guest.
+    pub aux_queue: VecDeque<u8>,
+    /// The byte in the output buffer came from the mouse (status bit 5, IRQ 12).
+    pub out_aux: bool,
+    /// The mouse is reporting movement (stream mode, enabled with F4h).
+    pub mouse_on: bool,
+    /// A mouse command waiting for its argument byte (F3h rate, E8h resolution).
+    pub mouse_arg: Option<u8>,
 }
 
 impl Kbc {
@@ -409,34 +417,97 @@ impl Kbc {
         }
     }
 
-    /// Fill the output buffer from the queue. True when an IRQ 1 should fire.
-    pub fn pump(&mut self) -> bool {
-        if self.out.is_none() {
-            if let Some(b) = self.queue.pop_front() {
-                self.out = Some(b);
-                return self.cmd_byte & 1 != 0;
-            }
+    /// Fill the output buffer, the keyboard before the mouse. The IRQ to raise
+    /// (1 for the keyboard, 12 for the mouse) when the command byte enables it.
+    pub fn pump(&mut self) -> Option<u8> {
+        if self.out.is_some() {
+            return None;
         }
-        false
+        if let Some(b) = self.queue.pop_front() {
+            self.out = Some(b);
+            self.out_aux = false;
+            return (self.cmd_byte & 1 != 0).then_some(1);
+        }
+        if let Some(b) = self.aux_queue.pop_front() {
+            self.out = Some(b);
+            self.out_aux = true;
+            return (self.cmd_byte & 2 != 0).then_some(12);
+        }
+        None
     }
 
     pub fn status(&self) -> u8 {
         let mut s = 0x14; // system flag, keyboard not inhibited
         if self.out.is_some() {
             s |= 1;
+            if self.out_aux {
+                s |= 0x20;
+            }
         }
         s
     }
 
     pub fn read_data(&mut self) -> u8 {
+        self.out_aux = false;
         self.out.take().unwrap_or(0)
+    }
+
+    /// A command byte the guest sent the mouse (through `D4h`).
+    fn mouse_cmd(&mut self, v: u8) {
+        if let Some(c) = self.mouse_arg.take() {
+            let _ = c;
+            self.aux_queue.push_back(0xfa);
+            return;
+        }
+        let q = &mut self.aux_queue;
+        match v {
+            0xff => {
+                self.mouse_on = false;
+                q.extend([0xfa, 0xaa, 0x00]);
+            }
+            0xf2 => q.extend([0xfa, 0x00]),
+            0xf3 | 0xe8 => {
+                self.mouse_arg = Some(v);
+                q.push_back(0xfa);
+            }
+            0xf4 => {
+                self.mouse_on = true;
+                q.push_back(0xfa);
+            }
+            0xf5 | 0xf6 => {
+                self.mouse_on = false;
+                q.push_back(0xfa);
+            }
+            0xe9 => q.extend([0xfa, u8::from(self.mouse_on) << 5, 0x02, 0x64]),
+            0xeb => q.extend([0xfa, 0x08, 0x00, 0x00]),
+            _ => q.push_back(0xfa),
+        }
+    }
+
+    /// Movement and buttons from the host: PS/2 packets of at most 255 counts
+    /// an axis, `dy` positive up. Nothing while the mouse is not reporting.
+    pub fn mouse_move(&mut self, mut dx: i32, mut dy: i32, buttons: u8) {
+        if !self.mouse_on {
+            return;
+        }
+        loop {
+            let (x, y) = (dx.clamp(-255, 255), dy.clamp(-255, 255));
+            let head = 0x08 | (buttons & 7) | u8::from(x < 0) << 4 | u8::from(y < 0) << 5;
+            self.aux_queue.extend([head, x as u8, y as u8]);
+            dx -= x;
+            dy -= y;
+            if dx == 0 && dy == 0 {
+                break;
+            }
+        }
     }
 
     pub fn write_cmd(&mut self, v: u8) {
         match v {
             0x20 => self.queue.push_front(self.cmd_byte),
-            0x60 | 0xd1 | 0xd2 => self.pending_cmd = Some(v),
-            0xa7 | 0xa8 => {}
+            0x60 | 0xd1 | 0xd2 | 0xd3 | 0xd4 => self.pending_cmd = Some(v),
+            0xa7 => self.cmd_byte |= 0x20,
+            0xa8 => self.cmd_byte &= !0x20,
             0xa9 => self.queue.push_front(0x00),
             0xaa => self.queue.push_front(0x55),
             0xab => self.queue.push_front(0x00),
@@ -460,6 +531,8 @@ impl Kbc {
                         self.reset = true;
                     }
                 }
+                0xd3 => self.aux_queue.push_back(v),
+                0xd4 => self.mouse_cmd(v),
                 _ => self.queue.push_back(v),
             }
             return;

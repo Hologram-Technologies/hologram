@@ -1672,7 +1672,7 @@ impl Cpu {
                 if cnt != 0 {
                     let bits = osz as u32 * 8;
                     let r = if op < 0xa8 {
-                        let wide = ((d as u64) << bits | s as u64) << cnt;
+                        let wide = ((d as u128) << bits | s as u128) << cnt;
                         self.setf(fl::CF, (wide >> (2 * bits)) & 1 != 0);
                         (wide >> bits) as u32
                     } else {
