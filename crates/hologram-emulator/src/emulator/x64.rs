@@ -1820,6 +1820,19 @@ impl Cpu {
         self.insns
     }
 
+    /// The guest's own elapsed time in nanoseconds: its TSC at the rate the kernel
+    /// calibrates (`TSC_PER_STEP × TICK_DIV × 1.193182 MHz`). It runs ahead of the
+    /// host's clock while an idle `HLT` jumps to the next timer deadline, and behind
+    /// it while the host is slower than that rate; a host that paces the machine
+    /// against its own clock reads it here. Zero for a machine without the platform.
+    #[must_use]
+    pub fn guest_nanos(&self) -> u64 {
+        const TSC_HZ: u128 = (TSC_PER_STEP * TICK_DIV) as u128 * 1_193_182;
+        self.sys
+            .as_ref()
+            .map_or(0, |sys| (u128::from(sys.tsc) * 1_000_000_000 / TSC_HZ) as u64)
+    }
+
     /// Advance the PIT (channel 0 + the channel-2 calibration gate) and the LAPIC
     /// timer down-counters by one tick, raising the PIC/LAPIC interrupt when a
     /// counter expires (reloading periodic timers). The per-`TICK_DIV` body of

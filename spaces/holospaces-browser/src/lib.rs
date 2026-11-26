@@ -2876,6 +2876,14 @@ impl X64Workspace {
         self.cpu.insns() as f64
     }
 
+    /// The guest's own clock, in milliseconds since it booted (its TSC at its
+    /// calibrated rate): what a page compares with its own clock to pace an idle guest.
+    #[wasm_bindgen(js_name = guestMillis)]
+    #[must_use]
+    pub fn guest_millis(&self) -> f64 {
+        self.cpu.guest_nanos() as f64 / 1e6
+    }
+
     /// How many of them compiled blocks ran.
     #[wasm_bindgen(js_name = blockInsns)]
     #[must_use]
