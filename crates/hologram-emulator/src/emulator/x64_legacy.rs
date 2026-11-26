@@ -234,6 +234,18 @@ impl Cpu {
     /// Run `f` with the PC board, the canonical RAM lent to it for the call.
     fn with_board<T>(&mut self, f: impl FnOnce(&mut Board, &mut Cpu) -> T) -> T {
         let mut board = self.sys_mut().pc.take().expect("a PC board");
+        // The board reads RAM itself, past the pager: on a machine resumed by
+        // name, what it reads is fetched first, once.
+        if !board.paged_in {
+            let fb = self.sys().display.as_ref().map(|d| d.fb_base);
+            if let Some(pager) = self.pager.as_mut() {
+                pager.ensure_range(&mut self.ram, 0, 0x11_0000);
+                if let Some(fb) = fb {
+                    pager.ensure_range(&mut self.ram, fb, FB_SIZE);
+                }
+            }
+            board.paged_in = true;
+        }
         core::mem::swap(&mut board.ram, &mut self.ram);
         board.clock_ns = self.guest_nanos();
         let out = f(&mut board, self);
@@ -1271,6 +1283,55 @@ impl Cpu {
     /// The 32-bit page walk (`CR4.PAE` clear: two levels, 4 MiB pages under
     /// `CR4.PSE`; `CR4.PAE` set: the three-level PAE walk), in the shape
     /// [`Cpu::walk`] returns.
+    /// [`ensure_walk`](Cpu::ensure_walk) for the legacy formats: make each
+    /// table [`walk_legacy`](Cpu::walk_legacy) will read, and the page it ends
+    /// on, present, for a machine resumed by name.
+    pub(super) fn ensure_walk_legacy(&mut self, vaddr: u64) {
+        let va = vaddr & 0xffff_ffff;
+        if self.cr4 & (1 << 5) == 0 {
+            let pde_a = (self.cr3 & 0xffff_f000) + ((va >> 22) << 2);
+            self.ensure_page(pde_a);
+            let pde = self.rd_phys(pde_a, 4);
+            if pde & 1 == 0 {
+                return;
+            }
+            if pde & 0x80 != 0 && self.cr4 & (1 << 4) != 0 {
+                self.ensure_page((pde & 0xffc0_0000) | (va & 0x003f_f000));
+                return;
+            }
+            let pte_a = (pde & 0xffff_f000) + (((va >> 12) & 0x3ff) << 2);
+            self.ensure_page(pte_a);
+            let pte = self.rd_phys(pte_a, 4);
+            if pte & 1 != 0 {
+                self.ensure_page(pte & 0xffff_f000);
+            }
+            return;
+        }
+        // PAE: PDPT -> PD -> PT.
+        let pdpte_a = (self.cr3 & 0xffff_ffe0) + ((va >> 30) << 3);
+        self.ensure_page(pdpte_a);
+        let pdpte = self.rd_phys(pdpte_a, 8);
+        if pdpte & 1 == 0 {
+            return;
+        }
+        let pde_a = (pdpte & 0x000f_ffff_ffff_f000) + (((va >> 21) & 0x1ff) << 3);
+        self.ensure_page(pde_a);
+        let pde = self.rd_phys(pde_a, 8);
+        if pde & 1 == 0 {
+            return;
+        }
+        if pde & 0x80 != 0 {
+            self.ensure_page((pde & 0x000f_ffff_ffe0_0000) | (va & 0x001f_f000));
+            return;
+        }
+        let pte_a = (pde & 0x000f_ffff_ffff_f000) + (((va >> 12) & 0x1ff) << 3);
+        self.ensure_page(pte_a);
+        let pte = self.rd_phys(pte_a, 8);
+        if pte & 1 != 0 {
+            self.ensure_page(pte & 0x000f_ffff_ffff_f000);
+        }
+    }
+
     pub(super) fn walk_legacy(&self, vaddr: u64) -> Result<(u64, bool, bool, u64, bool), ()> {
         let va = vaddr & 0xffff_ffff;
         if self.cr4 & (1 << 5) == 0 {
@@ -3129,7 +3190,10 @@ impl Cpu {
         store: &dyn hologram_space::KappaStore,
     ) -> Result<(), hologram_space::StoreError> {
         use hologram_space::StoreError;
-        let mut board = self.sys_mut().pc.take().expect("a PC board");
+        // A machine with no legacy board has no legacy disks to name.
+        let Some(mut board) = self.sys.as_mut().and_then(|s| s.pc.take()) else {
+            return Ok(());
+        };
         let mut out = Ok(());
         for disk in [&mut board.fda, &mut board.hda, &mut board.cd] {
             let Some(d) = disk.as_mut() else { continue };
@@ -3261,6 +3325,29 @@ impl Cpu {
         read().ok_or(Malformed)?;
         self.legacy = true;
         Ok(())
+    }
+
+    /// Whether the machine is a legacy PC.
+    #[must_use]
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+
+    /// The BLAKE3 names of a legacy PC's disk blocks, floppy, then hard disk,
+    /// then CD, each in block order: after RAM's pages, the order in which a
+    /// page and a build list a machine's pieces. Empty for other machines.
+    #[must_use]
+    pub fn pc_block_names(&self) -> Vec<(u64, [u8; 32])> {
+        let Some(b) = self.sys.as_ref().and_then(|s| s.pc.as_deref()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for d in [&b.fda, &b.hda, &b.cd].into_iter().flatten() {
+            if let Some(names) = d.block_names() {
+                out.extend(names.iter().map(|(i, k)| (*i, *k)));
+            }
+        }
+        out
     }
 
     /// Attach a disk image to a legacy PC, as `drive`: after a resume, its

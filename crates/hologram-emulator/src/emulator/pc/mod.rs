@@ -53,6 +53,10 @@ pub enum BootDrive {
 
 /// Everything on the processor's bus: memory, devices and disks.
 pub struct Board {
+    /// The pages it reads in guest RAM directly (the first 1 MiB and above, the
+    /// display's frame) are present: a machine resumed by name has fetched them.
+    /// Not machine state.
+    pub paged_in: bool,
     pub ram: Vec<u8>,
     pub pics: dev::Pics,
     pub pit: dev::Pit,
@@ -345,6 +349,7 @@ impl Board {
             fpu: false,
             el_torito: None,
             mem_limit: None,
+            paged_in: false,
             dispi_index: 0,
             vbe_mode: 0,
             scanout: (0, 0, Vec::new()),

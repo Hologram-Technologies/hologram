@@ -2430,6 +2430,8 @@ impl X64Workspace {
             ));
         }
         let store = MemKappaStore::new();
+        // A legacy PC's disks are named first, so the manifest can name them.
+        self.cpu.pc_name_disks(&store).map_err(js_err)?;
         let manifest = self.cpu.suspend_into(&store).map_err(js_err)?;
         let labels = js_sys::Array::new();
         let pieces = js_sys::Array::new();
@@ -2488,7 +2490,9 @@ impl X64Workspace {
     #[must_use]
     pub fn names(&self) -> Vec<u8> {
         let pages = self.cpu.absent_page_names();
-        let blocks = self.cpu.disk_block_names();
+        let mut blocks = self.cpu.disk_block_names();
+        // A legacy PC's disks, after any virtio disk.
+        blocks.extend(self.cpu.pc_block_names());
         let mut out = Vec::with_capacity((pages.len() + blocks.len()) * 37);
         for (kind, list) in [(0u8, pages), (1u8, blocks)] {
             for (i, d) in list {
@@ -2776,6 +2780,16 @@ impl X64Workspace {
         let len = image.len() as u64;
         self.cpu.pc_attach(pc_drive(drive)?, len, Box::new(image));
         Ok(())
+    }
+
+    /// A legacy PC's text screen, its lines joined by newlines; empty in a
+    /// graphics mode or on another machine.
+    #[wasm_bindgen(js_name = pcScreenText)]
+    pub fn pc_screen_text(&mut self) -> String {
+        if !self.cpu.is_legacy() {
+            return String::new();
+        }
+        self.cpu.pc_screen_text()
     }
 
     /// Draw the screen of a legacy PC in a mode with no 32-bit frame in RAM

@@ -383,3 +383,53 @@ fn freedos_resumed_by_name_on_the_canonical_engine_reads_its_disk_from_the_store
     assert_eq!(b.pc_screen_text(), text);
     assert_eq!(b.snapshot(), a.snapshot());
 }
+
+/// A paging guest resumed with its RAM arriving page by page: the page tables
+/// its walks read (32-bit, two levels) are fetched before they are read, so it
+/// runs on as the original.
+#[test]
+#[ignore = "needs PC_IMAGES"]
+fn linux_resumed_lazily_on_the_canonical_engine_runs_on_as_the_original() {
+    use hologram_emulator::emulator::x64::PageSource;
+    use hologram_space::KappaStore as _;
+    struct Source(hologram_space::MemKappaStore);
+    impl PageSource for Source {
+        fn page(&mut self, _index: u64, digest: &[u8; 32]) -> Option<Vec<u8>> {
+            self.0
+                .get(&hologram_space::piece::blake3_kappa(digest))
+                .ok()
+                .flatten()
+                .map(|b| b.as_ref().to_vec())
+        }
+    }
+    let img = image("linux26").expect("PC_IMAGES must hold the image");
+    let mut m = Machine::new(128);
+    m.attach_cdrom(img.len() as u64, Box::new(img));
+    let mut a = Canonical::from_pc(m, BootDrive::Cdrom);
+    canonical_run_to(&mut a, 40_000);
+    let stores: Vec<_> = (0..2)
+        .map(|_| hologram_space::MemKappaStore::new())
+        .collect();
+    let mut manifests = stores.iter().map(|s| {
+        a.pc_name_disks(s).expect("names the disk");
+        a.suspend_into(s).expect("suspends")
+    });
+    let (manifest, again) = (manifests.next().unwrap(), manifests.next().unwrap());
+    assert_eq!(manifest, again);
+    let mut stores = stores.into_iter();
+    let mut b = Canonical::resume_lazy(
+        &manifest,
+        Box::new(stores.next().unwrap()),
+        Box::new(Source(stores.next().unwrap())),
+    )
+    .expect("resumes");
+    let at = a.guest_nanos() / MS;
+    for m in [&mut a, &mut b] {
+        m.pc_type_text("echo $((6*7))\r");
+        canonical_run_to(m, at + 5_000);
+    }
+    let text = a.pc_screen_text();
+    assert!(text.contains("\n42\n"), "{text}");
+    assert_eq!(b.missing_page(), None);
+    assert_eq!(b.pc_screen_text(), text);
+}

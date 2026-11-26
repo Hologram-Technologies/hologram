@@ -234,6 +234,11 @@ impl Cpu {
         if self.pager.is_none() {
             return;
         }
+        // A legacy PC outside long mode pages with 32-bit or PAE tables.
+        if self.in_legacy() {
+            self.ensure_walk_legacy(vaddr);
+            return;
+        }
         let mut table = self.cr3 & 0x000f_ffff_ffff_f000;
         for level in (0..4u32).rev() {
             self.ensure_page(table);
