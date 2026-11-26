@@ -636,7 +636,17 @@ impl Input {
         }
     }
 
-    fn read(&self, off: u64) -> u64 {
+    /// A register, or `width` bytes of the configuration space, little-endian: the
+    /// driver reads ABS_INFO's 32-bit `min`/`max` whole, and a byte-wide answer to
+    /// that would leave the tablet's range 0..255.
+    fn read(&self, off: u64, width: usize) -> u64 {
+        if (0x108..0x188).contains(&off) {
+            let config = self.config();
+            let at = (off - 0x108) as usize;
+            return (0..width.clamp(1, 8)).fold(0u64, |v, k| {
+                v | u64::from(*config.get(at + k).unwrap_or(&0)) << (8 * k)
+            });
+        }
         let q = self.queue_sel.min(1) as usize;
         match off {
             0x000 => 0x7472_6976,
@@ -652,9 +662,6 @@ impl Input {
             0x100 => u64::from(self.select),
             0x101 => u64::from(self.subsel),
             0x102 => self.config().len().min(128) as u64,
-            _ if (0x108..0x188).contains(&off) => {
-                u64::from(*self.config().get((off - 0x108) as usize).unwrap_or(&0))
-            }
             _ => 0,
         }
     }
@@ -3064,7 +3071,7 @@ impl Cpu {
             if (*base..base + 0x200).contains(&pa) {
                 return self.sys().input[i]
                     .as_ref()
-                    .map_or(0, |d| d.read(pa - base));
+                    .map_or(0, |d| d.read(pa - base, _width));
             }
         }
         0
@@ -8873,6 +8880,21 @@ mod tests {
             "unexpected halt: {h:?}"
         );
         cpu
+    }
+
+    /// The tablet's range read as the driver reads it, a 32-bit field at a time:
+    /// 0..TABLET_MAX, not the low byte of each.
+    #[test]
+    fn the_tablet_range_reads_whole() {
+        let mut tablet = Input::new(true);
+        assert!(!tablet.write(0x100, 0x12)); // select ABS_INFO
+        assert!(!tablet.write(0x101, 0x00)); // ABS_X
+        assert_eq!(tablet.read(0x102, 1), 20);
+        assert_eq!(tablet.read(0x108, 4), 0);
+        assert_eq!(tablet.read(0x10c, 4), u64::from(TABLET_MAX));
+        assert_eq!(tablet.read(0x10c, 1), u64::from(TABLET_MAX & 0xff));
+        assert!(!tablet.write(0x100, 0x01)); // ID_NAME, byte by byte
+        assert_eq!(tablet.read(0x108, 1), u64::from(b'h'));
     }
 
     /// A machine run in pieces that end at each idle `HLT` is the machine
