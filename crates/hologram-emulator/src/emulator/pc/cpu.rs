@@ -165,6 +165,10 @@ pub struct Cpu {
     pub insns: u64,
     /// Interrupts are inhibited for one instruction after `STI`, `MOV SS` and `POP SS`.
     pub inhibit: bool,
+    /// The last fault taken: vector, `CS` selector, `IP` of the faulting instruction.
+    pub last_fault: Option<(u8, u16, u32)>,
+    /// Faults taken so far.
+    pub faults: u64,
     // Decode state of the current instruction.
     start_ip: u32,
     os32: bool,
@@ -206,6 +210,8 @@ impl Cpu {
             halted: false,
             insns: 0,
             inhibit: false,
+            last_fault: None,
+            faults: 0,
             start_ip: 0,
             os32: false,
             as32: false,
@@ -889,6 +895,8 @@ impl Cpu {
 
     fn deliver_fault<B: Bus>(&mut self, b: &mut B, f: Fault) -> Option<Stop> {
         self.ip = self.start_ip;
+        self.last_fault = Some((f.vector, self.seg[CS].sel, self.start_ip));
+        self.faults += 1;
         if self.interrupt(b, f.vector, f.code).is_err() {
             // Double fault, and if that fails too, a triple fault.
             if self.interrupt(b, 8, Some(0)).is_err() {

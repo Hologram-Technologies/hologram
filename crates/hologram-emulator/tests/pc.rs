@@ -233,3 +233,70 @@ fn freedos_resumed_by_name_takes_a_command_as_the_original() {
     assert_eq!(a.screen_text(), b.screen_text());
     assert_eq!(root_name(&a), root_name(&b));
 }
+
+// ---- the canonical engine ------------------------------------------------------------
+
+use hologram_emulator::emulator::x64::Cpu as Canonical;
+
+fn canonical_run_to(c: &mut Canonical, ms: u64) {
+    while c.guest_nanos() < ms * MS {
+        let _ = c.run_until_idle(200_000);
+    }
+}
+
+#[test]
+fn the_canonical_engine_runs_a_boot_sector_through_the_bios() {
+    let img = echo_floppy();
+    let mut m = Machine::new(4);
+    m.attach_floppy(img.len() as u64, Box::new(img));
+    let mut c = Canonical::from_pc(m, BootDrive::Floppy);
+    canonical_run_to(&mut c, 100);
+    assert_eq!(c.pc_screen_text(), "Hi42");
+    c.pc_type_text("abc");
+    canonical_run_to(&mut c, 300);
+    assert_eq!(c.pc_screen_text(), "Hi42abc");
+    // Waiting at the keyboard, the processor sleeps between timer ticks.
+    let before = c.insns();
+    canonical_run_to(&mut c, 10_300);
+    assert!(
+        c.insns() - before < 20_000,
+        "{} instructions idle",
+        c.insns() - before
+    );
+}
+
+#[test]
+#[ignore = "needs PC_IMAGES"]
+fn real_images_reach_their_first_screen_on_the_canonical_engine() {
+    let cases: &[(&str, BootDrive, u64, &str)] = &[
+        ("freedos", BootDrive::Floppy, 12_000, r"A:\>"),
+        (
+            "msdos4",
+            BootDrive::Floppy,
+            6_000,
+            "Current date is Thu 11-26-2026",
+        ),
+        ("elks", BootDrive::Hard, 10_000, "login:"),
+        ("mikeos", BootDrive::Cdrom, 6_000, "MikeOS"),
+        ("snowdrop", BootDrive::Floppy, 6_000, "snowshell"),
+        ("bluejay", BootDrive::Floppy, 8_000, "About Blue Jay"),
+    ];
+    for (app, drive, ms, want) in cases {
+        let img = image(app).expect("PC_IMAGES must hold the image");
+        let mut m = Machine::new(32);
+        let len = img.len() as u64;
+        match drive {
+            BootDrive::Floppy => m.attach_floppy(len, Box::new(img)),
+            BootDrive::Hard => m.attach_hard(len, Box::new(img)),
+            BootDrive::Cdrom => m.attach_cdrom(len, Box::new(img)),
+        }
+        let mut c = Canonical::from_pc(m, *drive);
+        canonical_run_to(&mut c, *ms);
+        let text = c.pc_screen_text();
+        assert!(
+            text.contains(want),
+            "{app}:
+{text}"
+        );
+    }
+}

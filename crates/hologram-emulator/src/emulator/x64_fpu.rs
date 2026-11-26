@@ -177,7 +177,7 @@ impl Fpu {
     /// The end of an instruction: its exceptions join the status word. An invalid
     /// operation is reported alone: the processor does not also report a
     /// denormal operand it did not use. An unmasked one sets the summary bits.
-    fn commit(&mut self) {
+    pub(super) fn commit(&mut self) {
         let mut flags = self.pending;
         self.pending = 0;
         if flags & (IE | ZE) != 0 {
@@ -651,7 +651,7 @@ impl Cpu {
         self.fault.is_none()
     }
 
-    fn x87_memory(&mut self, op: u8, ext: u8, rm: Rm, addr: u64) {
+    pub(super) fn x87_memory(&mut self, op: u8, ext: u8, rm: Rm, addr: u64) {
         let mut fpu = self.fpu;
         match (op, ext) {
             // Arithmetic with a memory operand: ST0 = ST0 op m.
@@ -852,7 +852,7 @@ impl Cpu {
         self.fpu = fpu;
     }
 
-    fn x87_register(&mut self, op: u8, ext: u8, i: usize) {
+    pub(super) fn x87_register(&mut self, op: u8, ext: u8, i: usize) {
         let mut fpu = self.fpu;
         match (op, ext) {
             // ST0 = ST0 op ST(i); FCOM/FCOMP ST(i).

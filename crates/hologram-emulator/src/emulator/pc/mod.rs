@@ -22,6 +22,7 @@ pub mod cpu;
 pub mod dev;
 pub mod disk;
 pub mod named;
+mod regs;
 pub mod snapshot;
 
 use alloc::boxed::Box;
@@ -32,6 +33,7 @@ use alloc::vec::Vec;
 use cpu::{fl, Bus};
 pub use cpu::{Cpu, Stop};
 pub use disk::{BlockSource, Disk, Geometry, BLOCK};
+pub use regs::Regs;
 
 /// Virtual nanoseconds per instruction by default: a 100 MIPS processor.
 pub const NS_PER_INSN: u64 = 10;
@@ -75,6 +77,10 @@ pub struct Board {
     pub trace_bios: bool,
     /// Virtual nanoseconds per instruction.
     pub ns_per_insn: u64,
+    /// The processor has an x87 unit: the equipment word and CMOS say so.
+    pub fpu: bool,
+    /// IRQ 0 raised, and taken by the BIOS's timer handler (diagnosis).
+    pub irq0_counts: (u64, u64),
 }
 
 impl Board {
@@ -228,7 +234,12 @@ impl Bus for Board {
             0x40..=0x43 => {
                 self.pit.io_out(port, v8, now);
             }
-            0x60 => self.kbc.write_data(v8),
+            0x60 => {
+                self.kbc.write_data(v8);
+                if self.kbc.reset {
+                    self.note_reset("8042 output port", v8);
+                }
+            }
             0x61 => {
                 self.port61 = v8;
                 self.pit.ch[2].gate = v8 & 1 != 0;
@@ -236,7 +247,7 @@ impl Bus for Board {
             0x64 => {
                 self.kbc.write_cmd(v8);
                 if self.kbc.reset {
-                    self.reset = true;
+                    self.note_reset("8042 command", v8);
                 }
             }
             0x70 => self.cmos.index = v8,
@@ -247,7 +258,7 @@ impl Bus for Board {
             0x92 => {
                 self.port92 = v8 & !1;
                 if v8 & 1 != 0 {
-                    self.reset = true;
+                    self.note_reset("port 92h", v8);
                 }
             }
             0xe9 => self.debug_out.push(v8),
@@ -301,6 +312,8 @@ impl Machine {
             reset: false,
             trace_bios: false,
             ns_per_insn: NS_PER_INSN,
+            fpu: false,
+            irq0_counts: (0, 0),
         };
         board.install_bios();
         Machine {
@@ -353,6 +366,37 @@ impl Machine {
         self.board.boot(&mut self.cpu, drive);
     }
 
+    /// The processor was reset (keyboard controller, port 92h or a triple
+    /// fault). As the AT BIOS does, CMOS shutdown codes 5 and 0Ah resume real
+    /// mode at the far pointer in `0040:0067` with memory kept: the way 286-era
+    /// software returns from protected mode. Any other code reboots, with the
+    /// BIOS's vectors, data area and devices put back as at power-on.
+    fn processor_reset(&mut self) {
+        let code = self.board.cmos.ram[0x0f];
+        self.board.cmos.ram[0x0f] = 0;
+        self.board.kbc.a20 = false;
+        self.board.port92 = 0;
+        if code == 0x05 || code == 0x0a {
+            let mut cpu = Cpu::new();
+            cpu.insns = self.cpu.insns;
+            cpu.r = self.cpu.r;
+            let off = self.board.peek16(0x467);
+            let seg = self.board.peek16(0x469);
+            cpu.set_seg_real(cpu::CS, seg);
+            cpu.ip = off as u32;
+            if code == 0x05 {
+                self.board.pics.io_out(0x20, 0x20);
+            }
+            self.cpu = cpu;
+            return;
+        }
+        let insns = self.cpu.insns;
+        self.board.reset_platform();
+        let d = self.boot;
+        self.power_on(d);
+        self.cpu.insns = insns;
+    }
+
     /// Run at most `max_insns` instructions, or until `ns` of virtual time pass,
     /// whichever is first. A halted processor waits for the next timer event
     /// without running instructions. Returns why it stopped.
@@ -363,8 +407,7 @@ impl Machine {
             if self.board.reset {
                 self.board.reset = false;
                 self.board.kbc.reset = false;
-                let d = self.boot;
-                self.power_on(d);
+                self.processor_reset();
             }
             self.board.tick();
             if self.board.clock_ns >= end_ns {
@@ -454,11 +497,45 @@ impl Machine {
 }
 
 impl Board {
+    /// The guest asked for a processor reset.
+    fn note_reset(&mut self, by: &str, v: u8) {
+        self.reset = true;
+        self.kbc.reset = false;
+        if self.trace_bios {
+            let line = alloc::format!(
+                "reset by {by} ({v:#04x})
+"
+            );
+            self.debug_out.extend_from_slice(line.as_bytes());
+        }
+    }
+
+    /// The devices and BIOS data as at power-on; RAM above the BIOS area is kept.
+    pub(crate) fn reset_platform(&mut self) {
+        let epoch = self.cmos.epoch;
+        let cmos_ram = self.cmos.ram;
+        self.pics = dev::Pics::new();
+        self.pit = dev::Pit::new();
+        let now = self.pit_now();
+        self.pit.next_irq0 = now + 0x10000;
+        self.kbc = dev::Kbc::new();
+        self.cmos = dev::Cmos::new(epoch);
+        self.cmos.ram = cmos_ram;
+        let planes = core::mem::take(&mut self.vga.planes);
+        self.vga = dev::Vga::new();
+        self.vga.planes = planes;
+        self.port61 = 0;
+        self.port92 = 0;
+        self.kbd_e0 = false;
+        self.install_bios();
+    }
+
     /// Bring the devices up to the current virtual time.
     fn tick(&mut self) {
         let now = self.pit_now();
         if now >= self.pit.next_irq0 {
             self.pics.raise(0);
+            self.irq0_counts.0 += 1;
             let p = self.pit.irq0_period();
             // One interrupt per period; a long gap does not queue a burst.
             self.pit.next_irq0 += p * ((now - self.pit.next_irq0) / p + 1);

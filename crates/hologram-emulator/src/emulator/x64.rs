@@ -173,6 +173,9 @@ struct Sys {
     /// config mechanism #1; the config-data port then returns all-ones (an empty
     /// bus — this machine's devices are virtio-mmio, not PCI).
     pci_addr: u32,
+    /// A legacy PC's board (VGA, keyboard controller, CMOS, disks, the host
+    /// BIOS), when the machine was booted as one ([`Cpu::from_pc`]).
+    pc: Option<Box<crate::emulator::pc::Board>>,
 }
 
 impl Sys {
@@ -210,6 +213,7 @@ impl Sys {
             rng: 0x9e37_79b9_7f4a_7c15,
             tdiv: 0,
             pci_addr: 0,
+            pc: None,
         }
     }
 
@@ -292,6 +296,11 @@ struct Pic {
     /// ICW initialization sequence step per chip (0 = idle).
     init_master: u8,
     init_slave: u8,
+    /// In-service levels (legacy PC only): set when an IRQ is taken, cleared by
+    /// its end of interrupt, so a level blocks those of lower priority.
+    in_service: u16,
+    /// OCW3's read select per chip (bit 0 master, bit 1 slave): ISR, not IRR.
+    read_isr: u8,
 }
 
 impl Pic {
@@ -303,6 +312,8 @@ impl Pic {
             base_slave: 0x70,
             init_master: 0,
             init_slave: 0,
+            in_service: 0,
+            read_isr: 0,
         }
     }
     /// Raise IRQ line `n` (0..16) — latch it as requested.
@@ -1008,6 +1019,8 @@ pub struct MmuStats {
 
 #[path = "x64_fpu.rs"]
 mod fpu;
+#[path = "x64_legacy.rs"]
+mod legacy;
 #[path = "x64_pager.rs"]
 mod pager;
 pub use pager::PageSource;
@@ -1182,6 +1195,24 @@ pub struct Cpu {
     /// Indexed by the 12-bit PCID.
     pcid_gen: Vec<u64>,
     sys: Option<Box<Sys>>,
+    /// The machine is a legacy PC ([`Cpu::from_pc`]): outside long mode it runs
+    /// the legacy decoder (`x64_legacy.rs`).
+    legacy: bool,
+    /// Each segment's limit and default size, which only legacy modes use.
+    lseg: [legacy::LSeg; 6],
+    /// The A20 line (legacy PC): when clear, physical bit 20 reads as zero.
+    a20: bool,
+    /// The legacy processor is halted, waiting for an interrupt.
+    halted_legacy: bool,
+    /// The 8254 channel-0 read state (legacy PC): a latched count, and whether
+    /// the next read returns the high byte.
+    lpit: (Option<u16>, bool),
+    /// The task register's selector (legacy `LTR`/`STR`).
+    l_tr: u16,
+    /// The last fault the legacy decoder delivered (vector, CS, IP); diagnosis.
+    l_last_fault: Option<(u8, u16, u32)>,
+    /// The drive a legacy PC boots from.
+    pc_boot: crate::emulator::pc::BootDrive,
 }
 
 /// A page fault latched by the MMU during an instruction's memory access (`#12`):
@@ -1351,6 +1382,14 @@ impl Cpu {
             ifetch_pcid: 0,
             pcid_gen: vec![1; 4096],
             sys: Some(Box::new(Sys::new())),
+            legacy: false,
+            lseg: [legacy::LSeg::default(); 6],
+            a20: true,
+            halted_legacy: false,
+            lpit: (None, false),
+            l_tr: 0,
+            l_last_fault: None,
+            pc_boot: crate::emulator::pc::BootDrive::Floppy,
         }
     }
 
@@ -1361,7 +1400,8 @@ impl Cpu {
         const PG: u64 = 1 << 31;
         const PAE: u64 = 1 << 5;
         const LME: u64 = 1 << 8;
-        self.cr0 & PG != 0 && self.cr4 & PAE != 0 && self.efer & LME != 0
+        self.cr0 & PG != 0
+            && (self.cr4 & PAE != 0 && self.efer & LME != 0 || self.legacy && self.efer & LME == 0)
     }
 
     /// Translate a linear address to a physical one through the 4-level page
@@ -1383,6 +1423,9 @@ impl Cpu {
     /// `write`/`user` shape the error code; when paging is off the address is
     /// physical (the identity-mapped boot core before it installs `CR3`).
     fn walk(&self, vaddr: u64) -> Result<(u64, bool, bool, u64, bool), ()> {
+        if self.legacy && self.efer & (1 << 8) == 0 {
+            return self.walk_legacy(vaddr);
+        }
         // The caller (`translate_acc`/`translate`) checks paging is on. The returned
         // tuple is `(physical address, writable, user-accessible, leaf-entry phys
         // addr)` — the effective R/W and U/S permissions are the AND of those bits
@@ -5188,6 +5231,9 @@ impl Cpu {
     /// and the kernel has installed an IDT. Returns `true` if an interrupt was
     /// taken (the caller then re-enters the run loop at the handler).
     fn take_pending_interrupt(&mut self) -> bool {
+        if self.in_legacy() {
+            return self.take_pending_legacy();
+        }
         if self.rflags & RFLAGS_IF == 0 {
             return false;
         }
@@ -7866,6 +7912,9 @@ impl Cpu {
     /// touched no device and raised nothing. [`Cpu::run`] uses that to know
     /// nothing an interrupt check looks at can have changed.
     fn step_fast(&mut self) -> Result<bool, Halt> {
+        if self.in_legacy() {
+            return self.step_legacy();
+        }
         if !self.fast {
             return self.step().map(|()| false);
         }

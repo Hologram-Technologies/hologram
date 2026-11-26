@@ -28,6 +28,7 @@ fn main() {
     let mut vgabios = None;
     let mut ppm = None;
     let mut snap: Option<String> = None;
+    let mut ram: u32 = 32;
     let mut i = 4;
     while i < args.len() {
         match args[i].as_str() {
@@ -36,11 +37,12 @@ fn main() {
             "--vgabios" => vgabios = Some(args[i + 1].clone()),
             "--ppm" => ppm = Some(args[i + 1].clone()),
             "--snap" => snap = Some(args[i + 1].clone()),
+            "--ram" => ram = args[i + 1].parse().unwrap(),
             _ => panic!("unknown {}", args[i]),
         }
         i += 2;
     }
-    let mut m = Machine::new(32);
+    let mut m = Machine::new(ram);
     if let Some(v) = vgabios {
         let rom = std::fs::read(v).expect("vgabios");
         // Glyph 1 (the smiley) locates each font.
@@ -64,6 +66,76 @@ fn main() {
         BootDrive::Cdrom => m.attach_cdrom(len, Box::new(image)),
     }
     m.board.trace_bios = std::env::var("PCBIOS").is_ok();
+    if std::env::var("PCCANON").is_ok() {
+        // The canonical engine: the x86-64 core, in its legacy modes.
+        let mut c = hologram_emulator::emulator::x64::Cpu::from_pc(m, drive);
+        let t = Instant::now();
+        let until = |c: &mut hologram_emulator::emulator::x64::Cpu, ms: u64| {
+            while c.guest_nanos() < ms * 1_000_000 {
+                // Idle-aware: a halted guest ends the call, and the next one
+                // advances its clock to the next timer tick.
+                let (h, _idle) = c.run_until_idle(200_000);
+                if h == hologram_emulator::emulator::x64::Halt::Halted {
+                    return "halted";
+                }
+            }
+            "budget"
+        };
+        if std::env::var("PCCTRACE").is_ok() {
+            // Step one instruction at a time until the first fault; print the last 60.
+            let mut ring: std::collections::VecDeque<String> = Default::default();
+            for _ in 0..400_000_000u64 {
+                let ip = c.rip();
+                let b = c.peek(ip, 8);
+                ring.push_back(format!(
+                    "{ip:08x} {b:02x?} eax={:08x} ecx={:08x} edx={:08x} esp={:08x}",
+                    c.reg(0),
+                    c.reg(1),
+                    c.reg(2),
+                    c.reg(4)
+                ));
+                if ring.len() > 20000 {
+                    ring.pop_front();
+                }
+                c.run(1);
+                if c.pc_last_fault().is_some() {
+                    break;
+                }
+            }
+            for l in ring {
+                eprintln!("{l}");
+            }
+            eprintln!("fault {:?}", c.pc_last_fault());
+            return;
+        }
+        let mut stop = until(&mut c, at);
+        if let Some(k) = &keys {
+            c.pc_type_text(k);
+        }
+        if ms > at {
+            stop = until(&mut c, ms);
+        }
+        let wall = t.elapsed().as_secs_f64();
+        println!("{}", c.pc_screen_text());
+        eprintln!(
+            "--- canonical stop {stop}  insns {}  wall {wall:.2}s  {:.1} MIPS  virtual {} ms  last fault {:?}",
+            c.insns(),
+            c.insns() as f64 / wall / 1e6,
+            c.guest_nanos() / 1_000_000,
+            c.pc_last_fault()
+        );
+        if let Some((v, cs, ip)) = c.pc_last_fault() {
+            let _ = (v, cs);
+            eprintln!("bytes at last fault ip: {:02x?}", c.peek(u64::from(ip), 12));
+        }
+        if let Some(p) = ppm {
+            let (w, h, px) = c.pc_framebuffer();
+            let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+            out.extend_from_slice(&px);
+            std::fs::write(p, out).unwrap();
+        }
+        return;
+    }
     m.power_on(drive);
     let t = Instant::now();
     let ms_ns = 1_000_000u64;
@@ -131,6 +203,28 @@ fn main() {
         m.cpu.seg[1].sel,
         m.cpu.ip
     );
+    if let Some((v, cs, ip)) = m.cpu.last_fault {
+        let pc = m.cpu.seg[1]
+            .base
+            .wrapping_sub(m.cpu.seg[1].sel as u32 * 16)
+            .wrapping_add((cs as u32) << 4)
+            .wrapping_add(ip);
+        let bytes: Vec<u8> = (0..8)
+            .map(|i| {
+                m.board.peek(
+                    if m.cpu.pmode() {
+                        pc
+                    } else {
+                        ((cs as u32) << 4) + ip
+                    } + i,
+                )
+            })
+            .collect();
+        eprintln!(
+            "faults {}  last #{v} at {cs:04x}:{ip:08x}  bytes {bytes:02x?}  cr0 {:08x}",
+            m.cpu.faults, m.cpu.cr0
+        );
+    }
     if std::env::var("PCDUMP").is_ok() {
         let c = &m.cpu;
         eprintln!(
@@ -144,6 +238,27 @@ fn main() {
         let pc = c.pc();
         let bytes: Vec<u8> = (0..32).map(|i| m.board.peek(pc + i)).collect();
         eprintln!("code at {pc:05x}: {bytes:02x?}");
+        eprintln!(
+            "irq0 raised {} taken {}  pic imr {:02x} isr {:02x} irr {:02x}",
+            m.board.irq0_counts.0,
+            m.board.irq0_counts.1,
+            m.board.pics.m.imr,
+            m.board.pics.m.isr,
+            m.board.pics.m.irr
+        );
+        eprintln!(
+            "pit0 reload {} mode {}  bda ticks {:04x}{:04x}  int08 {:04x}:{:04x}  int1c {:04x}:{:04x}  pit next {}  now {}",
+            m.board.pit.ch[0].reload,
+            m.board.pit.ch[0].mode,
+            m.board.peek16(0x46e),
+            m.board.peek16(0x46c),
+            m.board.peek16(0x22),
+            m.board.peek16(0x20),
+            m.board.peek16(0x72),
+            m.board.peek16(0x70),
+            m.board.pit.next_irq0,
+            m.board.pit_now()
+        );
         eprintln!(
             "pic m irr {:02x} isr {:02x} imr {:02x} | s irr {:02x} isr {:02x} imr {:02x}",
             m.board.pics.m.irr,

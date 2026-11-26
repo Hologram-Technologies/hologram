@@ -9,8 +9,8 @@
 //! keyboard (`16h`), printer (`17h`), boot (`19h`) and time (`1Ah`), plus the
 //! timer (`08h`) and keyboard (`09h`) interrupt handlers.
 
-use super::cpu::{fl, Cpu, CS, DS, EAX, EBX, ECX, EDI, EDX, ES, ESI, ESP, SS};
-use super::{Board, BootDrive};
+use super::cpu::{fl, CS, DS, EAX, EBX, ECX, EDI, EDX, ES, ESI, ESP, SS};
+use super::{Board, BootDrive, Regs};
 
 /// The ROM segment.
 const ROM: u32 = 0xf0000;
@@ -159,12 +159,17 @@ impl Board {
         self.set_mode(3);
     }
 
-    pub(super) fn update_equipment(&mut self) {
-        // Bit 0 floppy present, bits 4-5 = 10 (80x25 colour), bits 6-7 drives-1.
+    pub(crate) fn update_equipment(&mut self) {
+        // Bit 0 floppy present, bit 1 x87 present, bits 4-5 = 10 (80x25 colour),
+        // bits 6-7 drives-1.
         let mut eq: u16 = 0x0020;
         if self.fda.is_some() {
             eq |= 1;
         }
+        if self.fpu {
+            eq |= 2;
+        }
+        self.cmos.ram[0x14] = if self.fpu { 0x0f } else { 0x0d };
         self.poke16(BDA + 0x10, eq);
         self.poke(BDA + 0x75, self.hda.is_some() as u8);
     }
@@ -183,15 +188,14 @@ impl Board {
     }
 
     /// Load the boot sector and hand it the processor, as `INT 19h` does.
-    pub(super) fn boot(&mut self, cpu: &mut Cpu, drive: BootDrive) {
+    pub(crate) fn boot<C: Regs>(&mut self, cpu: &mut C, drive: BootDrive) {
         for s in 0..6 {
             cpu.set_seg_real(s, 0);
         }
-        cpu.r = [0; 8];
-        cpu.r[ESP] = 0x7c00;
-        cpu.ip = 0x7c00;
-        cpu.flags = 0x202;
-        cpu.halted = false;
+        cpu.clear_regs();
+        cpu.set_reg32(ESP, 0x7c00);
+        cpu.set_ip(0x7c00);
+        cpu.set_flags(0x202);
         if drive == BootDrive::Cdrom && self.boot_el_torito(cpu) {
             return;
         }
@@ -206,12 +210,12 @@ impl Board {
         for (i, &b) in sec.iter().enumerate() {
             self.poke(0x7c00 + i as u32, b);
         }
-        cpu.r[EDX] = dl as u32;
+        cpu.set_reg32(EDX, dl as u32);
     }
 
     /// Boot a CD by the El Torito specification: an emulated floppy becomes
     /// drive A; a no-emulation image is loaded where its catalog says.
-    fn boot_el_torito(&mut self, cpu: &mut Cpu) -> bool {
+    fn boot_el_torito<C: Regs>(&mut self, cpu: &mut C) -> bool {
         let Some(cd) = self.cd.as_mut() else {
             return false;
         };
@@ -251,7 +255,7 @@ impl Board {
             for (i, &b) in sec.iter().enumerate() {
                 self.poke(0x7c00 + i as u32, b);
             }
-            cpu.r[EDX] = 0;
+            cpu.set_reg32(EDX, 0);
             return true;
         }
         let mut img = alloc::vec![0u8; count.max(1) * 512];
@@ -263,23 +267,23 @@ impl Board {
             self.poke(at + i as u32, b);
         }
         cpu.set_seg_real(CS, load_seg);
-        cpu.ip = 0;
+        cpu.set_ip(0);
         if load_seg == 0x07c0 {
             cpu.set_seg_real(CS, 0);
-            cpu.ip = 0x7c00;
+            cpu.set_ip(0x7c00);
         }
-        cpu.r[EDX] = 0xe0;
+        cpu.set_reg32(EDX, 0xe0);
         true
     }
 
     /// The host side of the `0F FF nn` trap.
-    pub(super) fn bios_call(&mut self, cpu: &mut Cpu, func: u8) {
+    pub(crate) fn bios_call<C: Regs>(&mut self, cpu: &mut C, func: u8) {
         // A service stub returns with RETF 2, discarding the caller's flags:
         // carry their IF and TF over so interrupts stay as the caller had them.
         if !matches!(func, 0x08 | 0x09 | 0x18 | 0x19) {
-            let sp = cpu.r[ESP] & 0xffff;
-            let stacked = self.peek16(cpu.seg[SS].base + ((sp + 4) & 0xffff)) as u32;
-            cpu.flags = (cpu.flags & !(fl::IF | fl::TF)) | (stacked & (fl::IF | fl::TF));
+            let sp = cpu.reg32(ESP) & 0xffff;
+            let stacked = self.peek16(cpu.seg_base(SS) + ((sp + 4) & 0xffff)) as u32;
+            cpu.set_flags((cpu.flags() & !(fl::IF | fl::TF)) | (stacked & (fl::IF | fl::TF)));
         }
         if self.trace_bios && !matches!(func, 0x08 | 0x09 | 0x16) {
             let line = alloc::format!(
@@ -317,24 +321,25 @@ impl Board {
         }
     }
 
-    fn set_cf(cpu: &mut Cpu, on: bool) {
+    fn set_cf<C: Regs>(cpu: &mut C, on: bool) {
         if on {
-            cpu.flags |= fl::CF
+            cpu.set_flags(cpu.flags() | fl::CF)
         } else {
-            cpu.flags &= !fl::CF
+            cpu.set_flags(cpu.flags() & !fl::CF)
         }
     }
-    fn set_zf(cpu: &mut Cpu, on: bool) {
+    fn set_zf<C: Regs>(cpu: &mut C, on: bool) {
         if on {
-            cpu.flags |= fl::ZF
+            cpu.set_flags(cpu.flags() | fl::ZF)
         } else {
-            cpu.flags &= !fl::ZF
+            cpu.set_flags(cpu.flags() & !fl::ZF)
         }
     }
 
     // ---- timer ---------------------------------------------------------------
 
     fn irq0(&mut self) {
+        self.irq0_counts.1 += 1;
         let mut t = self.peek16(BDA + 0x6c) as u32 | (self.peek16(BDA + 0x6e) as u32) << 16;
         t += 1;
         if t >= 0x1800b0 {
@@ -349,7 +354,7 @@ impl Board {
         }
     }
 
-    fn int1a(&mut self, cpu: &mut Cpu) {
+    fn int1a<C: Regs>(&mut self, cpu: &mut C) {
         let ah = cpu.r8(4);
         let bcd = |v: u64| -> u8 { ((v / 10) << 4 | (v % 10)) as u8 };
         let secs = self.clock_ns / 1_000_000_000 + self.cmos.epoch;
@@ -394,7 +399,7 @@ impl Board {
 
     // ---- keyboard --------------------------------------------------------------
 
-    fn irq1(&mut self, cpu: &mut Cpu) {
+    fn irq1<C: Regs>(&mut self, cpu: &mut C) {
         let sc = cpu.r8(0);
         if sc == 0xe0 {
             self.kbd_e0 = true;
@@ -464,7 +469,7 @@ impl Board {
         true
     }
 
-    fn int16(&mut self, cpu: &mut Cpu) {
+    fn int16<C: Regs>(&mut self, cpu: &mut C) {
         let ah = cpu.r8(4);
         let start = self.peek16(BDA + 0x80);
         let end = self.peek16(BDA + 0x82);
@@ -529,10 +534,10 @@ impl Board {
         }
     }
 
-    fn int13(&mut self, cpu: &mut Cpu) {
+    fn int13<C: Regs>(&mut self, cpu: &mut C) {
         let ah = cpu.r8(4);
         let dl = cpu.r8(2);
-        let status = |b: &mut Board, cpu: &mut Cpu, st: u8| {
+        let status = |b: &mut Board, cpu: &mut C, st: u8| {
             cpu.set_r8(4, st);
             Self::set_cf(cpu, st != 0);
             if dl & 0x80 != 0 {
@@ -583,7 +588,7 @@ impl Board {
                     return;
                 }
                 let lba = ((cyl * g.heads + head) * g.spt + sec - 1) as u64;
-                let buf = cpu.seg[ES].base.wrapping_add(cpu.r16(EBX) as u32);
+                let buf = cpu.seg_base(ES).wrapping_add(cpu.r16(EBX) as u32);
                 let (done, st) = self.transfer(dl, ah, lba, count, buf);
                 cpu.set_r8(0, done as u8);
                 status(self, cpu, st);
@@ -611,8 +616,7 @@ impl Board {
                             3
                         },
                     );
-                    cpu.seg[ES].sel = 0xf000;
-                    cpu.seg[ES].base = ROM;
+                    cpu.set_seg_real(ES, 0xf000);
                     cpu.set_r16(EDI, DPT);
                 } else {
                     cpu.set_r8(2, 1);
@@ -644,7 +648,7 @@ impl Board {
                 }
             }
             0x42 | 0x43 => {
-                let p = cpu.seg[DS].base.wrapping_add(cpu.r16(ESI) as u32);
+                let p = cpu.seg_base(DS).wrapping_add(cpu.r16(ESI) as u32);
                 let count = self.peek16(p + 2) as u32;
                 let off = self.peek16(p + 4) as u32;
                 let seg = self.peek16(p + 6) as u32;
@@ -662,7 +666,7 @@ impl Board {
                 status(self, cpu, st);
             }
             0x48 => {
-                let p = cpu.seg[DS].base.wrapping_add(cpu.r16(ESI) as u32);
+                let p = cpu.seg_base(DS).wrapping_add(cpu.r16(ESI) as u32);
                 let d = self.disk_for(dl).unwrap();
                 let g = d.geom;
                 let n = d.sectors();
@@ -683,7 +687,7 @@ impl Board {
             }
             0x4b => {
                 // Terminate disk emulation: report the boot CD's specification packet.
-                let p = cpu.seg[DS].base.wrapping_add(cpu.r16(ESI) as u32);
+                let p = cpu.seg_base(DS).wrapping_add(cpu.r16(ESI) as u32);
                 self.poke(p, 0x13);
                 self.poke(p + 1, 0);
                 self.poke(p + 2, dl);
@@ -754,7 +758,7 @@ impl Board {
 
     // ---- system ------------------------------------------------------------------
 
-    fn int15(&mut self, cpu: &mut Cpu) {
+    fn int15<C: Regs>(&mut self, cpu: &mut C) {
         let ah = cpu.r8(4);
         let ram = self.ram.len() as u32;
         Self::set_cf(cpu, false);
@@ -773,7 +777,7 @@ impl Board {
             0x86 | 0x90 | 0x91 => cpu.set_r8(4, 0),
             0x87 => {
                 // Block move between descriptors in the GDT at ES:SI.
-                let g = cpu.seg[ES].base.wrapping_add(cpu.r16(ESI) as u32);
+                let g = cpu.seg_base(ES).wrapping_add(cpu.r16(ESI) as u32);
                 let base = |b: &Board, d: u32| -> u32 {
                     b.peek16(d + 2) as u32
                         | (b.peek(d + 4) as u32) << 16
@@ -790,8 +794,7 @@ impl Board {
             }
             0x88 => cpu.set_r16(EAX, ((ram >> 10) - 1024).min(0xfc00) as u16),
             0xc0 => {
-                cpu.seg[ES].sel = 0xf000;
-                cpu.seg[ES].base = ROM;
+                cpu.set_seg_real(ES, 0xf000);
                 cpu.set_r16(EBX, CONFIG);
                 cpu.set_r8(4, 0);
             }
@@ -803,29 +806,29 @@ impl Board {
                 cpu.set_r16(EBX, above as u16);
                 cpu.set_r16(EDX, above as u16);
             }
-            0xe8 if cpu.r8(0) == 0x20 && cpu.r[EDX] == 0x534d_4150 => {
+            0xe8 if cpu.r8(0) == 0x20 && cpu.reg32(EDX) == 0x534d_4150 => {
                 let map: [(u64, u64, u32); 4] = [
                     (0, 0x9fc00, 1),
                     (0x9fc00, 0x400, 2),
                     (0xf0000, 0x10000, 2),
                     (0x100000, ram as u64 - 0x100000, 1),
                 ];
-                let i = cpu.r[EBX] as usize;
+                let i = cpu.reg32(EBX) as usize;
                 if i >= map.len() {
                     Self::set_cf(cpu, true);
                     return;
                 }
                 let (b, l, t) = map[i];
-                let p = cpu.seg[ES].base.wrapping_add(cpu.r16(EDI) as u32);
+                let p = cpu.seg_base(ES).wrapping_add(cpu.r16(EDI) as u32);
                 for k in 0..4 {
                     self.poke16(p + k * 2, (b >> (16 * k)) as u16);
                     self.poke16(p + 8 + k * 2, (l >> (16 * k)) as u16);
                 }
                 self.poke16(p + 16, t as u16);
                 self.poke16(p + 18, 0);
-                cpu.r[EAX] = 0x534d_4150;
-                cpu.r[ECX] = 20;
-                cpu.r[EBX] = if i + 1 < map.len() { i as u32 + 1 } else { 0 };
+                cpu.set_reg32(EAX, 0x534d_4150);
+                cpu.set_reg32(ECX, 20);
+                cpu.set_reg32(EBX, if i + 1 < map.len() { i as u32 + 1 } else { 0 });
             }
             _ => {
                 cpu.set_r8(4, 0x86);
@@ -1131,7 +1134,7 @@ impl Board {
         }
     }
 
-    fn int10(&mut self, cpu: &mut Cpu) {
+    fn int10<C: Regs>(&mut self, cpu: &mut C) {
         let ah = cpu.r8(4);
         let al = cpu.r8(0);
         let bh = cpu.r8(7);
@@ -1267,15 +1270,14 @@ impl Board {
             0x11 => {
                 if al == 0x30 {
                     let (seg, off, h) = match bh {
-                        0 => (cpu.seg[ES].sel, cpu.r16(cpu::EBP), self.peek(BDA + 0x85)),
+                        0 => (cpu.seg_sel(ES), cpu.r16(cpu::EBP), self.peek(BDA + 0x85)),
                         1 => (0x0000, 0x010c, 8),
                         2 | 5 | 6 | 7 => (0xc000, (FONT16 - 0xc0000) as u16, 16),
                         3 => (0xc000, (FONT8 - 0xc0000) as u16, 8),
                         4 => (0xc000, (FONT8 - 0xc0000 + 1024) as u16, 8),
                         _ => (0xc000, (FONT16 - 0xc0000) as u16, 16),
                     };
-                    cpu.seg[ES].sel = seg;
-                    cpu.seg[ES].base = (seg as u32) << 4;
+                    cpu.set_seg_real(ES, seg);
                     cpu.set_r16(cpu::EBP, off);
                     cpu.set_r16(ECX, h as u16);
                     cpu.set_r8(2, self.rows() as u8 - 1);
@@ -1294,7 +1296,7 @@ impl Board {
                 let page = bh & 7;
                 let mut n = cpu.r16(ECX) as u32;
                 let dx = cpu.r16(EDX);
-                let mut src = cpu.seg[ES].base.wrapping_add(cpu.r16(cpu::EBP) as u32);
+                let mut src = cpu.seg_base(ES).wrapping_add(cpu.r16(cpu::EBP) as u32);
                 let (save_r, save_c) = self.cursor(page);
                 self.set_cursor(page, (dx >> 8) as u32, (dx & 0xff) as u32);
                 let with_attr = al & 2 != 0;
@@ -1352,7 +1354,7 @@ impl Board {
         self.set_cursor(page, row, col);
     }
 
-    fn int10_palette(&mut self, cpu: &mut Cpu) {
+    fn int10_palette<C: Regs>(&mut self, cpu: &mut C) {
         let al = cpu.r8(0);
         let bl = cpu.r8(3);
         let bh = cpu.r8(7);
@@ -1360,7 +1362,7 @@ impl Board {
             0x00 => self.vga.attr[(bl & 0x1f) as usize] = bh,
             0x01 => self.vga.attr[0x11] = bh,
             0x02 => {
-                let p = cpu.seg[ES].base.wrapping_add(cpu.r16(EDX) as u32);
+                let p = cpu.seg_base(ES).wrapping_add(cpu.r16(EDX) as u32);
                 for i in 0..16 {
                     self.vga.attr[i] = self.peek(p + i as u32);
                 }
@@ -1375,7 +1377,7 @@ impl Board {
             0x12 => {
                 let start = cpu.r16(EBX) as usize;
                 let n = cpu.r16(ECX) as usize;
-                let p = cpu.seg[ES].base.wrapping_add(cpu.r16(EDX) as u32);
+                let p = cpu.seg_base(ES).wrapping_add(cpu.r16(EDX) as u32);
                 for k in 0..n {
                     let i = (start + k) & 0xff;
                     for c in 0..3 {
@@ -1393,7 +1395,7 @@ impl Board {
             0x17 => {
                 let start = cpu.r16(EBX) as usize;
                 let n = cpu.r16(ECX) as usize;
-                let p = cpu.seg[ES].base.wrapping_add(cpu.r16(EDX) as u32);
+                let p = cpu.seg_base(ES).wrapping_add(cpu.r16(EDX) as u32);
                 for k in 0..n {
                     let i = (start + k) & 0xff;
                     for c in 0..3 {
