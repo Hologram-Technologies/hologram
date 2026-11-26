@@ -1131,6 +1131,8 @@ pub struct Cpu {
     jit_hot: u32,
     /// What the compiled blocks did, counted; not machine state.
     jit_stats: jit::BlockStats,
+    /// `jit_stats.module_bytes` at the last flush ([`Cpu::flush_compiled`]).
+    jit_flushed_bytes: u64,
     /// When asked for: the instructions run outside compiled blocks in quiet
     /// stretches, by opcode and why no block took them. Not machine state.
     jit_census: Option<BTreeMap<(u8, u16), u64>>,
@@ -1313,6 +1315,7 @@ impl Cpu {
             jit_insns: 0,
             jit_hot: jit::HOT,
             jit_stats: jit::BlockStats::default(),
+            jit_flushed_bytes: 0,
             jit_census: None,
             stop_on_idle: false,
             idle_hit: false,
@@ -6458,6 +6461,179 @@ impl Cpu {
             0xd6 => {
                 let (reg, rm) = self.modrm(rex);
                 self.xmm_store_lo(rm, self.xmm[reg] as u64, 8);
+            }
+            // CMPPS/CMPPD/CMPSS/CMPSD imm8: each lane compared by the predicate
+            // (EQ, LT, LE, UNORD, NEQ, NLT, NLE, ORD) becomes all ones or zero.
+            // Scalar forms change the low lane only.
+            0xc2 => {
+                let (reg, rm) = self.modrm(rex);
+                let imm = self.fetch_u8();
+                let holds = |a: f64, b: f64| -> bool {
+                    let unordered = a.is_nan() || b.is_nan();
+                    match imm & 7 {
+                        0 => a == b,
+                        1 => a < b,
+                        2 => a <= b,
+                        3 => unordered,
+                        4 => a != b || unordered,
+                        5 => !(a < b),
+                        6 => !(a <= b),
+                        _ => !unordered,
+                    }
+                };
+                let d = self.xmm[reg];
+                if f2 {
+                    let b = f64::from_bits(self.xmm_load_rm_lo(rm, 8));
+                    let r = if holds(f64::from_bits(d as u64), b) {
+                        u64::MAX
+                    } else {
+                        0
+                    };
+                    self.xmm[reg] = (d & !u128::from(u64::MAX)) | u128::from(r);
+                } else if f3 {
+                    let b = f32::from_bits(self.xmm_load_rm_lo(rm, 4) as u32);
+                    let a = f32::from_bits(d as u32);
+                    let r = if holds(f64::from(a), f64::from(b)) {
+                        u32::MAX
+                    } else {
+                        0
+                    };
+                    self.xmm[reg] = (d & !0xffff_ffffu128) | u128::from(r);
+                } else if p66 {
+                    let s = self.xmm_load_rm(rm);
+                    let mut out = 0u128;
+                    for l in 0..2 {
+                        let a = f64::from_bits((d >> (l * 64)) as u64);
+                        let b = f64::from_bits((s >> (l * 64)) as u64);
+                        if holds(a, b) {
+                            out |= u128::from(u64::MAX) << (l * 64);
+                        }
+                    }
+                    self.xmm[reg] = out;
+                } else {
+                    let s = self.xmm_load_rm(rm);
+                    let mut out = 0u128;
+                    for l in 0..4 {
+                        let a = f32::from_bits((d >> (l * 32)) as u32);
+                        let b = f32::from_bits((s >> (l * 32)) as u32);
+                        if holds(f64::from(a), f64::from(b)) {
+                            out |= u128::from(u32::MAX) << (l * 32);
+                        }
+                    }
+                    self.xmm[reg] = out;
+                }
+            }
+            // CVTDQ2PD (F3) · CVTTPD2DQ (66, truncate) · CVTPD2DQ (F2, round): two
+            // int32 lanes and two doubles, either way; a double out of range (or
+            // NaN) gives the "integer indefinite", 0x8000_0000.
+            0xe6 => {
+                let (reg, rm) = self.modrm(rex);
+                if f3 {
+                    let src = self.xmm_load_rm_lo(rm, 8);
+                    let lo = f64::from(src as u32 as i32).to_bits();
+                    let hi = f64::from((src >> 32) as u32 as i32).to_bits();
+                    self.xmm[reg] = u128::from(lo) | (u128::from(hi) << 64);
+                } else if p66 || f2 {
+                    let src = self.xmm_load_rm(rm);
+                    let int = |d: f64| -> u32 {
+                        let r = if f2 { libm::rint(d) } else { libm::trunc(d) };
+                        if r >= -2_147_483_648.0 && r < 2_147_483_648.0 {
+                            r as i32 as u32
+                        } else {
+                            0x8000_0000
+                        }
+                    };
+                    let lo = int(f64::from_bits(src as u64));
+                    let hi = int(f64::from_bits((src >> 64) as u64));
+                    self.xmm[reg] = u128::from(lo) | (u128::from(hi) << 32);
+                } else {
+                    return Err(Halt::Undefined(start));
+                }
+            }
+            // RSQRTPS/SS · RCPPS/SS: approximations on hardware (12 bits); exact here,
+            // which is within what they promise.
+            0x52 | 0x53 => {
+                let (reg, rm) = self.modrm(rex);
+                let f = |x: f32| -> f32 {
+                    if op2 == 0x52 {
+                        1.0 / libm::sqrtf(x)
+                    } else {
+                        1.0 / x
+                    }
+                };
+                let d = self.xmm[reg];
+                if f3 {
+                    let b = f32::from_bits(self.xmm_load_rm_lo(rm, 4) as u32);
+                    self.xmm[reg] = (d & !0xffff_ffffu128) | u128::from(f(b).to_bits());
+                } else {
+                    let s = self.xmm_load_rm(rm);
+                    let mut out = 0u128;
+                    for l in 0..4 {
+                        let b = f32::from_bits((s >> (l * 32)) as u32);
+                        out |= u128::from(f(b).to_bits()) << (l * 32);
+                    }
+                    self.xmm[reg] = out;
+                }
+            }
+            // MOVNTPS/MOVNTPD (2B) · MOVNTDQ (66 E7): stores that skip the cache,
+            // which this core does not have.
+            0x2b | 0xe7 => {
+                let (reg, rm) = self.modrm(rex);
+                if matches!(rm, Rm::Reg(_)) {
+                    return Err(Halt::Undefined(start));
+                }
+                self.xmm_store_rm(rm, self.xmm[reg]);
+            }
+            // MOVNTI m32/m64, r: a plain store here.
+            0xc3 => {
+                let (reg, rm) = self.modrm(rex);
+                if matches!(rm, Rm::Reg(_)) {
+                    return Err(Halt::Undefined(start));
+                }
+                let size = if rex & 0x8 != 0 { 8 } else { 4 };
+                self.store_rm(rm, size, self.r[reg]);
+            }
+            // MASKMOVDQU (66): the bytes of reg whose mask byte has its top bit set,
+            // stored at [rdi].
+            0xf7 => {
+                let (reg, rm) = self.modrm(rex);
+                let mask = self.xmm_load_rm(rm).to_le_bytes();
+                let bytes = self.xmm[reg].to_le_bytes();
+                let at = self.r[RDI];
+                for i in 0..16 {
+                    if mask[i] & 0x80 != 0 {
+                        self.wr(at.wrapping_add(i as u64), 1, u64::from(bytes[i]));
+                    }
+                }
+            }
+            // PACKSSWB (63) · PACKSSDW (6B): signed saturation to half the width.
+            0x63 => {
+                let (reg, rm) = self.modrm(rex);
+                let a = to_words(self.xmm[reg]);
+                let b = to_words(self.xmm_load_rm(rm));
+                let sat = |w: u16| -> u8 { (w as i16).clamp(-128, 127) as i8 as u8 };
+                let mut o = [0u8; 16];
+                for i in 0..8 {
+                    o[i] = sat(a[i]);
+                    o[8 + i] = sat(b[i]);
+                }
+                self.xmm[reg] = u128::from_le_bytes(o);
+            }
+            0x6b => {
+                let (reg, rm) = self.modrm(rex);
+                let a = to_dwords(self.xmm[reg]);
+                let b = to_dwords(self.xmm_load_rm(rm));
+                let sat = |d: u32| -> u16 { (d as i32).clamp(-32768, 32767) as i16 as u16 };
+                let mut o = [0u16; 8];
+                for i in 0..4 {
+                    o[i] = sat(a[i]);
+                    o[4 + i] = sat(b[i]);
+                }
+                let mut v = 0u128;
+                for (i, w) in o.iter().enumerate() {
+                    v |= u128::from(*w) << (i * 16);
+                }
+                self.xmm[reg] = v;
             }
             // SHUFPS/SHUFPD imm8.
             0xc6 => {

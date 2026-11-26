@@ -185,3 +185,78 @@ fn the_x87_unit_gives_what_this_processor_gives() {
         failures.join("\n")
     );
 }
+
+/// CMPSD and CMPPS make each lane all ones where the predicate holds, zero
+/// where not; a NaN is unordered, so equal to nothing.
+#[test]
+fn sse_compares_give_masks() {
+    let mut data = [0u8; 128];
+    data[0..8].copy_from_slice(&1.0f64.to_le_bytes());
+    data[8..16].copy_from_slice(&2.0f64.to_le_bytes());
+    for (i, v) in [1.0f32, 2.0, f32::NAN, 4.0].iter().enumerate() {
+        data[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, v) in [1.0f32, 3.0, f32::NAN, 4.0].iter().enumerate() {
+        data[48 + i * 4..52 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let code = [
+        0xf2, 0x0f, 0x10, 0x07, // movsd xmm0, [rdi]
+        0xf2, 0x0f, 0x10, 0x4f, 0x08, // movsd xmm1, [rdi+8]
+        0xf2, 0x0f, 0xc2, 0xc1, 0x01, // cmpltsd xmm0, xmm1
+        0xf2, 0x0f, 0x11, 0x47, 0x10, // movsd [rdi+16], xmm0
+        0xf2, 0x0f, 0xc2, 0x4f, 0x08, 0x01, // cmpltsd xmm1, [rdi+8] (2 < 2: no)
+        0xf2, 0x0f, 0x11, 0x4f, 0x18, // movsd [rdi+24], xmm1
+        0x0f, 0x10, 0x57, 0x20, // movups xmm2, [rdi+32]
+        0x0f, 0x10, 0x5f, 0x30, // movups xmm3, [rdi+48]
+        0x0f, 0xc2, 0xd3, 0x00, // cmpeqps xmm2, xmm3
+        0x0f, 0x11, 0x57, 0x40, // movups [rdi+64], xmm2
+        0xf4, // hlt
+    ];
+    emulated(&code, &mut data);
+    assert_eq!(data[16..24], [0xff; 8], "1 < 2");
+    assert_eq!(data[24..32], [0; 8], "2 < 2 does not hold");
+    assert_eq!(data[64..68], [0xff; 4]);
+    assert_eq!(data[68..72], [0; 4]);
+    assert_eq!(data[72..76], [0; 4], "NaN equals nothing");
+    assert_eq!(data[76..80], [0xff; 4]);
+}
+
+/// CVTDQ2PD, CVTTPD2DQ (with a double out of range), PACKSSWB and PACKSSDW.
+#[test]
+fn sse2_conversions_and_signed_packs() {
+    let mut data = [0u8; 128];
+    data[0..4].copy_from_slice(&(-7i32).to_le_bytes());
+    data[4..8].copy_from_slice(&123_456i32.to_le_bytes());
+    data[16..24].copy_from_slice(&(-2.75f64).to_le_bytes());
+    data[24..32].copy_from_slice(&1e12f64.to_le_bytes());
+    for (i, w) in [300i16, -300, 5, -5, 127, -128, 0, 1].iter().enumerate() {
+        data[32 + i * 2..34 + i * 2].copy_from_slice(&w.to_le_bytes());
+    }
+    for (i, d) in [70_000i32, -70_000, 9, -9].iter().enumerate() {
+        data[48 + i * 4..52 + i * 4].copy_from_slice(&d.to_le_bytes());
+    }
+    let code = [
+        0xf3, 0x0f, 0xe6, 0x07, // cvtdq2pd xmm0, [rdi]
+        0x66, 0x0f, 0x11, 0x47, 0x40, // movupd [rdi+64], xmm0
+        0x66, 0x0f, 0xe6, 0x4f, 0x10, // cvttpd2dq xmm1, [rdi+16]
+        0x66, 0x0f, 0xd6, 0x4f, 0x50, // movq [rdi+80], xmm1
+        0x66, 0x0f, 0x6f, 0x57, 0x20, // movdqa xmm2, [rdi+32]
+        0x66, 0x0f, 0x63, 0xd2, // packsswb xmm2, xmm2
+        0x66, 0x0f, 0xd6, 0x57, 0x58, // movq [rdi+88], xmm2
+        0x66, 0x0f, 0x6f, 0x5f, 0x30, // movdqa xmm3, [rdi+48]
+        0x66, 0x0f, 0x6b, 0xdb, // packssdw xmm3, xmm3
+        0x66, 0x0f, 0xd6, 0x5f, 0x60, // movq [rdi+96], xmm3
+        0xf4, // hlt
+    ];
+    emulated(&code, &mut data);
+    let f64_at = |at: usize| f64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    let i32_at = |at: usize| i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    assert_eq!((f64_at(64), f64_at(72)), (-7.0, 123_456.0));
+    assert_eq!((i32_at(80), i32_at(84) as u32), (-2, 0x8000_0000));
+    assert_eq!(data[88..96], [127, 128, 5, 251, 127, 128, 0, 1]);
+    let words: Vec<i16> = data[96..104]
+        .chunks(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert_eq!(words, [32767, -32768, 9, -9]);
+}

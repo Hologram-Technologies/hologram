@@ -2241,11 +2241,13 @@ export function hx64_install_module(module, memory, table, rd, wr, count) {
     return 0;
   }
 }
-export function hx64_install_block(bytes, memory, table, rd, wr) {
+// A block, put in the table at `at` (a place an earlier block left) or, when
+// `at` is 0, at a new place. The place, or 0.
+export function hx64_install_block(bytes, memory, table, rd, wr, at) {
   try {
     if (!env) env = { memory, rd: table.get(rd), wr: table.get(wr) };
     const block = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env }).exports.block;
-    const at = table.grow(1);
+    if (at === 0) at = table.grow(1);
     table.set(at, block);
     return at;
   } catch (e) {
@@ -2253,10 +2255,21 @@ export function hx64_install_block(bytes, memory, table, rd, wr) {
     return 0;
   }
 }
+// The blocks at these places are let go, so their modules can be collected.
+export function hx64_clear_blocks(table, places) {
+  for (const at of places) table.set(at, null);
+}
 "#)]
 extern "C" {
-    fn hx64_install_block(bytes: &[u8], memory: &JsValue, table: &JsValue, rd: u32, wr: u32)
-        -> u32;
+    fn hx64_install_block(
+        bytes: &[u8],
+        memory: &JsValue,
+        table: &JsValue,
+        rd: u32,
+        wr: u32,
+        at: u32,
+    ) -> u32;
+    fn hx64_clear_blocks(table: &JsValue, places: &[u32]);
     fn hx64_install_module(
         module: &JsValue,
         memory: &JsValue,
@@ -2281,11 +2294,14 @@ extern "C" fn hx64_wr(cpu: *mut x64::Cpu, addr: u64, value: u64, size: u32) -> u
 
 /// Compiled blocks, instantiated by the page and called through the function
 /// table. A block is named by the BLAKE3 label of its module, so the same code
-/// compiled again is the block already made.
+/// compiled again is the block already made. Places in the table that blocks
+/// were let go from ([`x64::BlockHost::forget_all`]) are used again, so the
+/// table, and the code it keeps alive, stays as large as the core's budget.
 struct PageBlocks {
     memory: JsValue,
     table: JsValue,
     known: std::collections::HashMap<Kappa, u32>,
+    free: Vec<u32>,
 }
 
 thread_local! {
@@ -2319,14 +2335,17 @@ impl x64::BlockHost for PageBlocks {
             });
         });
         // On wasm32 a function pointer is its index in the function table.
+        let reuse = self.free.pop();
         let at = hx64_install_block(
             module,
             &self.memory,
             &self.table,
             hx64_rd as *const () as usize as u32,
             hx64_wr as *const () as usize as u32,
+            reuse.unwrap_or(0),
         );
         if at == 0 {
+            self.free.extend(reuse);
             return None;
         }
         self.known.insert(label, at);
@@ -2339,6 +2358,12 @@ impl x64::BlockHost for PageBlocks {
         let f: extern "C" fn(*mut x64::Cpu, u32, u32, u32) -> u32 =
             unsafe { core::mem::transmute(block as usize) };
         f(cpu, room, entry, before)
+    }
+
+    fn forget_all(&mut self) {
+        let places: Vec<u32> = self.known.drain().map(|(_, at)| at).collect();
+        hx64_clear_blocks(&self.table, &places);
+        self.free.extend(places);
     }
 }
 
@@ -2362,6 +2387,8 @@ impl<F: FnMut()> Drop for Defer<F> {
 pub struct X64Workspace {
     cpu: x64::Cpu,
     halted: bool,
+    /// Why it stopped, once it has.
+    halt: Option<x64::Halt>,
     console_cursor: usize,
     /// The router seam, present when the guest's egress is carried by an external
     /// router (the extension / a node) over the egress protocol (net parity with
@@ -2380,7 +2407,9 @@ impl X64Workspace {
     /// A machine resumed by name first fetches the pages it has not reached.
     pub fn suspend(&mut self) -> Result<Vec<u8>, JsValue> {
         if !self.cpu.materialize() {
-            return Err(JsValue::from_str("the machine's RAM could not all be fetched, so it cannot be suspended"));
+            return Err(JsValue::from_str(
+                "the machine's RAM could not all be fetched, so it cannot be suspended",
+            ));
         }
         Ok(self.cpu.snapshot())
     }
@@ -2395,7 +2424,9 @@ impl X64Workspace {
     #[wasm_bindgen(js_name = suspendNamed)]
     pub fn suspend_named(&mut self) -> Result<js_sys::Array, JsValue> {
         if !self.cpu.materialize() {
-            return Err(JsValue::from_str("the machine's RAM could not all be fetched"));
+            return Err(JsValue::from_str(
+                "the machine's RAM could not all be fetched",
+            ));
         }
         let store = MemKappaStore::new();
         let manifest = self.cpu.suspend_into(&store).map_err(js_err)?;
@@ -2409,7 +2440,11 @@ impl X64Workspace {
                 pieces.push(&js_sys::Uint8Array::from(&bytes[..]));
             }
         }
-        Ok(js_sys::Array::of3(&js_sys::Uint8Array::from(&manifest[..]), &labels, &pieces))
+        Ok(js_sys::Array::of3(
+            &js_sys::Uint8Array::from(&manifest[..]),
+            &labels,
+            &pieces,
+        ))
     }
 
     /// Resume from a manifest [`suspend_named`] gave, with nothing of RAM or the
@@ -2423,9 +2458,17 @@ impl X64Workspace {
     /// [`suspend_named`]: X64Workspace::suspend_named
     /// [`provide_page`]: X64Workspace::provide_page
     #[wasm_bindgen(js_name = resumeLazy)]
-    pub fn resume_lazy(manifest: &[u8], disk: js_sys::Function, page: js_sys::Function) -> Result<X64Workspace, JsValue> {
-        let store = Box::new(PageStore { held: MemKappaStore::new(), fetch: disk });
-        let cpu = x64::Cpu::resume_lazy(manifest, store, Box::new(PagePages { fetch: page })).map_err(js_err)?;
+    pub fn resume_lazy(
+        manifest: &[u8],
+        disk: js_sys::Function,
+        page: js_sys::Function,
+    ) -> Result<X64Workspace, JsValue> {
+        let store = Box::new(PageStore {
+            held: MemKappaStore::new(),
+            fetch: disk,
+        });
+        let cpu = x64::Cpu::resume_lazy(manifest, store, Box::new(PagePages { fetch: page }))
+            .map_err(js_err)?;
         Ok(X64Workspace::routed(cpu))
     }
 
@@ -2530,6 +2573,7 @@ impl X64Workspace {
         Ok(X64Workspace {
             cpu,
             halted: false,
+            halt: None,
             console_cursor: 0,
             router: Some(router),
         })
@@ -2640,6 +2684,7 @@ impl X64Workspace {
         Ok(X64Workspace {
             cpu,
             halted: false,
+            halt: None,
             console_cursor: 0,
             router: Some(router),
         })
@@ -2654,8 +2699,14 @@ impl X64Workspace {
     /// The shared workspace (tag `hsworkspace`) is attached too; a guest that
     /// declares its device (`virtio_mmio.device=0x200@0xd0000200:10`) can mount it.
     #[wasm_bindgen(js_name = bootWithInitrd)]
-    pub fn boot_with_initrd(kernel: &[u8], initrd: &[u8], disk: Vec<u8>, cmdline: &str) -> X64Workspace {
-        let mut cpu = x64::Cpu::boot_linux_initrd(512 * 1024 * 1024, kernel, initrd, Some(disk), cmdline);
+    pub fn boot_with_initrd(
+        kernel: &[u8],
+        initrd: &[u8],
+        disk: Vec<u8>,
+        cmdline: &str,
+    ) -> X64Workspace {
+        let mut cpu =
+            x64::Cpu::boot_linux_initrd(512 * 1024 * 1024, kernel, initrd, Some(disk), cmdline);
         cpu.attach_workspace(&[]);
         // The network card: a guest that declares `virtio_mmio.device=0x200@0xd0000400:12` drives it.
         cpu.attach_net(Box::new(net::NoEgress));
@@ -2669,9 +2720,17 @@ impl X64Workspace {
     ///
     /// [`displayMode`]: X64Workspace::display_mode
     /// [`framebuffer`]: X64Workspace::framebuffer
+    /// `ram_bytes` is the machine's RAM, 512 MiB when left out.
     #[wasm_bindgen(js_name = bootWithInitrdDisplay)]
-    pub fn boot_with_initrd_display(kernel: &[u8], initrd: &[u8], disk: Vec<u8>, cmdline: &str) -> X64Workspace {
-        let mut cpu = x64::Cpu::boot_linux_initrd_display(512 * 1024 * 1024, kernel, initrd, Some(disk), cmdline);
+    pub fn boot_with_initrd_display(
+        kernel: &[u8],
+        initrd: &[u8],
+        disk: Vec<u8>,
+        cmdline: &str,
+        ram_bytes: Option<f64>,
+    ) -> X64Workspace {
+        let ram = ram_bytes.map_or(512 * 1024 * 1024, |b| b as usize);
+        let mut cpu = x64::Cpu::boot_linux_initrd_display(ram, kernel, initrd, Some(disk), cmdline);
         cpu.attach_workspace(&[]);
         cpu.attach_net(Box::new(net::NoEgress));
         X64Workspace::routed(cpu)
@@ -2693,7 +2752,8 @@ impl X64Workspace {
     /// without a display's input.
     #[wasm_bindgen(js_name = inputEvent)]
     pub fn input_event(&mut self, device: u32, kind: u16, code: u16, value: i32) -> bool {
-        self.cpu.input_event(device as usize, kind, code, value as u32)
+        self.cpu
+            .input_event(device as usize, kind, code, value as u32)
     }
 
     /// The display's framebuffer, as a view of this module's memory (not a
@@ -2716,7 +2776,13 @@ impl X64Workspace {
             cpu.attach_net(Box::new(egress));
             router
         });
-        X64Workspace { cpu, halted: false, console_cursor: 0, router }
+        X64Workspace {
+            cpu,
+            halted: false,
+            halt: None,
+            console_cursor: 0,
+            router,
+        }
     }
 
     /// Boot a devcontainer from an **in-RAM** assembled rootfs (`rootfs`) — the
@@ -2740,6 +2806,7 @@ impl X64Workspace {
         Ok(X64Workspace {
             cpu,
             halted: false,
+            halt: None,
             console_cursor: 0,
             router: Some(router),
         })
@@ -2754,6 +2821,7 @@ impl X64Workspace {
             memory: wasm_bindgen::memory(),
             table: wasm_bindgen::function_table(),
             known: std::collections::HashMap::new(),
+            free: Vec::new(),
         })));
     }
 
@@ -2785,7 +2853,10 @@ impl X64Workspace {
     /// [`enableCompiledBlocks`]: X64Workspace::enable_compiled_blocks
     #[wasm_bindgen(js_name = installCompiled)]
     pub fn install_compiled(&mut self, module: &JsValue, index: &[u8]) -> bool {
-        let Some(count) = index.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) else {
+        let Some(count) = index
+            .get(..4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        else {
             return false;
         };
         let first = hx64_install_module(
@@ -2817,10 +2888,35 @@ impl X64Workspace {
         if self.halted {
             return true;
         }
-        if !matches!(self.cpu.run(budget as u64), x64::Halt::OutOfBudget) {
+        let halt = self.cpu.run(budget as u64);
+        if !matches!(halt, x64::Halt::OutOfBudget) {
             self.halted = true;
+            self.halt = Some(halt);
         }
         self.halted
+    }
+
+    /// Why the machine stopped, once it has: `"halted"` (a `hlt` with
+    /// interrupts off), `"undefined <rip> <bytes>"` (an instruction this core
+    /// does not have, and the 16 bytes there), or `"page-missing <index>"`.
+    /// `undefined` while it runs.
+    #[wasm_bindgen(js_name = haltReason)]
+    #[must_use]
+    pub fn halt_reason(&self) -> Option<String> {
+        Some(match self.halt? {
+            x64::Halt::OutOfBudget => return None,
+            x64::Halt::Halted => "halted".into(),
+            x64::Halt::Undefined(rip) => {
+                let bytes: String = self
+                    .cpu
+                    .peek(rip, 16)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                format!("undefined {rip:#x} {bytes}")
+            }
+            x64::Halt::PageMissing(index) => format!("page-missing {index}"),
+        })
     }
 
     /// [`run`](X64Workspace::run), but it also stops early when the guest goes
@@ -2837,6 +2933,7 @@ impl X64Workspace {
         let (halt, idle) = self.cpu.run_until_idle(budget as u64);
         if !matches!(halt, x64::Halt::OutOfBudget) {
             self.halted = true;
+            self.halt = Some(halt);
             return 2;
         }
         u32::from(idle)
@@ -2877,7 +2974,7 @@ impl X64Workspace {
              \"moduleBytes\":{},\"refused\":{},\"codeChanged\":{},\"roomShort\":{},\
              \"fetchMiss\":{},\"reads\":{},\"writes\":{},\"refusedAccesses\":{},\
              \"rechecks\":{},\"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3},\
-             \"exitsSamePage\":{},\"exitsCompiled\":{},\"exitsOther\":{},\"pages\":{}}}",
+             \"exitsSamePage\":{},\"exitsCompiled\":{},\"exitsOther\":{},\"pages\":{},\"flushes\":{}}}",
             s.runs,
             s.empty_runs,
             s.stopped_early,
@@ -2898,7 +2995,8 @@ impl X64Workspace {
             s.exits_same_page,
             s.exits_compiled,
             s.exits_other,
-            s.pages
+            s.pages,
+            s.flushes
         )
     }
 
@@ -3087,14 +3185,24 @@ unsafe impl Send for PageStore {}
 unsafe impl Sync for PageStore {}
 
 impl KappaStore for PageStore {
-    fn put(&self, axis: &str, bytes: &[u8]) -> Result<hologram_space::KappaLabel71, hologram_space::StoreError> {
+    fn put(
+        &self,
+        axis: &str,
+        bytes: &[u8],
+    ) -> Result<hologram_space::KappaLabel71, hologram_space::StoreError> {
         self.held.put(axis, bytes)
     }
-    fn get(&self, kappa: &hologram_space::KappaLabel71) -> Result<Option<Bytes>, hologram_space::StoreError> {
+    fn get(
+        &self,
+        kappa: &hologram_space::KappaLabel71,
+    ) -> Result<Option<Bytes>, hologram_space::StoreError> {
         if let Some(bytes) = self.held.get(kappa)? {
             return Ok(Some(bytes));
         }
-        let Ok(value) = self.fetch.call1(&JsValue::NULL, &JsValue::from_str(kappa.as_str())) else {
+        let Ok(value) = self
+            .fetch
+            .call1(&JsValue::NULL, &JsValue::from_str(kappa.as_str()))
+        else {
             return Ok(None);
         };
         if value.is_undefined() || value.is_null() {
@@ -3116,7 +3224,10 @@ impl KappaStore for PageStore {
     fn pin(&self, kappa: &hologram_space::KappaLabel71) -> Result<(), hologram_space::StoreError> {
         self.held.pin(kappa)
     }
-    fn unpin(&self, kappa: &hologram_space::KappaLabel71) -> Result<(), hologram_space::StoreError> {
+    fn unpin(
+        &self,
+        kappa: &hologram_space::KappaLabel71,
+    ) -> Result<(), hologram_space::StoreError> {
         self.held.unpin(kappa)
     }
     fn iterate(&self) -> Vec<hologram_space::KappaLabel71> {
@@ -3142,7 +3253,14 @@ struct PagePages {
 impl x64::PageSource for PagePages {
     fn page(&mut self, index: u64, digest: &[u8; 32]) -> Option<Vec<u8>> {
         let label = hologram_space::piece::blake3_kappa(digest);
-        let value = self.fetch.call2(&JsValue::NULL, &JsValue::from_f64(index as f64), &JsValue::from_str(label.as_str())).ok()?;
+        let value = self
+            .fetch
+            .call2(
+                &JsValue::NULL,
+                &JsValue::from_f64(index as f64),
+                &JsValue::from_str(label.as_str()),
+            )
+            .ok()?;
         if value.is_undefined() || value.is_null() {
             return None;
         }

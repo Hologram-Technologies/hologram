@@ -104,6 +104,10 @@ pub trait BlockHost {
     fn install_many(&mut self, _module: &[u8], _count: u32) -> Option<u32> {
         None
     }
+    /// Every block installed so far is no longer needed: the core holds none
+    /// of their names, and the host may reuse them. A host whose blocks hold
+    /// memory lets it go here.
+    fn forget_all(&mut self) {}
     /// Run a block over `cpu` from its piece `entry`, allowing it `room` instructions, with
     /// `before` (what ran before it in this run, as the block returns it) as its fourth parameter: its
     /// registers, `rip` and `rflags` are the block's state, and its `env.rd` /
@@ -149,7 +153,16 @@ pub struct BlockStats {
     pub exits_other: u64,
     /// Distinct pages of guest code compiled (by address and frame).
     pub pages: u64,
+    /// Times every compiled block was let go, its code budget spent.
+    pub flushes: u64,
 }
+
+/// WebAssembly compiled since the last flush, in bytes, before every compiled
+/// block is let go: a machine whose code keeps changing (a long `apk add`
+/// installing new programs into pages freed by old ones) would otherwise keep
+/// every module it ever made, and its host runs out of code space (V8 stops at
+/// 4 GiB of machine code).
+pub const CODE_BUDGET: u64 = 64 << 20;
 
 /// A compiled run of guest instructions.
 pub(super) struct Block {
@@ -1917,6 +1930,23 @@ impl Cpu {
         self.code_bits = Vec::new();
     }
 
+    /// Let every compiled block go: the pages compiled, the dispatch slots and
+    /// the addresses' heat are forgotten, and the host may reuse its blocks.
+    /// The machine runs on as before, compiling again what it reaches again.
+    pub fn flush_compiled(&mut self) {
+        if let Some(host) = self.blocks.as_mut() {
+            host.forget_all();
+        }
+        self.dispatch_bump();
+        self.jit_cache.fill(Slot::EMPTY);
+        self.jit_pages.clear();
+        self.jit_page_index.clear();
+        self.code_bits.clear();
+        self.jtlb_bump();
+        self.jit_flushed_bytes = self.jit_stats.module_bytes;
+        self.jit_stats.flushes += 1;
+    }
+
     /// How many times an address must be reached before it is compiled. Making
     /// a block costs its host real time, so this is the host's to choose.
     pub fn set_block_heat(&mut self, times: u32) {
@@ -2680,6 +2710,14 @@ impl Cpu {
                 self.jit_cache[at].heat = heat + 1;
                 return 0;
             }
+            if self.jit_stats.module_bytes - self.jit_flushed_bytes > CODE_BUDGET {
+                let keep = self.jit_cache[at];
+                self.flush_compiled();
+                self.jit_cache[at] = Slot {
+                    page: NO_BLOCK,
+                    ..keep
+                };
+            }
             if !(self.compile_entry(start, p) && self.link(at, start, p)) {
                 self.jit_cache[at].heat = REFUSED;
                 self.jit_stats.refused += 1;
@@ -3379,6 +3417,44 @@ mod tests {
         assert_eq!(blocks.r, plain.r);
         assert_eq!(blocks.insns, plain.insns);
         assert!(plain.r[3] > 1000 + 7 * 500, "the new code ran");
+    }
+
+    /// Letting every compiled block go mid-run changes nothing the machine
+    /// does: it compiles again what it reaches again, and ends as the
+    /// interpreter does.
+    #[test]
+    fn a_machine_runs_on_the_same_after_its_compiled_code_is_let_go() {
+        let code = [
+            0xb8, 0x01, 0x00, 0x00, 0x00, // 00 top: mov eax, 1
+            0x01, 0xc3, // 05 add ebx, eax
+            0x49, 0x83, 0xef, 0x01, // 07 sub r15, 1
+            0x0f, 0x85, 0xef, 0xff, 0xff, 0xff, // 0b jnz top
+            0xf4, // 11 hlt
+        ];
+        let build = || {
+            let mut cpu = Cpu::new(RAM);
+            cpu.load_at(CODE, &code);
+            cpu.r[RSP] = STACK;
+            cpu.r[15] = 20_000;
+            cpu.rflags = 2;
+            cpu
+        };
+        let (mut plain, mut blocks) = (build(), build());
+        blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
+        for _ in 0..10 {
+            plain.run(4321);
+            blocks.run(4321);
+            assert_eq!((blocks.rip, blocks.r), (plain.rip, plain.r));
+            blocks.flush_compiled();
+        }
+        assert_eq!(plain.run(1_000_000), Halt::Halted);
+        assert_eq!(blocks.run(1_000_000), Halt::Halted);
+        assert_eq!(blocks.r, plain.r);
+        assert_eq!(blocks.insns, plain.insns);
+        let stats = blocks.block_stats();
+        assert_eq!(stats.flushes, 10);
+        assert!(stats.compiles > 10, "compiled again after each flush");
+        assert!(blocks.block_insns() > 40_000, "and ran compiled");
     }
 
     /// A loop whose body and branches are in one region goes round inside one
