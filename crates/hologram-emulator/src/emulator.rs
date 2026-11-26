@@ -54,6 +54,11 @@ pub mod aarch64;
 /// `virtio`/κ-disk device substrate. Conformance: `CC-43`.
 pub mod x64;
 
+/// The **legacy PC** — a 16/32-bit IA-32 machine with the AT platform and a
+/// host-answered BIOS, for the DOS, Windows and hobby-OS images the v86 shelf
+/// carries. Beside the long-mode core, not inside it.
+pub mod pc;
+
 /// The shared virtio-mmio device bus: the substrate-backed `virtio` devices and
 /// their split-virtqueue servicing, used by **both** the RISC-V and AArch64
 /// machines (one κ-disk/9p/NAT implementation, two thin MMIO transports).

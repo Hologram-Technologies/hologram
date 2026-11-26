@@ -1,0 +1,235 @@
+//! The legacy PC: boot, determinism, suspend and resume by name, and refusal of
+//! a piece that is not what its name says.
+//!
+//! The tests marked `#[ignore]` boot real images from the Hologram app shelf;
+//! they need `PC_IMAGES` to name a folder of them (`<app>.img`), which this
+//! repository does not ship.
+
+use hologram_emulator::emulator::pc::named::{self, FetchFn, NamedDisk, Pieces, Region};
+use hologram_emulator::emulator::pc::{BootDrive, Machine};
+
+const MS: u64 = 1_000_000;
+
+/// A boot sector: prints "Hi", then 6 * 7 through MUL and AAM, then echoes
+/// every key it reads.
+fn echo_floppy() -> Vec<u8> {
+    let code: [u8; 42] = [
+        0xb8, 0x48, 0x0e, // mov ax, 0e48h ('H')
+        0xcd, 0x10, // int 10h
+        0xb0, 0x69, // mov al, 'i'
+        0xcd, 0x10, // int 10h
+        0xb0, 0x06, // mov al, 6
+        0xb3, 0x07, // mov bl, 7
+        0xf6, 0xe3, // mul bl
+        0xd4, 0x0a, // aam
+        0x05, 0x30, 0x30, // add ax, 3030h
+        0x50, // push ax
+        0x88, 0xe0, // mov al, ah
+        0xb4, 0x0e, // mov ah, 0eh
+        0xcd, 0x10, // int 10h
+        0x58, // pop ax
+        0xb4, 0x0e, // mov ah, 0eh
+        0xcd, 0x10, // int 10h
+        0xb4, 0x00, // L: mov ah, 0
+        0xcd, 0x16, // int 16h
+        0xb4, 0x0e, // mov ah, 0eh
+        0xcd, 0x10, // int 10h
+        0xeb, 0xf6, // jmp L
+    ];
+    let mut img = vec![0u8; 1_474_560];
+    img[..code.len()].copy_from_slice(&code);
+    img[510] = 0x55;
+    img[511] = 0xaa;
+    img
+}
+
+fn machine_with(img: Vec<u8>) -> Machine {
+    let mut m = Machine::new(4);
+    m.attach_floppy(img.len() as u64, Box::new(img));
+    m.power_on(BootDrive::Floppy);
+    m
+}
+
+fn root_name(m: &Machine) -> named::Name {
+    named::name_of(&m.snapshot().0)
+}
+
+#[test]
+fn a_boot_sector_runs_through_the_bios() {
+    let mut m = machine_with(echo_floppy());
+    m.run_for(100 * MS, u64::MAX);
+    assert_eq!(m.screen_text(), "Hi42");
+    m.type_text("abc");
+    m.run_for(100 * MS, u64::MAX);
+    assert_eq!(m.screen_text(), "Hi42abc");
+}
+
+#[test]
+fn a_machine_waiting_for_a_key_runs_almost_nothing() {
+    let mut m = machine_with(echo_floppy());
+    m.run_for(10_000 * MS, u64::MAX);
+    // Ten virtual seconds idle at the keyboard: the processor halts between
+    // timer ticks instead of spinning.
+    assert!(m.cpu.insns < 10_000, "{} instructions", m.cpu.insns);
+}
+
+#[test]
+fn the_same_inputs_give_the_same_machine() {
+    let run = || {
+        let mut m = machine_with(echo_floppy());
+        m.run_for(50 * MS, u64::MAX);
+        m.type_text("hologram");
+        m.run_for(500 * MS, u64::MAX);
+        root_name(&m)
+    };
+    assert_eq!(run(), run());
+}
+
+#[test]
+fn a_machine_resumed_by_name_runs_on_as_the_original() {
+    let mut a = machine_with(echo_floppy());
+    a.run_for(200 * MS, u64::MAX);
+    let (root, pieces) = a.snapshot();
+
+    let mut b = Machine::new(4);
+    let img = echo_floppy();
+    b.attach_floppy(img.len() as u64, Box::new(img));
+    b.resume(&root, pieces.clone()).expect("resume");
+    assert_eq!(named::name_of(&b.snapshot().0), named::name_of(&root));
+
+    for m in [&mut a, &mut b] {
+        m.type_text("same");
+        m.run_for(300 * MS, u64::MAX);
+    }
+    assert_eq!(a.screen_text(), "Hi42same");
+    assert_eq!(root_name(&a), root_name(&b));
+}
+
+#[test]
+fn a_snapshot_shares_its_rom_pages_with_every_other() {
+    let a = machine_with(echo_floppy());
+    let mut other = echo_floppy();
+    other[5..9].copy_from_slice(&[0xb0, 0x6f, 0xcd, 0x10]); // prints "Ho"
+    let mut b = machine_with(other);
+    b.run_for(10 * MS, u64::MAX);
+    let (_, pa) = a.snapshot();
+    let (_, pb) = b.snapshot();
+    // Two different machines: the BIOS ROM page (the stubs at F000:E000) is
+    // one piece, stored once, whatever runs above it.
+    let rom = named::name_of(&a.board.ram[0xfe000..0xff000]);
+    assert!(pa.contains_key(&rom) && pb.contains_key(&rom));
+    assert_ne!(
+        named::name_of(&a.board.ram[0x7000..0x8000]),
+        named::name_of(&b.board.ram[0x7000..0x8000])
+    );
+    // A machine is a handful of pieces: everything else is zero and never stored.
+    assert!(pa.len() < 16, "{} pieces", pa.len());
+}
+
+#[test]
+fn a_block_that_is_not_its_name_is_refused() {
+    let img = echo_floppy();
+    let mut pieces = Pieces::new();
+    let region = Region::build(&img, &mut pieces);
+    assert_eq!(Region::decode(&region.encode()), Some(region.clone()));
+
+    // Honest pieces boot.
+    let mut ok = Machine::new(4);
+    ok.attach_floppy(
+        img.len() as u64,
+        Box::new(NamedDisk::new(region.clone(), pieces.clone())),
+    );
+    ok.power_on(BootDrive::Floppy);
+    ok.run_for(100 * MS, u64::MAX);
+    assert_eq!(ok.screen_text(), "Hi42");
+
+    // A forged boot block, served under the real block's name, is refused.
+    let mut forged = pieces.clone();
+    let mut d = NamedDisk::new(region.clone(), pieces);
+    let boot_name = d.block_name(0).unwrap();
+    let mut bad = img[..4096].to_vec();
+    bad[1] = 0x4e; // 'N'
+    forged.insert(boot_name, bad);
+    let mut nd = NamedDisk::new(
+        region,
+        FetchFn(move |n: &named::Name| forged.get(n).cloned()),
+    );
+    let mut out = [0u8; 4096];
+    assert!(!hologram_emulator::emulator::pc::BlockSource::read_block(
+        &mut nd, 0, &mut out
+    ));
+    assert_eq!(nd.traffic.refused, 1);
+}
+
+// ---- real images ---------------------------------------------------------------
+
+fn image(app: &str) -> Option<Vec<u8>> {
+    let dir = std::env::var("PC_IMAGES").ok()?;
+    std::fs::read(format!("{dir}/{app}.img")).ok()
+}
+
+fn boot_real(app: &str, drive: BootDrive, ms: u64) -> Machine {
+    let img = image(app).expect("PC_IMAGES must hold the image");
+    let mut m = Machine::new(32);
+    let len = img.len() as u64;
+    match drive {
+        BootDrive::Floppy => m.attach_floppy(len, Box::new(img)),
+        BootDrive::Hard => m.attach_hard(len, Box::new(img)),
+        BootDrive::Cdrom => m.attach_cdrom(len, Box::new(img)),
+    }
+    m.power_on(drive);
+    m.run_for(ms * MS, u64::MAX);
+    m
+}
+
+#[test]
+#[ignore = "needs PC_IMAGES"]
+fn real_images_reach_their_first_screen() {
+    let cases: &[(&str, BootDrive, u64, &str)] = &[
+        ("freedos", BootDrive::Floppy, 12_000, "A:\\>"),
+        ("86dos", BootDrive::Floppy, 2_000, "Enter today's date"),
+        (
+            "msdos4",
+            BootDrive::Floppy,
+            6_000,
+            "Current date is Thu 11-26-2026",
+        ),
+        ("pcmos", BootDrive::Floppy, 8_000, "is the current date"),
+        ("leetos", BootDrive::Floppy, 8_000, "KERNEL>"),
+        ("chip4504", BootDrive::Floppy, 4_000, "Everything OK"),
+        ("bootos", BootDrive::Floppy, 1_000, "bootOS"),
+        ("ibm-exploring", BootDrive::Floppy, 6_000, "P e r s o n a l"),
+        ("elks", BootDrive::Hard, 10_000, "login:"),
+        ("mikeos", BootDrive::Cdrom, 6_000, "MikeOS"),
+    ];
+    for (app, drive, ms, want) in cases {
+        let m = boot_real(app, *drive, *ms);
+        assert!(
+            m.screen_text().contains(want),
+            "{app}:\n{}",
+            m.screen_text()
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs PC_IMAGES"]
+fn freedos_resumed_by_name_takes_a_command_as_the_original() {
+    let mut a = boot_real("freedos", BootDrive::Floppy, 12_000);
+    let (root, pieces) = a.snapshot();
+    let img = image("freedos").unwrap();
+    let mut b = Machine::new(32);
+    b.attach_floppy(img.len() as u64, Box::new(img));
+    b.resume(&root, pieces).expect("resume");
+    for m in [&mut a, &mut b] {
+        m.type_text("ver\r");
+        m.run_for(3_000 * MS, u64::MAX);
+    }
+    assert!(
+        a.screen_text().contains("FreeCom version"),
+        "{}",
+        a.screen_text()
+    );
+    assert_eq!(a.screen_text(), b.screen_text());
+    assert_eq!(root_name(&a), root_name(&b));
+}

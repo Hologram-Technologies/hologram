@@ -15,6 +15,9 @@ hologram-space = { workspace = true }
 libm = { workspace = true }
 # The x87 unit's 80-bit extended arithmetic, exactly rounded (LLVM's APFloat, ported to Rust).
 rustc_apfloat = "=0.2.3"
+# BLAKE3 names for the legacy PC's disk blocks, RAM pages and snapshots (the same
+# 4 KiB units the x86-64 machine names). Portable Rust, no_std.
+blake3 = { version = ">=1.8, <2", default-features = false }
 spin = { workspace = true }
 # `codemodule` heap (feature-gated): the no_std wasm container's global allocator. Optional so it is
 # absent from every non-codemodule build.

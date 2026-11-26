@@ -28,6 +28,7 @@
 //! reads and edits environment content by κ — the documented launch experience,
 //! realized on the browser peer.
 
+mod pc;
 mod webrtc;
 mod wsnet;
 

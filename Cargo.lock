@@ -1762,6 +1762,7 @@ dependencies = [
 name = "hologram-emulator"
 version = "0.14.0"
 dependencies = [
+ "blake3",
  "dlmalloc",
  "hologram-space",
  "libm",
