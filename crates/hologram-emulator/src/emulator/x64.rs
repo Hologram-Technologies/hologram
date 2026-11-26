@@ -119,6 +119,8 @@ struct Sys {
     virtionet: Option<super::VirtioNet>,
     /// The display, when the machine was booted with one ([`Cpu::boot_linux_initrd_display`]).
     display: Option<Display>,
+    /// Its keyboard and tablet (virtio-input), with the display.
+    input: [Option<Input>; 2],
     /// The host side of the in-process loopback bridge (ADR-020, `CC-33`
     /// parity), when the workbench dials guest listeners; `None` until
     /// [`Cpu::enable_loopback`] attaches it.
@@ -193,6 +195,7 @@ impl Sys {
             virtio9p: None,
             virtionet: None,
             display: None,
+            input: [None, None],
             loopback: None,
             idtr: (0, 0),
             gdtr: (0, 0),
@@ -540,6 +543,241 @@ const VIRTIO_NET_END: u64 = 0xD000_0600;
 /// the VGA ports at 0x400, the DISPI registers at 0x500, the QEMU extension at 0x600.
 const DISPLAY_BASE: u64 = 0xD000_1000;
 const DISPLAY_END: u64 = 0xD000_2000;
+/// The keyboard and the tablet (virtio-mmio, virtio-input), and their lines.
+const INPUT_BASE: [u64; 2] = [0xD000_0800, 0xD000_0A00];
+const INPUT_IRQ: [u8; 2] = [13, 14];
+/// The tablet's axes run 0 to this.
+pub const TABLET_MAX: u32 = 0x7fff;
+
+/// A **virtio-input** device (virtio 1.x, device 18) over virtio-mmio: a
+/// keyboard (every key code) or a tablet (absolute X and Y, three buttons, a
+/// wheel). Linux's `virtio_input` makes each an evdev device. The host hands it
+/// events ([`Cpu::input_event`]); each goes into a buffer the guest posted on
+/// the event queue, 8 bytes: type, code, value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Input {
+    tablet: bool,
+    status: u32,
+    device_features_sel: u32,
+    driver_features_sel: u32,
+    driver_features: [u32; 2],
+    queue_sel: u32,
+    queue_num: [u32; 2],
+    queue_ready: [u32; 2],
+    desc_addr: [u64; 2],
+    avail_addr: [u64; 2],
+    used_addr: [u64; 2],
+    last_avail: [u16; 2],
+    interrupt_status: u32,
+    /// The configuration query the driver selected (select, subsel).
+    select: u8,
+    subsel: u8,
+    /// Events waiting for a buffer (not machine state: a snapshot drops them).
+    pending: alloc::collections::VecDeque<[u8; 8]>,
+}
+
+impl Input {
+    fn new(tablet: bool) -> Self {
+        Input {
+            tablet,
+            status: 0,
+            device_features_sel: 0,
+            driver_features_sel: 0,
+            driver_features: [0; 2],
+            queue_sel: 0,
+            queue_num: [0; 2],
+            queue_ready: [0; 2],
+            desc_addr: [0; 2],
+            avail_addr: [0; 2],
+            used_addr: [0; 2],
+            last_avail: [0; 2],
+            interrupt_status: 0,
+            select: 0,
+            subsel: 0,
+            pending: alloc::collections::VecDeque::new(),
+        }
+    }
+
+    /// The answer to the selected configuration query (virtio 1.2, 5.8.4).
+    fn config(&self) -> Vec<u8> {
+        let bits = |codes: &[u16]| {
+            let mut b = vec![
+                0u8;
+                codes
+                    .iter()
+                    .map(|c| usize::from(*c) / 8 + 1)
+                    .max()
+                    .unwrap_or(0)
+            ];
+            for c in codes {
+                b[usize::from(*c) / 8] |= 1 << (c % 8);
+            }
+            b
+        };
+        match (self.select, self.subsel, self.tablet) {
+            (0x01, _, false) => b"holospace keyboard".to_vec(),
+            (0x01, _, true) => b"holospace tablet".to_vec(),
+            // ID_DEVIDS: bus virtual (6), vendor, product, version.
+            (0x03, _, t) => [6u16, 0x1af4, 0x0001 + u16::from(t), 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            // EV_BITS
+            (0x11, 0x01, false) => bits(&(1..=248).collect::<Vec<u16>>()), // EV_KEY: every key
+            (0x11, 0x01, true) => bits(&[0x110, 0x111, 0x112]), // BTN_LEFT, RIGHT, MIDDLE
+            (0x11, 0x02, true) => bits(&[0x08]),                // EV_REL: REL_WHEEL
+            (0x11, 0x03, true) => bits(&[0x00, 0x01]),          // EV_ABS: X, Y
+            // ABS_INFO for X and Y: min, max, fuzz, flat, res.
+            (0x12, 0x00 | 0x01, true) => [0u32, TABLET_MAX, 0, 0, 0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn read(&self, off: u64) -> u64 {
+        let q = self.queue_sel.min(1) as usize;
+        match off {
+            0x000 => 0x7472_6976,
+            0x004 => 2,
+            0x008 => 18, // input
+            0x00c => 0x554d_4551,
+            0x010 => u64::from(self.device_features_sel == 1), // VERSION_1
+            0x034 => 64,
+            0x044 => u64::from(self.queue_ready[q]),
+            0x060 => u64::from(self.interrupt_status),
+            0x070 => u64::from(self.status),
+            0x0fc => 0,
+            0x100 => u64::from(self.select),
+            0x101 => u64::from(self.subsel),
+            0x102 => self.config().len().min(128) as u64,
+            _ if (0x108..0x188).contains(&off) => {
+                u64::from(*self.config().get((off - 0x108) as usize).unwrap_or(&0))
+            }
+            _ => 0,
+        }
+    }
+
+    /// A register written; `true` when the event queue was notified.
+    fn write(&mut self, off: u64, value: u32) -> bool {
+        let q = self.queue_sel.min(1) as usize;
+        match off {
+            0x014 => self.device_features_sel = value,
+            0x020 => self.driver_features[self.driver_features_sel.min(1) as usize] = value,
+            0x024 => self.driver_features_sel = value,
+            0x030 => self.queue_sel = value,
+            0x038 => self.queue_num[q] = value,
+            0x044 => self.queue_ready[q] = value,
+            0x050 => return value == 0,
+            0x064 => self.interrupt_status &= !value,
+            0x070 => {
+                self.status = value;
+                if value == 0 {
+                    // A reset.
+                    *self = Input {
+                        tablet: self.tablet,
+                        ..Input::new(self.tablet)
+                    };
+                }
+            }
+            0x080 => self.desc_addr[q] = (self.desc_addr[q] & !0xffff_ffff) | u64::from(value),
+            0x084 => {
+                self.desc_addr[q] = (self.desc_addr[q] & 0xffff_ffff) | (u64::from(value) << 32)
+            }
+            0x090 => self.avail_addr[q] = (self.avail_addr[q] & !0xffff_ffff) | u64::from(value),
+            0x094 => {
+                self.avail_addr[q] = (self.avail_addr[q] & 0xffff_ffff) | (u64::from(value) << 32)
+            }
+            0x0a0 => self.used_addr[q] = (self.used_addr[q] & !0xffff_ffff) | u64::from(value),
+            0x0a4 => {
+                self.used_addr[q] = (self.used_addr[q] & 0xffff_ffff) | (u64::from(value) << 32)
+            }
+            0x100 => self.select = value as u8,
+            0x101 => self.subsel = value as u8,
+            _ => {}
+        }
+        false
+    }
+
+    /// Put waiting events in buffers the guest posted; `true` when any went.
+    fn deliver(&mut self, mem: &mut super::devbus::GuestRam) -> bool {
+        let qsz = self.queue_num[0] as u16;
+        if self.queue_ready[0] == 0 || qsz == 0 {
+            return false;
+        }
+        let mut sent = false;
+        while let Some(ev) = self.pending.front().copied() {
+            let avail_idx = mem.rd16(self.avail_addr[0] + 2);
+            if self.last_avail[0] == avail_idx {
+                break; // no buffer: the event waits
+            }
+            let slot = self.last_avail[0] % qsz;
+            let head = mem.rd16(self.avail_addr[0] + 4 + 2 * u64::from(slot));
+            let addr = mem.rd64(self.desc_addr[0] + 16 * u64::from(head));
+            mem.write_bytes(addr, &ev);
+            let used_idx = mem.rd16(self.used_addr[0] + 2);
+            let ring = self.used_addr[0] + 4 + 8 * u64::from(used_idx % qsz);
+            mem.wr32(ring, u32::from(head));
+            mem.wr32(ring + 4, 8);
+            mem.wr16(self.used_addr[0] + 2, used_idx.wrapping_add(1));
+            self.last_avail[0] = self.last_avail[0].wrapping_add(1);
+            self.pending.pop_front();
+            sent = true;
+        }
+        if sent {
+            self.interrupt_status |= 1;
+        }
+        sent
+    }
+
+    fn snapshot_into(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(self.tablet));
+        for v in [
+            self.status,
+            self.device_features_sel,
+            self.driver_features_sel,
+            self.driver_features[0],
+            self.driver_features[1],
+            self.queue_sel,
+            self.interrupt_status,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for q in 0..2 {
+            out.extend_from_slice(&self.queue_num[q].to_le_bytes());
+            out.extend_from_slice(&self.queue_ready[q].to_le_bytes());
+            out.extend_from_slice(&self.desc_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.avail_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.used_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.last_avail[q].to_le_bytes());
+        }
+        out.push(self.select);
+        out.push(self.subsel);
+    }
+
+    fn restore(r: &mut super::SnapshotReader) -> Result<Self, super::SnapshotError> {
+        let mut d = Input::new(r.u8()? != 0);
+        d.status = r.u32()?;
+        d.device_features_sel = r.u32()?;
+        d.driver_features_sel = r.u32()?;
+        d.driver_features = [r.u32()?, r.u32()?];
+        d.queue_sel = r.u32()?;
+        d.interrupt_status = r.u32()?;
+        for q in 0..2 {
+            d.queue_num[q] = r.u32()?;
+            d.queue_ready[q] = r.u32()?;
+            d.desc_addr[q] = r.u64()?;
+            d.avail_addr[q] = r.u64()?;
+            d.used_addr[q] = r.u64()?;
+            d.last_avail[q] = r.u16()?;
+        }
+        d.select = r.u8()?;
+        d.subsel = r.u8()?;
+        Ok(d)
+    }
+}
+
 /// The end of every device window under `VIRTIO_BLK_BASE`.
 const DEVICES_END: u64 = DISPLAY_END;
 /// The display's framebuffer: this much at the top of RAM below the device
@@ -2806,6 +3044,13 @@ impl Cpu {
                 .as_ref()
                 .map_or(0, |d| d.read(pa - DISPLAY_BASE, _width));
         }
+        for (i, base) in INPUT_BASE.iter().enumerate() {
+            if (*base..base + 0x200).contains(&pa) {
+                return self.sys().input[i]
+                    .as_ref()
+                    .map_or(0, |d| d.read(pa - base));
+            }
+        }
         0
     }
 
@@ -2826,6 +3071,16 @@ impl Cpu {
         } else if (DISPLAY_BASE..DISPLAY_END).contains(&pa) {
             if let Some(d) = self.sys_mut().display.as_mut() {
                 d.write(pa - DISPLAY_BASE, value);
+            }
+        } else if let Some(i) = INPUT_BASE
+            .iter()
+            .position(|b| (*b..b + 0x200).contains(&pa))
+        {
+            let notified = self.sys_mut().input[i]
+                .as_mut()
+                .is_some_and(|d| d.write(pa - INPUT_BASE[i], value as u32));
+            if notified {
+                self.deliver_input(i);
             }
         }
     }
@@ -3124,6 +3379,46 @@ impl Cpu {
     #[must_use]
     pub fn display_mode(&self) -> Option<(u32, u32, u32, u32, u32)> {
         self.sys.as_ref()?.display.as_ref()?.mode()
+    }
+
+    /// An input event from the host: `device` 0 the keyboard, 1 the tablet;
+    /// `kind`, `code` and `value` as Linux's evdev has them (EV_KEY 1, EV_REL 2,
+    /// EV_ABS 3; a report ends with EV_SYN 0, SYN_REPORT 0, which the host sends).
+    /// It reaches the guest at once if the guest has a buffer posted, else when
+    /// it posts one. `false` when the machine has no such device.
+    pub fn input_event(&mut self, device: usize, kind: u16, code: u16, value: u32) -> bool {
+        let Some(dev) = self
+            .sys_mut()
+            .input
+            .get_mut(device)
+            .and_then(Option::as_mut)
+        else {
+            return false;
+        };
+        let mut ev = [0u8; 8];
+        ev[0..2].copy_from_slice(&kind.to_le_bytes());
+        ev[2..4].copy_from_slice(&code.to_le_bytes());
+        ev[4..8].copy_from_slice(&value.to_le_bytes());
+        // A guest that does not read its events does not make them pile up.
+        if dev.pending.len() < 4096 {
+            dev.pending.push_back(ev);
+        }
+        self.deliver_input(device);
+        true
+    }
+
+    fn deliver_input(&mut self, device: usize) {
+        let Some(mut dev) = self.sys_mut().input[device].take() else {
+            return;
+        };
+        let sent = {
+            let mut mem = self.guest_ram();
+            dev.deliver(&mut mem)
+        };
+        self.sys_mut().input[device] = Some(dev);
+        if sent {
+            self.sys_mut().raise_irq(INPUT_IRQ[device]);
+        }
     }
 
     /// The display's framebuffer: the RAM the guest draws in (32-bit pixels,
@@ -4283,7 +4578,15 @@ impl Cpu {
         rootfs: Option<Vec<u8>>,
         cmdline: &str,
     ) -> Self {
-        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, cmdline, true)
+        // The keyboard and the tablet, told to the kernel as virtio-mmio devices.
+        let cmdline = alloc::format!(
+            "{cmdline} virtio_mmio.device=0x200@{:#x}:{} virtio_mmio.device=0x200@{:#x}:{}",
+            INPUT_BASE[0],
+            INPUT_IRQ[0],
+            INPUT_BASE[1],
+            INPUT_IRQ[1]
+        );
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, &cmdline, true)
     }
 
     fn boot_linux_initrd_with(
@@ -4460,6 +4763,7 @@ impl Cpu {
         if display {
             let fb_base = ((ram_bytes as u64).min(VIRTIO_BLK_BASE) - FB_SIZE) & !(FB_SIZE - 1);
             cpu.sys_mut().display = Some(Display::new(fb_base));
+            cpu.sys_mut().input = [Some(Input::new(false)), Some(Input::new(true))];
         }
         let entry = cpu.load_elf64(kernel);
 
@@ -7641,12 +7945,12 @@ impl Cpu {
 /// The first bytes of an x86-64 snapshot, and the version of its layout.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
 /// 2: the x87 unit's state follows the XMM registers.
-const SNAPSHOT_VERSION: u32 = 4;
+const SNAPSHOT_VERSION: u32 = 5;
 /// The first bytes of a manifest: a snapshot whose RAM and disk are names.
 const MANIFEST_MAGIC: &[u8; 4] = b"HX6M";
 /// The manifest's own version: 3 names the disk per 4 KiB block and writes
-/// each index as its gap from the one before; 4 carries the network card; 5 the display.
-const MANIFEST_VERSION: u32 = 5;
+/// each index as its gap from the one before; 4 carries the network card; 5 the display; 6 its input.
+const MANIFEST_VERSION: u32 = 6;
 /// RAM is written a page at a time, and a page of zeros is not written.
 const SNAPSHOT_PAGE: usize = 4096;
 /// The `PCID` generation table has one entry per 12-bit PCID.
@@ -7724,6 +8028,15 @@ impl Cpu {
                 d.snapshot_into(o);
             }
         }
+        for dev in &sys.input {
+            match dev {
+                None => put8(o, 0),
+                Some(d) => {
+                    put8(o, 1);
+                    d.snapshot_into(o);
+                }
+            }
+        }
 
         put64(o, self.ram.len() as u64);
         let live = self
@@ -7782,6 +8095,13 @@ impl Cpu {
         } else {
             None
         };
+        for dev in &mut sys.input {
+            *dev = if flag(r.u8()?)? {
+                Some(Input::restore(&mut r)?)
+            } else {
+                None
+            };
+        }
         cpu.sys = Some(Box::new(sys));
 
         let len = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
@@ -8199,6 +8519,15 @@ impl Cpu {
                 d.snapshot_into(o);
             }
         }
+        for dev in &sys.input {
+            match dev {
+                None => put8(o, 0),
+                Some(d) => {
+                    put8(o, 1);
+                    d.snapshot_into(o);
+                }
+            }
+        }
         put64(o, self.ram.len() as u64);
         let live = self
             .ram
@@ -8282,6 +8611,13 @@ impl Cpu {
         } else {
             None
         };
+        for dev in &mut sys.input {
+            *dev = if flag(r.u8()?)? {
+                Some(Input::restore(&mut r)?)
+            } else {
+                None
+            };
+        }
         let pages: &dyn hologram_space::KappaStore = match (&sys.virtio, &spare) {
             (Some(dev), _) => dev.disk.store.as_ref(),
             (None, Some(store)) => store.as_ref(),

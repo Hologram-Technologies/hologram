@@ -2687,6 +2687,15 @@ impl X64Workspace {
         Some(vec![w, h, bpp, line, first])
     }
 
+    /// An input event for the machine's keyboard (`device` 0) or tablet (1), as
+    /// Linux's evdev has them: `kind` EV_KEY 1, EV_REL 2, EV_ABS 3, EV_SYN 0;
+    /// a report ends with EV_SYN. The tablet's axes run 0 to 32767. `false`
+    /// without a display's input.
+    #[wasm_bindgen(js_name = inputEvent)]
+    pub fn input_event(&mut self, device: u32, kind: u16, code: u16, value: i32) -> bool {
+        self.cpu.input_event(device as usize, kind, code, value as u32)
+    }
+
     /// The display's framebuffer, as a view of this module's memory (not a
     /// copy): B, G, R and an unused byte a pixel. Read it at once: memory that
     /// grows leaves an old view empty. `undefined` without a display.
