@@ -98,6 +98,12 @@ pub trait BlockHost {
     /// number it returns names it to [`BlockHost::run`]. `None` says this host
     /// cannot run blocks, and it is not asked again.
     fn install(&mut self, module: &[u8]) -> Option<u32>;
+    /// Make a module of `count` blocks runnable, exported as `b0`, `b1` …
+    /// ([`Cpu::compiled_module`]): the name of `b0`, the others following it.
+    /// By default a host cannot.
+    fn install_many(&mut self, _module: &[u8], _count: u32) -> Option<u32> {
+        None
+    }
     /// Run a block over `cpu` from its piece `entry`, allowing it `room` instructions, with
     /// `before` (what ran before it in this run, as the block returns it) as its fourth parameter: its
     /// registers, `rip` and `rflags` are the block's state, and its `env.rd` /
@@ -155,6 +161,9 @@ pub(super) struct Block {
     pub span: u32,
     /// Where each piece starts, by its number, and how many instructions it has.
     pub entries: Vec<(u64, u8)>,
+    /// The function's body (its locals and code), as the module holds it: what
+    /// [`Cpu::compiled_module`] puts in a module of all of them.
+    pub body: Vec<u8>,
 }
 
 /// A remembered address: how often it was reached, and its block once it has one.
@@ -199,6 +208,9 @@ pub(super) struct PageCode {
     /// that has not moved, no store has touched a page any code came from.
     gen: u64,
     alive: bool,
+    /// Its function's body, for [`Cpu::compiled_module`]; empty for a page
+    /// installed from such a module.
+    body: Vec<u8>,
 }
 
 // The locals of a block's function. 0 to 3 are its parameters: the state,
@@ -1649,6 +1661,34 @@ pub(super) fn compile(records: &[Fast]) -> Option<Block> {
     compile_region(&[Piece::from(records)?])
 }
 
+/// A module's types: the block, `rd`, `wr`, and the stop helper.
+const TYPES: &[u8] = &[
+    4, // four
+    0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // (i32, i32, i32, i32) -> i32
+    0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i32) -> i32
+    0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i64, i32) -> i32
+    // The stop helper: (i32, i64, i32, i32, i64, i64, i64) -> i32
+    0x60, 7, 0x7f, 0x7e, 0x7f, 0x7f, 0x7e, 0x7e, 0x7e, 1, 0x7f,
+];
+
+/// A module's imports: env.memory (at least no pages), env.rd, env.wr. (Not
+/// the table: V8 gives every instance that imports one its own copy of it.)
+fn imports() -> Vec<u8> {
+    let mut imports = Code::with(vec![3]);
+    for (name, kind) in [
+        ("memory", &[0x02u8, 0x00, 0x00][..]),
+        ("rd", &[0x00, 1]),
+        ("wr", &[0x00, 2]),
+    ] {
+        imports.uleb(3);
+        imports.b.extend_from_slice(b"env");
+        imports.uleb(name.len() as u64);
+        imports.b.extend_from_slice(name.as_bytes());
+        imports.b.extend_from_slice(kind);
+    }
+    imports.b
+}
+
 /// Compile a region: `pieces[0]` is where it is entered; a successor that is
 /// another piece's start runs that piece in the same call, through a loop at
 /// the top of the function, and any other successor ends the call with `rip`
@@ -1800,34 +1840,8 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
         m.uleb(content.len() as u64);
         m.b.extend_from_slice(content);
     };
-    // Types: the block, `rd` and `wr`.
-    section(
-        &mut m,
-        1,
-        &[
-            4, // four
-            0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // (i32, i32, i32, i32) -> i32
-            0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i32) -> i32
-            0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 1, 0x7f, // (i32, i64, i64, i32) -> i32
-            // The stop helper: (i32, i64, i32, i32, i64, i64, i64) -> i32
-            0x60, 7, 0x7f, 0x7e, 0x7f, 0x7f, 0x7e, 0x7e, 0x7e, 1, 0x7f,
-        ],
-    );
-    // Imports: env.memory (at least no pages), env.rd, env.wr. (Not the
-    // table: V8 gives every instance that imports one its own copy of it.)
-    let mut imports = Code::with(vec![3]);
-    for (name, kind) in [
-        ("memory", &[0x02u8, 0x00, 0x00][..]),
-        ("rd", &[0x00, 1]),
-        ("wr", &[0x00, 2]),
-    ] {
-        imports.uleb(3);
-        imports.b.extend_from_slice(b"env");
-        imports.uleb(name.len() as u64);
-        imports.b.extend_from_slice(name.as_bytes());
-        imports.b.extend_from_slice(kind);
-    }
-    section(&mut m, 2, &imports.b);
+    section(&mut m, 1, TYPES);
+    section(&mut m, 2, &imports());
     // Functions: the block (type 0, function 2, after the two imports) and
     // the stop helper (type 3, function 3).
     section(&mut m, 3, &[2, 0, 3]);
@@ -1847,6 +1861,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     let lo = pieces.iter().map(Piece::start).min()?;
     let hi = pieces.iter().map(Piece::end).max()?;
     Some(Block {
+        body: body.b,
         bytes: m.b,
         lo,
         span: (hi - lo) as u32,
@@ -2421,10 +2436,155 @@ impl Cpu {
             bytes,
             gen: self.code_gen,
             alive: true,
+            body: b.body,
         };
         let id = self.jit_pages.len() as u32;
         self.jit_page_index.entry(key).or_default().push(id);
         self.jit_pages.push(page);
+        true
+    }
+
+    /// Every page of compiled code this machine has made, as one WebAssembly
+    /// module and its index: the module exports `b0`, `b1` … (a function each,
+    /// as the page's own module had it); the index says, for each, its page (in
+    /// guest addresses and in RAM), its pieces, and the guest code it was
+    /// compiled from. Another machine resumed from the same state runs the same
+    /// code: [`Cpu::install_compiled`] gives it all of it at once, compiled.
+    /// `None` when nothing is compiled.
+    ///
+    /// The index: a u32 count, then for each function the page's address
+    /// (u64), its frame (u64), where its code starts in the frame and how long
+    /// it is (u32 each), the code, the number of pieces (u32), and each piece's
+    /// start (u64) and size (u8). Little-endian.
+    #[must_use]
+    pub fn compiled_module(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let pages: Vec<&PageCode> = self
+            .jit_pages
+            .iter()
+            .filter(|p| p.alive && !p.body.is_empty())
+            .collect();
+        if pages.is_empty() {
+            return None;
+        }
+        let n = pages.len() as u32;
+        let mut m = Code::new();
+        m.b.extend_from_slice(b"\0asm\x01\0\0\0");
+        let section = |m: &mut Code, id: u8, content: &[u8]| {
+            m.b.push(id);
+            m.uleb(content.len() as u64);
+            m.b.extend_from_slice(content);
+        };
+        section(&mut m, 1, TYPES);
+        section(&mut m, 2, &imports());
+        // Functions: one that is never called (so the stop helper is function
+        // 3, where every body calls it), the stop helper, then the blocks.
+        let mut funcs = Code::new();
+        funcs.uleb(u64::from(n) + 2);
+        funcs.b.extend_from_slice(&[0, 3]);
+        funcs.b.extend(core::iter::repeat_n(0u8, n as usize));
+        section(&mut m, 3, &funcs.b);
+        let mut exports = Code::new();
+        exports.uleb(u64::from(n));
+        for i in 0..n {
+            let name = alloc::format!("b{i}");
+            exports.uleb(name.len() as u64);
+            exports.b.extend_from_slice(name.as_bytes());
+            exports.b.push(0x00);
+            exports.uleb(u64::from(i) + 4);
+        }
+        section(&mut m, 7, &exports.b);
+        let mut code = Code::new();
+        code.uleb(u64::from(n) + 2);
+        code.b.extend_from_slice(&[3, 0x00, 0x00, 0x0b]); // no locals; unreachable; end
+        let helper = stop_helper();
+        code.uleb(helper.len() as u64);
+        code.b.extend_from_slice(&helper);
+        for page in &pages {
+            code.uleb(page.body.len() as u64);
+            code.b.extend_from_slice(&page.body);
+        }
+        section(&mut m, 10, &code.b);
+
+        let mut index = Vec::new();
+        index.extend_from_slice(&n.to_le_bytes());
+        for page in &pages {
+            index.extend_from_slice(&page.va.to_le_bytes());
+            index.extend_from_slice(&(page.frame as u64).to_le_bytes());
+            index.extend_from_slice(&(page.lo as u32).to_le_bytes());
+            index.extend_from_slice(&(page.bytes.len() as u32).to_le_bytes());
+            index.extend_from_slice(&page.bytes);
+            index.extend_from_slice(&(page.entries.len() as u32).to_le_bytes());
+            for (start, count) in &page.entries {
+                index.extend_from_slice(&start.to_le_bytes());
+                index.push(*count);
+            }
+        }
+        Some((m.b, index))
+    }
+
+    /// Take the compiled pages of [`Cpu::compiled_module`]'s `index`, whose
+    /// functions the host already runs under names `first`, `first + 1` …
+    /// None is used before the code it was compiled from is found in memory
+    /// where the index says, byte for byte (the first time it would run, as for
+    /// any compiled page whose code may have changed). `false` when the index
+    /// is not one, and then nothing is taken.
+    pub fn install_compiled(&mut self, index: &[u8], first: u32) -> bool {
+        use crate::emulator::{SnapshotError, SnapshotReader};
+        let mut r = SnapshotReader::new(index);
+        let mut pages = Vec::new();
+        let read = || -> Result<Vec<PageCode>, SnapshotError> {
+            let n = r.u32()?;
+            for i in 0..n {
+                let va = r.u64()?;
+                let frame = usize::try_from(r.u64()?).map_err(|_| SnapshotError::Malformed)?;
+                let lo = r.u32()? as usize;
+                let len = r.u32()? as usize;
+                let bytes = r.bytes(len)?.to_vec();
+                if va & 0xfff != 0
+                    || frame & 0xfff != 0
+                    || lo + len > 0x1000
+                    || frame + 0x1000 > self.ram.len()
+                {
+                    return Err(SnapshotError::Malformed);
+                }
+                let k = r.u32()?;
+                let mut entries = Vec::new();
+                for _ in 0..k {
+                    let start = r.u64()?;
+                    let count = r.u8()?;
+                    if start & !0xfff != va {
+                        return Err(SnapshotError::Malformed);
+                    }
+                    entries.push((start, count));
+                }
+                pages.push(PageCode {
+                    va,
+                    frame,
+                    block: first + i,
+                    version: 0,
+                    entries,
+                    lo,
+                    bytes,
+                    // Never the current generation: checked against memory first.
+                    gen: u64::MAX,
+                    alive: true,
+                    body: Vec::new(),
+                });
+            }
+            if !r.rest().is_empty() {
+                return Err(SnapshotError::Malformed);
+            }
+            Ok(pages)
+        };
+        let Ok(pages) = read() else { return false };
+        for page in pages {
+            let id = self.jit_pages.len() as u32;
+            self.jit_page_index
+                .entry((page.va, page.frame))
+                .or_default()
+                .push(id);
+            self.jit_pages.push(page);
+        }
         true
     }
 
@@ -2446,6 +2606,11 @@ impl Cpu {
         if self.ram[from..from + page.bytes.len()] == page.bytes[..] {
             let frame = page.frame;
             self.jit_pages[id as usize].gen = gen;
+            // (A machine whose compiled code all came from elsewhere has not
+            // had to mark a code page before.)
+            if self.code_bits.is_empty() {
+                self.code_bits = vec![0; self.ram.len().div_ceil(0x1000)];
+            }
             if self.code_bits[frame >> 12] == 0 {
                 // No write entry may map a page compiled code came from.
                 self.jtlb_bump();
@@ -2731,6 +2896,25 @@ pub mod wasmi_host {
             self.blocks.push(block);
             self.known.insert(module.to_vec(), name);
             Some(name)
+        }
+
+        fn install_many(&mut self, module: &[u8], count: u32) -> Option<u32> {
+            let parsed = Module::new(&self.engine, module).ok()?;
+            let instance = self
+                .linker
+                .instantiate_and_start(&mut self.store, &parsed)
+                .ok()?;
+            let first = self.blocks.len() as u32;
+            for i in 0..count {
+                let block = instance
+                    .get_typed_func::<(i32, i32, i32, i32), i32>(
+                        &self.store,
+                        &alloc::format!("b{i}"),
+                    )
+                    .ok()?;
+                self.blocks.push(block);
+            }
+            Some(first)
         }
 
         fn run(&mut self, block: u32, cpu: &mut Cpu, room: u32, entry: u32, before: u32) -> u32 {
@@ -3270,6 +3454,76 @@ mod tests {
         assert!(
             compile(&records[1..]).is_none(),
             "and compiles nothing that starts there"
+        );
+    }
+
+    /// What one machine compiled, published as one module, runs in another
+    /// resumed from the same state without compiling anything; and where the
+    /// code it was compiled from has changed, it is not used.
+    #[test]
+    fn a_machines_compiled_code_runs_in_another_with_the_same_code() {
+        // top: mov eax, 0x11 ; add ecx, eax ; add ebx, 1 ; sub r15, 1 ; jnz top ; hlt
+        let code = [
+            0xb8, 0x11, 0x00, 0x00, 0x00, 0x01, 0xc1, 0x83, 0xc3, 0x01, 0x49, 0x83, 0xef, 0x01,
+            0x0f, 0x85, 0xed, 0xff, 0xff, 0xff, 0xf4,
+        ];
+        let build = |code: &[u8]| {
+            let mut cpu = Cpu::new(RAM);
+            cpu.load_at(CODE, code);
+            cpu.r[RSP] = STACK;
+            cpu.r[15] = 500;
+            cpu.rflags = 2;
+            cpu
+        };
+        // The machine that compiles it.
+        let mut first = build(&code);
+        first.set_block_host(Some(Box::new(WasmiBlocks::new())));
+        assert_eq!(first.run(100_000), Halt::Halted);
+        let (module, index) = first.compiled_module().expect("something was compiled");
+
+        // Another, given the module, compiling nothing of its own.
+        let mut plain = build(&code);
+        assert_eq!(plain.run(100_000), Halt::Halted);
+        let mut other = build(&code);
+        let mut host = WasmiBlocks::new();
+        let n = u32::from_le_bytes(index[..4].try_into().unwrap());
+        let name = host.install_many(&module, n).expect("the module installs");
+        other.set_block_host(Some(Box::new(host)));
+        other.set_block_heat(u32::MAX - 1);
+        assert!(other.install_compiled(&index, name));
+        assert_eq!(other.run(100_000), Halt::Halted);
+        assert_eq!(
+            (other.r, other.rflags, other.insns),
+            (plain.r, plain.rflags, plain.insns)
+        );
+        assert!(other.block_insns() > 100, "the published code ran");
+        assert_eq!(
+            other.block_stats().compiles,
+            0,
+            "and nothing was compiled here"
+        );
+
+        // Different code at the same place: published code compiled from it is not used.
+        let mut changed_code = code;
+        changed_code[13] = 0x02; // sub r15, 2: in every piece compiled from the loop
+        let mut plain = build(&changed_code);
+        assert_eq!(plain.run(100_000), Halt::Halted);
+        let mut changed = build(&changed_code);
+        let mut host = WasmiBlocks::new();
+        let name = host.install_many(&module, n).expect("the module installs");
+        changed.set_block_host(Some(Box::new(host)));
+        changed.set_block_heat(u32::MAX - 1);
+        assert!(changed.install_compiled(&index, name));
+        assert_eq!(changed.run(100_000), Halt::Halted);
+        assert_eq!((changed.r, changed.insns), (plain.r, plain.insns));
+        assert_eq!(
+            changed.block_insns(),
+            0,
+            "code compiled from other bytes never ran"
+        );
+        assert!(
+            !changed.install_compiled(&index[..index.len() - 1], name),
+            "a cut index is refused"
         );
     }
 

@@ -2227,6 +2227,20 @@ impl Aarch64Workspace {
 
 #[wasm_bindgen(inline_js = r#"
 let env = null;
+// A module of many blocks (b0, b1, …), compiled by the page: instantiated, and
+// its blocks put in the table one after another. The place of b0, or 0.
+export function hx64_install_module(module, memory, table, rd, wr, count) {
+  try {
+    if (!env) env = { memory, rd: table.get(rd), wr: table.get(wr) };
+    const exports = new WebAssembly.Instance(module, { env }).exports;
+    const first = table.grow(count);
+    for (let i = 0; i < count; i++) table.set(first + i, exports["b" + i]);
+    return first;
+  } catch (e) {
+    console.warn("x86-64 compiled code could not be installed:", e);
+    return 0;
+  }
+}
 export function hx64_install_block(bytes, memory, table, rd, wr) {
   try {
     if (!env) env = { memory, rd: table.get(rd), wr: table.get(wr) };
@@ -2243,6 +2257,14 @@ export function hx64_install_block(bytes, memory, table, rd, wr) {
 extern "C" {
     fn hx64_install_block(bytes: &[u8], memory: &JsValue, table: &JsValue, rd: u32, wr: u32)
         -> u32;
+    fn hx64_install_module(
+        module: &JsValue,
+        memory: &JsValue,
+        table: &JsValue,
+        rd: u32,
+        wr: u32,
+        count: u32,
+    ) -> u32;
 }
 
 /// A block's `env.rd`.
@@ -2688,6 +2710,48 @@ impl X64Workspace {
             table: wasm_bindgen::function_table(),
             known: std::collections::HashMap::new(),
         })));
+    }
+
+    /// Everything this machine has compiled, as `[module, index]` (two
+    /// `Uint8Array`s): one WebAssembly module of all its compiled pages, and
+    /// what each is. A build publishes them by BLAKE3 name; a page that resumes
+    /// the same machine installs them ([`installCompiled`]) and starts with its
+    /// hot code compiled. `undefined` when nothing is compiled.
+    ///
+    /// [`installCompiled`]: X64Workspace::install_compiled
+    #[wasm_bindgen(js_name = compiledModule)]
+    #[must_use]
+    pub fn compiled_module(&self) -> Option<js_sys::Array> {
+        let (module, index) = self.cpu.compiled_module()?;
+        Some(js_sys::Array::of2(
+            &js_sys::Uint8Array::from(&module[..]),
+            &js_sys::Uint8Array::from(&index[..]),
+        ))
+    }
+
+    /// Install compiled code another machine made of the same state
+    /// ([`compiledModule`]): `module` is that module, compiled by the page (a
+    /// `WebAssembly.Module`), `index` its index. Compiled blocks must be on
+    /// ([`enableCompiledBlocks`]). Each function is used only once the code it
+    /// was compiled from is found in memory, byte for byte. `false` when
+    /// nothing could be installed.
+    ///
+    /// [`compiledModule`]: X64Workspace::compiled_module
+    /// [`enableCompiledBlocks`]: X64Workspace::enable_compiled_blocks
+    #[wasm_bindgen(js_name = installCompiled)]
+    pub fn install_compiled(&mut self, module: &JsValue, index: &[u8]) -> bool {
+        let Some(count) = index.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) else {
+            return false;
+        };
+        let first = hx64_install_module(
+            module,
+            &wasm_bindgen::memory(),
+            &wasm_bindgen::function_table(),
+            hx64_rd as *const () as usize as u32,
+            hx64_wr as *const () as usize as u32,
+            count,
+        );
+        first != 0 && self.cpu.install_compiled(index, first)
     }
 
     /// Guest instructions run so far.
