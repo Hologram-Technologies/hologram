@@ -117,6 +117,8 @@ struct Sys {
     /// The `virtio-net` device + the userspace TCP/IP NAT, when networking is
     /// attached (`CC-16` parity); `None` for an offline machine.
     virtionet: Option<super::VirtioNet>,
+    /// The display, when the machine was booted with one ([`Cpu::boot_linux_initrd_display`]).
+    display: Option<Display>,
     /// The host side of the in-process loopback bridge (ADR-020, `CC-33`
     /// parity), when the workbench dials guest listeners; `None` until
     /// [`Cpu::enable_loopback`] attaches it.
@@ -190,6 +192,7 @@ impl Sys {
             virtio: None,
             virtio9p: None,
             virtionet: None,
+            display: None,
             loopback: None,
             idtr: (0, 0),
             gdtr: (0, 0),
@@ -533,6 +536,131 @@ const VIRTIO_9P_END: u64 = 0xD000_0400;
 /// userspace TCP/IP NAT, serviced by the shared `devbus`.
 const VIRTIO_NET_BASE: u64 = 0xD000_0400;
 const VIRTIO_NET_END: u64 = 0xD000_0600;
+/// The display's registers (bochs-display's MMIO BAR): the EDID block at 0,
+/// the VGA ports at 0x400, the DISPI registers at 0x500, the QEMU extension at 0x600.
+const DISPLAY_BASE: u64 = 0xD000_1000;
+const DISPLAY_END: u64 = 0xD000_2000;
+/// The end of every device window under `VIRTIO_BLK_BASE`.
+const DEVICES_END: u64 = DISPLAY_END;
+/// The display's framebuffer: this much at the top of RAM below the device
+/// window, a power of two, so its BAR is aligned to its size.
+const FB_SIZE: u64 = 8 << 20;
+
+/// A **bochs-display** (QEMU's `-device bochs-display`, PCI 1234:1111): the
+/// device Linux's `bochs` DRM driver drives. Its framebuffer is ordinary RAM,
+/// so the guest draws with plain stores and a host reads the pixels straight
+/// from `Cpu::ram`; its mode is the VBE DISPI registers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Display {
+    /// Where the framebuffer is in RAM (and so in guest-physical memory).
+    fb_base: u64,
+    /// The DISPI registers, by index (ID, XRES, YRES, BPP, ENABLE, BANK,
+    /// VIRT_WIDTH, VIRT_HEIGHT, X_OFFSET, Y_OFFSET, VIDEO_MEMORY_64K).
+    regs: [u16; 16],
+    /// PCI command register, and the BARs as the guest last wrote them.
+    command: u16,
+    bar0: u32,
+    bar2: u32,
+}
+
+impl Display {
+    fn new(fb_base: u64) -> Self {
+        let mut regs = [0u16; 16];
+        regs[0] = 0xB0C5; // VBE_DISPI_ID5
+        regs[0xa] = (FB_SIZE >> 16) as u16; // VIDEO_MEMORY_64K
+        Display {
+            fb_base,
+            regs,
+            command: 0,
+            bar0: fb_base as u32 | 0x8,
+            bar2: DISPLAY_BASE as u32,
+        }
+    }
+
+    /// A configuration dword of PCI 0:1.0.
+    fn config(&self, reg: u32) -> u32 {
+        match reg {
+            0x00 => 0x1111_1234,             // vendor 1234, device 1111
+            0x04 => u32::from(self.command), // command; status 0
+            0x08 => 0x0380_0002,             // display controller, other; revision 2
+            0x10 => self.bar0,               // framebuffer (prefetchable, 32-bit)
+            0x18 => self.bar2,               // registers
+            0x2c => 0x1100_1af4,             // subsystem: QEMU's
+            _ => 0,
+        }
+    }
+
+    /// A configuration dword written. A BAR answers its size when written all
+    /// ones, as BARs do; an address written elsewhere is kept.
+    fn set_config(&mut self, reg: u32, value: u32) {
+        match reg {
+            0x04 => self.command = value as u16,
+            0x10 => self.bar0 = (value & !(FB_SIZE as u32 - 1)) | 0x8,
+            0x18 => self.bar2 = value & !0xfff,
+            _ => {}
+        }
+    }
+
+    /// A register of the MMIO window.
+    fn read(&self, off: u64, width: usize) -> u64 {
+        match off {
+            0x500..=0x51f => u64::from(self.regs[((off - 0x500) / 2) as usize]),
+            0x600 => 8,                          // the QEMU extension's size
+            0x604 => 0x1e1e_1e1e,                // little-endian framebuffer
+            _ if width == 1 || off < 0x500 => 0, // no EDID; the VGA ports read 0
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, off: u64, value: u64) {
+        if let 0x500..=0x51f = off {
+            let i = ((off - 0x500) / 2) as usize;
+            // ID and the memory size are the device's own.
+            if i != 0 && i != 0xa {
+                self.regs[i] = value as u16;
+            }
+        }
+    }
+
+    /// The mode the guest set: (width, height, bits per pixel, the width of a
+    /// line in pixels, the first line shown), or `None` while the display is off.
+    fn mode(&self) -> Option<(u32, u32, u32, u32, u32)> {
+        (self.regs[4] & 1 != 0).then(|| {
+            let (x, y, bpp) = (
+                u32::from(self.regs[1]),
+                u32::from(self.regs[2]),
+                u32::from(self.regs[3]),
+            );
+            let line = u32::from(self.regs[6]).max(x);
+            (x, y, bpp, line, u32::from(self.regs[9]))
+        })
+    }
+
+    fn snapshot_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.fb_base.to_le_bytes());
+        for r in self.regs {
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        out.extend_from_slice(&self.command.to_le_bytes());
+        out.extend_from_slice(&self.bar0.to_le_bytes());
+        out.extend_from_slice(&self.bar2.to_le_bytes());
+    }
+
+    fn restore(r: &mut super::SnapshotReader) -> Result<Self, super::SnapshotError> {
+        let fb_base = r.u64()?;
+        let mut regs = [0u16; 16];
+        for v in &mut regs {
+            *v = r.u16()?;
+        }
+        Ok(Display {
+            fb_base,
+            regs,
+            command: r.u16()?,
+            bar0: r.u32()?,
+            bar2: r.u32()?,
+        })
+    }
+}
 
 /// The base of guest RAM (a flat physical address space; the boot core runs with
 /// paging off / identity-mapped until the kernel installs its own page tables).
@@ -1505,7 +1633,7 @@ impl Cpu {
     fn rd(&mut self, addr: u64, size: u8) -> u64 {
         let user = self.cpl == 3;
         let pa = self.translate_acc(addr, false, user);
-        if (VIRTIO_BLK_BASE..VIRTIO_NET_END).contains(&pa) {
+        if (VIRTIO_BLK_BASE..DEVICES_END).contains(&pa) {
             return self.mmio_read(pa, size as usize);
         }
         if (LAPIC_BASE..LAPIC_END).contains(&pa) {
@@ -1564,7 +1692,7 @@ impl Cpu {
     fn wr(&mut self, addr: u64, size: u8, val: u64) {
         let user = self.cpl == 3;
         let pa = self.translate_acc(addr, true, user);
-        if (VIRTIO_BLK_BASE..VIRTIO_NET_END).contains(&pa) {
+        if (VIRTIO_BLK_BASE..DEVICES_END).contains(&pa) {
             self.mmio_write(pa, size as usize, val);
             return;
         }
@@ -2495,10 +2623,15 @@ impl Cpu {
     /// host bridge, so the kernel's type-1 sanity check finds a host bridge and uses
     /// mechanism #1; every other function reads all-ones (absent). The machine's
     /// real devices are virtio-mmio, not PCI.
-    fn pci_config_dword(pci_addr: u32) -> u32 {
+    fn pci_config_dword(&self, pci_addr: u32) -> u32 {
         let bus = (pci_addr >> 16) & 0xff;
         let dev = (pci_addr >> 11) & 0x1f;
         let func = (pci_addr >> 8) & 0x7;
+        if bus == 0 && dev == 1 && func == 0 {
+            if let Some(d) = self.sys().display.as_ref() {
+                return d.config(pci_addr & 0xfc);
+            }
+        }
         if bus != 0 || dev != 0 || func != 0 {
             return 0xffff_ffff; // no device
         }
@@ -2521,7 +2654,7 @@ impl Cpu {
             // Config-data read (mechanism #1): the latched address selects the
             // device/register; the port offset within 0xcfc..0xcff selects the byte
             // within the register dword.
-            let dword = Self::pci_config_dword(self.sys().pci_addr);
+            let dword = self.pci_config_dword(self.sys().pci_addr);
             let shift = 8 * u32::from(port - 0xcfc);
             return u64::from(dword >> shift) & Self::mask(size);
         }
@@ -2545,7 +2678,15 @@ impl Cpu {
             return;
         }
         if (0xcfc..=0xcff).contains(&port) {
-            return; // PCI config data — no host bridge / no devices
+            // PCI config data: only the display's registers take writes (a
+            // whole dword, as Linux writes them).
+            let a = self.sys().pci_addr;
+            if port == 0xcfc && size == 4 && (a >> 8) & 0xffff == 1 << 3 {
+                if let Some(d) = self.sys_mut().display.as_mut() {
+                    d.set_config(a & 0xfc, val as u32);
+                }
+            }
+            return;
         }
         for i in 0..u64::from(size) {
             self.port_out(port.wrapping_add(i as u16), (val >> (8 * i)) as u8);
@@ -2658,6 +2799,13 @@ impl Cpu {
                 pa - VIRTIO_NET_BASE,
             );
         }
+        if (DISPLAY_BASE..DISPLAY_END).contains(&pa) {
+            return self
+                .sys()
+                .display
+                .as_ref()
+                .map_or(0, |d| d.read(pa - DISPLAY_BASE, _width));
+        }
         0
     }
 
@@ -2675,6 +2823,10 @@ impl Cpu {
             self.virtio_9p_write(pa - VIRTIO_9P_BASE, value as u32);
         } else if (VIRTIO_NET_BASE..VIRTIO_NET_END).contains(&pa) {
             self.virtio_net_write(pa - VIRTIO_NET_BASE, value as u32);
+        } else if (DISPLAY_BASE..DISPLAY_END).contains(&pa) {
+            if let Some(d) = self.sys_mut().display.as_mut() {
+                d.write(pa - DISPLAY_BASE, value);
+            }
         }
     }
 
@@ -2964,6 +3116,23 @@ impl Cpu {
                 }
             }
         }
+    }
+
+    /// The mode the guest set on its display: (width, height, bits per pixel,
+    /// pixels a line, first line shown); `None` without a display, or while it
+    /// is off.
+    #[must_use]
+    pub fn display_mode(&self) -> Option<(u32, u32, u32, u32, u32)> {
+        self.sys.as_ref()?.display.as_ref()?.mode()
+    }
+
+    /// The display's framebuffer: the RAM the guest draws in (32-bit pixels,
+    /// B, G, R, unused, a line every `pixels a line` of [`Cpu::display_mode`]).
+    #[must_use]
+    pub fn framebuffer(&self) -> Option<&[u8]> {
+        let d = self.sys.as_ref()?.display.as_ref()?;
+        self.ram
+            .get(d.fb_base as usize..(d.fb_base + FB_SIZE) as usize)
     }
 
     /// Whether the machine has a network card (one its guest may already drive).
@@ -4098,14 +4267,48 @@ impl Cpu {
         rootfs: Option<Vec<u8>>,
         cmdline: &str,
     ) -> Self {
-        let mut cpu = Self::boot_linux_inner(
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, cmdline, false)
+    }
+
+    /// [`Cpu::boot_linux_initrd`], with a display: a bochs-display PCI device
+    /// (0:1.0) whose framebuffer is the top [`FB_SIZE`] of RAM below the device
+    /// window, kept out of the kernel's memory map. Linux's `bochs` driver
+    /// drives it; [`Cpu::display_mode`] and [`Cpu::framebuffer`] give a host
+    /// what to show.
+    #[must_use]
+    pub fn boot_linux_initrd_display(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        rootfs: Option<Vec<u8>>,
+        cmdline: &str,
+    ) -> Self {
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, cmdline, true)
+    }
+
+    fn boot_linux_initrd_with(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        rootfs: Option<Vec<u8>>,
+        cmdline: &str,
+        display: bool,
+    ) -> Self {
+        let mut cpu = Self::boot_linux_at(
             ram_bytes,
             kernel,
             cmdline,
             rootfs.map(super::VirtioBlk::new),
+            display,
         );
-        // The top of the RAM below the device window, less a page of slack.
-        let low_end = (ram_bytes as u64).min(VIRTIO_BLK_BASE) - 0x1000;
+        // The top of the RAM below the device window (and below a display's
+        // framebuffer), less a page of slack.
+        let top = cpu
+            .sys()
+            .display
+            .as_ref()
+            .map_or(VIRTIO_BLK_BASE, |d| d.fb_base);
+        let low_end = (ram_bytes as u64).min(top) - 0x1000;
         let at = (low_end - initrd.len() as u64) & !0xfff;
         assert!(
             at >= 0x0400_0000,
@@ -4231,6 +4434,16 @@ impl Cpu {
         cmdline: &str,
         disk: Option<super::VirtioBlk>,
     ) -> Self {
+        Self::boot_linux_at(ram_bytes, kernel, cmdline, disk, false)
+    }
+
+    fn boot_linux_at(
+        ram_bytes: usize,
+        kernel: &[u8],
+        cmdline: &str,
+        disk: Option<super::VirtioBlk>,
+        display: bool,
+    ) -> Self {
         // Validate the guest sizing up front so callers of the public
         // `boot_linux*` APIs get a clear message rather than a slice OOB / e820
         // underflow deep inside. The boot needs the legacy 1 MiB region plus room
@@ -4244,6 +4457,10 @@ impl Cpu {
         );
 
         let mut cpu = Cpu::new(ram_bytes);
+        if display {
+            let fb_base = ((ram_bytes as u64).min(VIRTIO_BLK_BASE) - FB_SIZE) & !(FB_SIZE - 1);
+            cpu.sys_mut().display = Some(Display::new(fb_base));
+        }
         let entry = cpu.load_elf64(kernel);
 
         // The command line + the zero page (boot_params).
@@ -4383,6 +4600,12 @@ impl Cpu {
     /// the heap/ramdisk fields) and an **e820 memory map** so the kernel discovers
     /// RAM, the MMIO/APIC holes, and reserved low memory.
     fn build_boot_params(&mut self, _cmdline: &str, ram_bytes: u64, _has_disk: bool) {
+        // A display's framebuffer is RAM the kernel must not take for its own.
+        let ram_bytes = self
+            .sys()
+            .display
+            .as_ref()
+            .map_or(ram_bytes, |d| d.fb_base.min(ram_bytes));
         let zp = ZERO_PAGE as usize;
         let put32 = |ram: &mut [u8], off: usize, v: u32| {
             ram[zp + off..zp + off + 4].copy_from_slice(&v.to_le_bytes());
@@ -7418,12 +7641,12 @@ impl Cpu {
 /// The first bytes of an x86-64 snapshot, and the version of its layout.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
 /// 2: the x87 unit's state follows the XMM registers.
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_VERSION: u32 = 4;
 /// The first bytes of a manifest: a snapshot whose RAM and disk are names.
 const MANIFEST_MAGIC: &[u8; 4] = b"HX6M";
 /// The manifest's own version: 3 names the disk per 4 KiB block and writes
-/// each index as its gap from the one before; 4 carries the network card.
-const MANIFEST_VERSION: u32 = 4;
+/// each index as its gap from the one before; 4 carries the network card; 5 the display.
+const MANIFEST_VERSION: u32 = 5;
 /// RAM is written a page at a time, and a page of zeros is not written.
 const SNAPSHOT_PAGE: usize = 4096;
 /// The `PCID` generation table has one entry per 12-bit PCID.
@@ -7494,6 +7717,13 @@ impl Cpu {
                 dev.registers_into(o);
             }
         }
+        match &sys.display {
+            None => put8(o, 0),
+            Some(d) => {
+                put8(o, 1);
+                d.snapshot_into(o);
+            }
+        }
 
         put64(o, self.ram.len() as u64);
         let live = self
@@ -7544,6 +7774,11 @@ impl Cpu {
         };
         sys.virtionet = if flag(r.u8()?)? {
             Some(super::VirtioNet::restore(&mut r)?)
+        } else {
+            None
+        };
+        sys.display = if flag(r.u8()?)? {
+            Some(Display::restore(&mut r)?)
         } else {
             None
         };
@@ -7957,6 +8192,13 @@ impl Cpu {
                 dev.registers_into(o);
             }
         }
+        match &sys.display {
+            None => put8(o, 0),
+            Some(d) => {
+                put8(o, 1);
+                d.snapshot_into(o);
+            }
+        }
         put64(o, self.ram.len() as u64);
         let live = self
             .ram
@@ -8032,6 +8274,11 @@ impl Cpu {
         };
         sys.virtionet = if flag(r.u8()?)? {
             Some(super::VirtioNet::restore(&mut r)?)
+        } else {
+            None
+        };
+        sys.display = if flag(r.u8()?)? {
+            Some(Display::restore(&mut r)?)
         } else {
             None
         };
@@ -8748,6 +8995,55 @@ mod tests {
         bytes[n - 16..n - 8].copy_from_slice(&(1u64 << 46).to_le_bytes());
         bytes[n - 8..].copy_from_slice(&(1u64 << 30).to_le_bytes());
         assert!(Cpu::restore(&bytes).is_err());
+    }
+
+    #[test]
+    fn the_display_answers_as_a_bochs_display_and_survives_a_snapshot() {
+        let mut cpu = Cpu::new(64 << 20);
+        let fb_base = (64 << 20) - FB_SIZE;
+        cpu.sys_mut().display = Some(Display::new(fb_base));
+        let config = |cpu: &mut Cpu, reg: u32| {
+            cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000 | 1 << 11 | reg));
+            cpu.port_in_wide(0xcfc, 4) as u32
+        };
+        // PCI 0:1.0 is a bochs-display; 0:2.0 is nothing.
+        assert_eq!(config(&mut cpu, 0x00), 0x1111_1234);
+        assert_eq!(config(&mut cpu, 0x08) >> 16, 0x0380);
+        cpu.port_out_wide(0xcf8, 4, 0x8000_0000 | 2 << 11);
+        assert_eq!(cpu.port_in_wide(0xcfc, 4), 0xffff_ffff);
+        // A BAR written all ones answers its size; an address written is kept.
+        assert_eq!(config(&mut cpu, 0x10), fb_base as u32 | 0x8);
+        cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000u32 | 1 << 11 | 0x10));
+        cpu.port_out_wide(0xcfc, 4, 0xffff_ffff);
+        assert_eq!(config(&mut cpu, 0x10), !(FB_SIZE as u32 - 1) | 0x8);
+        cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000u32 | 1 << 11 | 0x10));
+        cpu.port_out_wide(0xcfc, 4, fb_base);
+        assert_eq!(config(&mut cpu, 0x10), fb_base as u32 | 0x8);
+        assert_eq!(config(&mut cpu, 0x18), DISPLAY_BASE as u32);
+
+        // The DISPI registers: its ID and memory are its own; a mode, once enabled.
+        let dispi = |i: u64| DISPLAY_BASE + 0x500 + i * 2;
+        assert_eq!(cpu.mmio_read(dispi(0), 2), 0xB0C5);
+        assert_eq!(cpu.mmio_read(dispi(0xa), 2), FB_SIZE >> 16);
+        assert_eq!(cpu.display_mode(), None, "off until enabled");
+        for (i, v) in [(1, 1024), (2, 768), (3, 32), (4, 0x41)] {
+            cpu.mmio_write(dispi(i), 2, v);
+        }
+        cpu.mmio_write(dispi(0), 2, 0);
+        assert_eq!(
+            cpu.mmio_read(dispi(0), 2),
+            0xB0C5,
+            "the ID cannot be written"
+        );
+        assert_eq!(cpu.display_mode(), Some((1024, 768, 32, 1024, 0)));
+        // What the guest draws is RAM, where a host reads it.
+        cpu.ram[fb_base as usize] = 0x7f;
+        assert_eq!(cpu.framebuffer().unwrap()[0], 0x7f);
+
+        // A snapshot keeps it.
+        let back = Cpu::restore(&cpu.snapshot()).expect("restores");
+        assert_eq!(back.display_mode(), cpu.display_mode());
+        assert_eq!(back.sys().display, cpu.sys().display);
     }
 
     #[test]

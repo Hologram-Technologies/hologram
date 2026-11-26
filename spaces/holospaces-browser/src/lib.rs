@@ -2662,6 +2662,42 @@ impl X64Workspace {
         X64Workspace::routed(cpu)
     }
 
+    /// [`bootWithInitrd`](X64Workspace::boot_with_initrd), with a display: a
+    /// bochs-display PCI device (Linux's `bochs` driver), its framebuffer the top
+    /// 8 MiB of RAM below the device window. [`displayMode`] and [`framebuffer`]
+    /// give the page what to draw.
+    ///
+    /// [`displayMode`]: X64Workspace::display_mode
+    /// [`framebuffer`]: X64Workspace::framebuffer
+    #[wasm_bindgen(js_name = bootWithInitrdDisplay)]
+    pub fn boot_with_initrd_display(kernel: &[u8], initrd: &[u8], disk: Vec<u8>, cmdline: &str) -> X64Workspace {
+        let mut cpu = x64::Cpu::boot_linux_initrd_display(512 * 1024 * 1024, kernel, initrd, Some(disk), cmdline);
+        cpu.attach_workspace(&[]);
+        cpu.attach_net(Box::new(net::NoEgress));
+        X64Workspace::routed(cpu)
+    }
+
+    /// The mode the guest set on its display, `[width, height, bits per pixel,
+    /// pixels a line, first line shown]`; `undefined` without a display or while
+    /// it is off.
+    #[wasm_bindgen(js_name = displayMode)]
+    #[must_use]
+    pub fn display_mode(&self) -> Option<Vec<u32>> {
+        let (w, h, bpp, line, first) = self.cpu.display_mode()?;
+        Some(vec![w, h, bpp, line, first])
+    }
+
+    /// The display's framebuffer, as a view of this module's memory (not a
+    /// copy): B, G, R and an unused byte a pixel. Read it at once: memory that
+    /// grows leaves an old view empty. `undefined` without a display.
+    #[must_use]
+    pub fn framebuffer(&self) -> Option<js_sys::Uint8Array> {
+        let fb = self.cpu.framebuffer()?;
+        // SAFETY: the view is handed straight to the caller, who reads it before
+        // any allocation can move or grow this memory.
+        Some(unsafe { js_sys::Uint8Array::view(fb) })
+    }
+
     /// The machine with its network card, if it has one, carried by the page's
     /// router: the page drains [`egress_outbound`](X64Workspace::egress_outbound)
     /// and feeds [`egress_inbound`](X64Workspace::egress_inbound).
