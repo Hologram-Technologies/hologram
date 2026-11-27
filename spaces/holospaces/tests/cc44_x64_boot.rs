@@ -304,6 +304,279 @@ fn an_amd64_devcontainer_runs_a_stock_linux_amd64_binary() {
     );
 }
 
+/// The decode-once fast path is a cache and nothing more: a real amd64
+/// devcontainer booted with it ends exactly where one booted without it ends.
+/// The console, every register, the instruction count, the MMU's counters and
+/// all of guest RAM are compared, so a fast-path instruction that did anything
+/// `step` would not have done — to a register, a flag, a page table's
+/// Accessed bit, or the TLB — shows here.
+///
+/// The speeds it prints are measurements, not assertions.
+#[test]
+#[ignore = "boots a real amd64 devcontainer twice, with and without the fast path (~release)"]
+fn the_fast_path_boots_an_amd64_devcontainer_exactly_as_step_does() {
+    const RAM: usize = 512 * 1024 * 1024;
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = |fast: bool| {
+        let mut cpu = Cpu::boot_linux_disk(RAM, &kernel, assemble_cc45_rootfs(), CC45_CMDLINE);
+        cpu.set_fast_path(fast);
+        let started = std::time::Instant::now();
+        let halt = cpu.run(40_000_000_000);
+        let seconds = started.elapsed().as_secs_f64();
+        eprintln!(
+            "fast path {}: {} instructions in {seconds:.1} s, {:.1} million a second",
+            if fast { "on" } else { "off" },
+            cpu.insns(),
+            cpu.insns() as f64 / seconds / 1e6
+        );
+        (cpu, halt)
+    };
+    let (slow, slow_halt) = boot(false);
+    let (fast, fast_halt) = boot(true);
+
+    assert_eq!(slow_halt, Halt::Halted, "the guest powered off");
+    assert_eq!(fast_halt, slow_halt);
+    let console = String::from_utf8_lossy(slow.console()).into_owned();
+    assert!(
+        console.contains("CC45-COMPUTE:500500"),
+        "the devcontainer ran its binary"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(fast.console()),
+        console,
+        "the same console"
+    );
+    assert_eq!(
+        fast.insns(),
+        slow.insns(),
+        "the same number of instructions"
+    );
+    assert_eq!(fast.rip(), slow.rip());
+    assert_eq!(fast.rflags(), slow.rflags());
+    for n in 0..16 {
+        assert_eq!(fast.reg(n), slow.reg(n), "register {n}");
+    }
+    assert_eq!(
+        fast.mmu_stats(),
+        slow.mmu_stats(),
+        "the same faults and TLB fills"
+    );
+    for vector in 0..=255u8 {
+        assert_eq!(
+            fast.int_count(vector),
+            slow.int_count(vector),
+            "interrupts on vector {vector}"
+        );
+    }
+    assert!(
+        fast.vv_ram_read(0, RAM) == slow.vv_ram_read(0, RAM),
+        "the same guest RAM, byte for byte"
+    );
+}
+
+/// PID 1 for the Alpine boot: Alpine's own busybox as the shell, then Alpine's
+/// own tools. Each line it prints is one thing a real Alpine does.
+const ALPINE_INIT: &str = r#"#!/bin/busybox sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+echo "ALPINE-UP"
+echo "ALPINE-RELEASE:$(cat /etc/alpine-release)"
+echo "ALPINE-ARCH:$(uname -m)"
+echo "ALPINE-APK:$(apk --version)"
+echo "ALPINE-PACKAGES:$(apk info 2>/dev/null | wc -l)"
+echo "ALPINE-MUSL:$(apk info -e musl)"
+echo "ALPINE-SHA:$(echo hologram | sha256sum | cut -c1-16)"
+s=0; i=1; while [ "$i" -le 1000 ]; do s=$((s + i)); i=$((i + 1)); done
+echo "ALPINE-COMPUTE:$s"
+poweroff -f
+"#;
+
+/// A real Alpine Linux userland boots on the x86-64 core: the official
+/// `alpine-minirootfs` release tarball, unmodified, as the root filesystem.
+/// Its musl dynamic loader, its busybox and its package manager `apk` (linked
+/// against OpenSSL and zlib) all run. The kernel is the one every amd64
+/// devcontainer here boots, not Alpine's own.
+///
+/// Needs `vv/artifacts/alpine/alpine-minirootfs-3.24.4-x86_64.tar.gz`
+/// (sha256 cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012).
+#[test]
+#[ignore = "boots the official Alpine minirootfs (~release); needs the tarball fetched"]
+fn the_official_alpine_root_filesystem_boots_and_runs_its_own_tools() {
+    use holospaces::assembly::{assemble_ext4_bootable, Layer};
+    let tarball = cc45_dir().join("../alpine/alpine-minirootfs-3.24.4-x86_64.tar.gz");
+    let layer = std::fs::read(&tarball).expect("the Alpine minirootfs tarball");
+    let layers = [Layer {
+        media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
+        blob: &layer,
+    }];
+    let rootfs = assemble_ext4_bootable(&layers, ALPINE_INIT.as_bytes(), 128 * 1024 * 1024)
+        .expect("assemble the Alpine rootfs");
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let mut cpu = Cpu::boot_linux_disk(512 * 1024 * 1024, &kernel, rootfs, CC45_CMDLINE);
+    let started = std::time::Instant::now();
+    let halt = cpu.run(40_000_000_000);
+    let console = String::from_utf8_lossy(cpu.console()).into_owned();
+    let from = console
+        .find("ALPINE-UP")
+        .unwrap_or(console.len().saturating_sub(3000));
+    eprintln!(
+        "{}
+{:?} after {} instructions, {:.1} s",
+        &console[from..],
+        halt,
+        cpu.insns(),
+        started.elapsed().as_secs_f64()
+    );
+    for marker in [
+        "ALPINE-RELEASE:3.24.4",
+        "ALPINE-ARCH:x86_64",
+        "ALPINE-APK:apk-tools ",
+        "ALPINE-MUSL:musl",
+        "ALPINE-COMPUTE:500500",
+    ] {
+        assert!(console.contains(marker), "the console has {marker}");
+    }
+    assert_eq!(halt, Halt::Halted, "Alpine powered off");
+}
+
+/// The compiler tier is an optimisation and nothing more: a real amd64
+/// devcontainer booted with compiled blocks ends exactly where one booted
+/// without them ends. Blocks run across timer count-downs and are handed
+/// memory through their own narrow path, so the clocks, the interrupts taken
+/// and all of guest RAM are compared as well as the registers.
+///
+/// The blocks run here in a WebAssembly interpreter, which is slower than the
+/// interpreter they replace: this checks them, it does not time them.
+#[cfg(feature = "jit-wasmi")]
+#[test]
+#[ignore = "boots a real amd64 devcontainer twice, with and without compiled blocks (~release)"]
+fn compiled_blocks_boot_an_amd64_devcontainer_exactly_as_the_interpreter_does() {
+    const RAM: usize = 512 * 1024 * 1024;
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = |blocks: bool| {
+        let mut cpu = Cpu::boot_linux_disk(RAM, &kernel, assemble_cc45_rootfs(), CC45_CMDLINE);
+        if blocks {
+            cpu.set_block_host(Some(
+                Box::new(holospaces::emulator::x64::WasmiBlocks::new()),
+            ));
+        }
+        let started = std::time::Instant::now();
+        let halt = cpu.run(40_000_000_000);
+        eprintln!(
+            "compiled blocks {}: {} instructions, {} of them in blocks, {:.1} s",
+            if blocks { "on" } else { "off" },
+            cpu.insns(),
+            cpu.block_insns(),
+            started.elapsed().as_secs_f64()
+        );
+        (cpu, halt)
+    };
+    let (plain, plain_halt) = boot(false);
+    let (jit, jit_halt) = boot(true);
+
+    assert_eq!(plain_halt, Halt::Halted, "the guest powered off");
+    assert_eq!(jit_halt, plain_halt);
+    assert!(
+        jit.block_insns() * 4 > jit.insns(),
+        "blocks ran a real share of the boot"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(jit.console()),
+        String::from_utf8_lossy(plain.console()),
+        "the same console"
+    );
+    assert_eq!(
+        jit.insns(),
+        plain.insns(),
+        "the same number of instructions"
+    );
+    assert_eq!(jit.rip(), plain.rip());
+    assert_eq!(jit.rflags(), plain.rflags());
+    for n in 0..16 {
+        assert_eq!(jit.reg(n), plain.reg(n), "register {n}");
+    }
+    assert_eq!(
+        jit.mmu_stats(),
+        plain.mmu_stats(),
+        "the same faults and TLB fills"
+    );
+    for vector in 0..=255u8 {
+        assert_eq!(
+            jit.int_count(vector),
+            plain.int_count(vector),
+            "interrupts on vector {vector}"
+        );
+    }
+    assert!(
+        jit.vv_ram_read(0, RAM) == plain.vv_ram_read(0, RAM),
+        "the same guest RAM, byte for byte"
+    );
+}
+
+/// A host that stops at every idle `HLT` (`run_until_idle`) runs the same
+/// machine as one that never stops: the same console, instructions, registers,
+/// faults, interrupts and RAM, byte for byte.
+#[test]
+#[ignore = "boots a real amd64 devcontainer twice, in one run and stopping at every idle halt (~release)"]
+fn stopping_at_idle_halts_boots_an_amd64_devcontainer_exactly_as_one_run_does() {
+    const RAM: usize = 512 * 1024 * 1024;
+    const LIMIT: u64 = 40_000_000_000;
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let boot = || Cpu::boot_linux_disk(RAM, &kernel, assemble_cc45_rootfs(), CC45_CMDLINE);
+
+    let mut whole = boot();
+    let whole_halt = whole.run(LIMIT);
+
+    let mut pieces = boot();
+    let (mut idles, mut runs) = (0u64, 0u64);
+    let pieces_halt = loop {
+        // Chunks of at most 8 million, as the page runs them.
+        let left = LIMIT - pieces.insns();
+        let (halt, idle) = pieces.run_until_idle(left.min(8_000_000));
+        runs += 1;
+        idles += u64::from(idle);
+        if halt != Halt::OutOfBudget || pieces.insns() >= LIMIT {
+            break halt;
+        }
+    };
+    eprintln!(
+        "{} instructions; {runs} runs, {idles} of them ended at an idle halt",
+        pieces.insns()
+    );
+
+    assert_eq!(whole_halt, Halt::Halted, "the guest powered off");
+    assert_eq!(pieces_halt, whole_halt);
+    assert!(idles > 0, "the guest went idle at least once");
+    assert_eq!(
+        String::from_utf8_lossy(pieces.console()),
+        String::from_utf8_lossy(whole.console()),
+        "the same console"
+    );
+    assert_eq!(pieces.insns(), whole.insns(), "the same instructions");
+    assert_eq!(pieces.rip(), whole.rip());
+    assert_eq!(pieces.rflags(), whole.rflags());
+    for n in 0..16 {
+        assert_eq!(pieces.reg(n), whole.reg(n), "register {n}");
+    }
+    assert_eq!(
+        pieces.mmu_stats(),
+        whole.mmu_stats(),
+        "the same faults and TLB fills"
+    );
+    for vector in 0..=255u8 {
+        assert_eq!(
+            pieces.int_count(vector),
+            whole.int_count(vector),
+            "interrupts on vector {vector}"
+        );
+    }
+    assert!(
+        pieces.vv_ram_read(0, RAM) == whole.vv_ram_read(0, RAM),
+        "the same guest RAM, byte for byte"
+    );
+}
+
 /// The same amd64 devcontainer, but its κ-disk is **paged from a `KappaStore` by
 /// streaming sectors** — the exact path the browser peer's `X64Workspace` takes
 /// (the rootfs is read sector-by-sector from OPFS into an OPFS-backed store; here a
@@ -1405,4 +1678,156 @@ fn the_amd64_guest_survives_agent_churn() {
         "3000 fork/exec cycles left the shell heap intact; console tail:\n{}",
         &console[console.len().saturating_sub(1200)..]
     );
+}
+
+/// The kernel inside a bzImage: its gzip payload, at `payload_offset` past the
+/// setup sectors (the x86 boot protocol's header fields at 0x1f1 and 0x248).
+fn vmlinux_of_bzimage(bz: &[u8]) -> Vec<u8> {
+    let setup = (usize::from(bz[0x1f1]).max(4) + 1) * 512;
+    let off = u32::from_le_bytes(bz[0x248..0x24c].try_into().unwrap()) as usize;
+    let len = u32::from_le_bytes(bz[0x24c..0x250].try_into().unwrap()) as usize;
+    let mut kernel = Vec::new();
+    flate2::read::GzDecoder::new(&bz[setup + off..setup + off + len])
+        .read_to_end(&mut kernel)
+        .expect("gunzip the kernel");
+    kernel
+}
+
+/// Alpine's own kernel and initramfs (the official netboot `vmlinuz-virt` and
+/// `initramfs-virt`), booted on the x86-64 core with nothing of ours between
+/// them and the guest; prints what Alpine says. `ALPINE_CMDLINE` and
+/// `ALPINE_STEPS` override the command line and the budget. Needs
+/// `vv/artifacts/alpine/netboot/`.
+#[test]
+#[ignore = "boots Alpine's own kernel and initramfs (~release); needs the netboot files fetched"]
+fn alpine_own_kernel_and_initramfs_probe() {
+    // ALPINE_KDIR: the folder under vv/artifacts/alpine holding vmlinuz-virt and initramfs-virt.
+    let dir = cc45_dir()
+        .join("../alpine")
+        .join(std::env::var("ALPINE_KDIR").unwrap_or_else(|_| "netboot".into()));
+    let kernel =
+        vmlinux_of_bzimage(&std::fs::read(dir.join("vmlinuz-virt")).expect("vmlinuz-virt"));
+    let initrd = std::fs::read(dir.join("initramfs-virt")).expect("initramfs-virt");
+    let cmdline = std::env::var("ALPINE_CMDLINE").unwrap_or_else(|_| {
+        "console=ttyS0 virtio_mmio.device=0x200@0xd0000000:11 random.trust_cpu=on".into()
+    });
+    let steps: u64 = std::env::var("ALPINE_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3_000_000_000);
+    // ALPINE_DISK: an image under vv/artifacts/alpine, as it is, on /dev/vda (Alpine's ISO, say).
+    // ALPINE_ROOT=1: the official minirootfs, unmodified, as an ext4 disk on /dev/vda.
+    let disk = std::env::var("ALPINE_DISK").ok().map(|name| {
+        std::fs::read(cc45_dir().join("../alpine").join(name)).expect("the disk image")
+    });
+    let rootfs = disk.or_else(|| {
+        std::env::var("ALPINE_ROOT").is_ok().then(|| {
+            use holospaces::assembly::{assemble_ext4, Layer};
+            let tarball =
+                std::fs::read(cc45_dir().join("../alpine/alpine-minirootfs-3.24.4-x86_64.tar.gz"))
+                    .expect("the Alpine minirootfs tarball");
+            let layers = [Layer {
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
+                blob: &tarball,
+            }];
+            assemble_ext4(&layers).expect("assemble the minirootfs")
+        })
+    });
+    let mut cpu = Cpu::boot_linux_initrd(768 * 1024 * 1024, &kernel, &initrd, rootfs, &cmdline);
+    // ALPINE_NET=1: the network card, its NAT carried out over this host's own sockets (a guest that
+    // declares virtio_mmio.device=0x200@0xd0000400:12 drives it).
+    if std::env::var("ALPINE_NET").is_ok() {
+        cpu.attach_net(Box::new(holospaces::emulator::net::StdEgress::new()));
+    }
+    let started = std::time::Instant::now();
+    let mut halt = cpu.run(steps);
+    // ALPINE_TYPE: lines, split at `@@`, typed at the console one by one once the budget is spent, each
+    // given ALPINE_ANSWER steps (default a quarter of the budget) to be answered.
+    if let Ok(lines) = std::env::var("ALPINE_TYPE") {
+        let answer: u64 = std::env::var("ALPINE_ANSWER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(steps / 4);
+        for line in lines.split("@@") {
+            cpu.feed_console(format!("{line}\n").as_bytes());
+            halt = cpu.run(answer);
+        }
+    }
+    let console = String::from_utf8_lossy(cpu.console()).into_owned();
+    let tail: String = {
+        let chars: Vec<char> = console.chars().collect();
+        chars[chars.len().saturating_sub(6000)..].iter().collect()
+    };
+    eprintln!(
+        "{tail}\n--- {halt:?} after {} instructions, {:.1} s, rip {:#x}",
+        cpu.insns(),
+        started.elapsed().as_secs_f64(),
+        cpu.rip()
+    );
+}
+
+/// PID 1 for the field-splitting check: Alpine's own busybox, built against
+/// musl, asked to split text into fields in several ways.
+const ALPINE_FIELDS_INIT: &str = r#"#!/bin/busybox sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+echo "AWK-FIELD:[$(echo 'a b c' | awk '{print $2}')]"
+echo "AWK-NF:[$(echo 'a b c' | awk '{print NF}')]"
+echo "AWK-FS:[$(echo 'a:b:c' | awk -F: '{print $2}')]"
+echo "AWK-SPLIT:[$(echo 'a b c' | awk '{n = split($0, x, " "); print n, x[2]}')]"
+echo "AWK-MATCH:[$(echo 'abc' | awk '{print index($0, "c")}')]"
+echo "AWK-CONST:[$(awk 'BEGIN{print 2, 2+3, "7"+1, 2.5*2}')]"
+echo "AWK-INT:[$(awk 'BEGIN{print int(2.7), substr("abcdef", 2, 3)}')]"
+echo "AWK-COMPUTED:[$(echo 'a b c' | awk '{print $(1+1)}')]"
+echo "AWK-LAST:[$(echo 'a b c' | awk '{print $NF}')]"
+echo "AWK-ARRAY:[$(awk 'BEGIN{a[2]="x"; print a[2], length(a)}')]"
+echo "AWK-CMP:[$(awk 'BEGIN{print (2 < 3), (3 < 2), (2 == 2.0)}')]"
+echo "CUT:[$(echo 'a b c' | cut -d' ' -f2)]"
+echo "SH-WORDS:[$(set -- a b c; echo $2)]"
+echo "TR:[$(echo 'abc' | tr b x)]"
+echo "SED:[$(echo 'a b c' | sed 's/ /,/g')]"
+echo "FIELDS-DONE"
+poweroff -f
+"#;
+
+/// Alpine's busybox (musl) splits text into fields as it should. Alpine's own
+/// boot found its boot device with `df | awk '{print $1}'`, and on this core
+/// `awk` once printed the whole line for `$1`: this pins what each of awk,
+/// cut, sed, tr and the shell gives.
+#[test]
+#[ignore = "boots the Alpine minirootfs (~release); needs the tarball fetched"]
+fn alpine_busybox_splits_fields() {
+    use holospaces::assembly::{assemble_ext4_bootable, Layer};
+    let tarball =
+        std::fs::read(cc45_dir().join("../alpine/alpine-minirootfs-3.24.4-x86_64.tar.gz"))
+            .expect("the Alpine minirootfs tarball");
+    let layers = [Layer {
+        media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
+        blob: &tarball,
+    }];
+    let rootfs = assemble_ext4_bootable(&layers, ALPINE_FIELDS_INIT.as_bytes(), 128 * 1024 * 1024)
+        .expect("assemble the Alpine rootfs");
+    let kernel = gunzip(&cc45_dir().join("linux/vmlinux.gz"));
+    let mut cpu = Cpu::boot_linux_disk(512 * 1024 * 1024, &kernel, rootfs, CC45_CMDLINE);
+    let halt = cpu.run(20_000_000_000);
+    let console = String::from_utf8_lossy(cpu.console()).into_owned();
+    let from = console.find("AWK-FIELD").unwrap_or(0);
+    eprintln!(
+        "{}\n--- {halt:?} after {} instructions",
+        &console[from..],
+        cpu.insns()
+    );
+    for expected in [
+        "AWK-FIELD:[b]",
+        "AWK-NF:[3]",
+        "AWK-FS:[b]",
+        "AWK-SPLIT:[3 b]",
+        "AWK-MATCH:[3]",
+        "CUT:[b]",
+        "SH-WORDS:[b]",
+        "TR:[axc]",
+        "SED:[a,b,c]",
+    ] {
+        assert!(console.contains(expected), "the console has {expected}");
+    }
 }

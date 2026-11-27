@@ -47,6 +47,9 @@ pub enum Halt {
     /// An unsupported or malformed instruction was hit (the core does not yet
     /// implement it) — carries the faulting `rip`.
     Undefined(u64),
+    /// A machine resumed with its RAM by name reached a page it could not have,
+    /// or one that was not what its name names — carries the page's index.
+    PageMissing(u64),
 }
 
 /// `RFLAGS` bits the integer core maintains.
@@ -114,6 +117,10 @@ struct Sys {
     /// The `virtio-net` device + the userspace TCP/IP NAT, when networking is
     /// attached (`CC-16` parity); `None` for an offline machine.
     virtionet: Option<super::VirtioNet>,
+    /// The display, when the machine was booted with one ([`Cpu::boot_linux_initrd_display`]).
+    display: Option<Display>,
+    /// Its keyboard and tablet (virtio-input), with the display.
+    input: [Option<Input>; 2],
     /// The host side of the in-process loopback bridge (ADR-020, `CC-33`
     /// parity), when the workbench dials guest listeners; `None` until
     /// [`Cpu::enable_loopback`] attaches it.
@@ -166,6 +173,9 @@ struct Sys {
     /// config mechanism #1; the config-data port then returns all-ones (an empty
     /// bus — this machine's devices are virtio-mmio, not PCI).
     pci_addr: u32,
+    /// A legacy PC's board (VGA, keyboard controller, CMOS, disks, the host
+    /// BIOS), when the machine was booted as one ([`Cpu::from_pc`]).
+    pc: Option<Box<crate::emulator::pc::Board>>,
 }
 
 impl Sys {
@@ -187,6 +197,8 @@ impl Sys {
             virtio: None,
             virtio9p: None,
             virtionet: None,
+            display: None,
+            input: [None, None],
             loopback: None,
             idtr: (0, 0),
             gdtr: (0, 0),
@@ -201,6 +213,7 @@ impl Sys {
             rng: 0x9e37_79b9_7f4a_7c15,
             tdiv: 0,
             pci_addr: 0,
+            pc: None,
         }
     }
 
@@ -283,6 +296,11 @@ struct Pic {
     /// ICW initialization sequence step per chip (0 = idle).
     init_master: u8,
     init_slave: u8,
+    /// In-service levels (legacy PC only): set when an IRQ is taken, cleared by
+    /// its end of interrupt, so a level blocks those of lower priority.
+    in_service: u16,
+    /// OCW3's read select per chip (bit 0 master, bit 1 slave): ISR, not IRR.
+    read_isr: u8,
 }
 
 impl Pic {
@@ -294,6 +312,8 @@ impl Pic {
             base_slave: 0x70,
             init_master: 0,
             init_slave: 0,
+            in_service: 0,
+            read_isr: 0,
         }
     }
     /// Raise IRQ line `n` (0..16) — latch it as requested.
@@ -325,7 +345,8 @@ impl Pic {
 /// modelled: the reload value and a step-driven down-counter that raises IRQ 0
 /// each time it wraps (the periodic tick the scheduler/clocksource run on).
 struct Pit {
-    reload: u16,
+    /// The count loaded on each period; a 0 written is 65536 (0x10000).
+    reload: u32,
     counter: u32,
     /// The latched low/high write toggle (the PIT is two byte-wide accesses).
     write_hi: bool,
@@ -530,6 +551,373 @@ const VIRTIO_9P_END: u64 = 0xD000_0400;
 /// userspace TCP/IP NAT, serviced by the shared `devbus`.
 const VIRTIO_NET_BASE: u64 = 0xD000_0400;
 const VIRTIO_NET_END: u64 = 0xD000_0600;
+/// The display's registers (bochs-display's MMIO BAR): the EDID block at 0,
+/// the VGA ports at 0x400, the DISPI registers at 0x500, the QEMU extension at 0x600.
+const DISPLAY_BASE: u64 = 0xD000_1000;
+const DISPLAY_END: u64 = 0xD000_2000;
+/// The keyboard and the tablet (virtio-mmio, virtio-input), and their lines.
+const INPUT_BASE: [u64; 2] = [0xD000_0800, 0xD000_0A00];
+const INPUT_IRQ: [u8; 2] = [13, 14];
+/// The tablet's axes run 0 to this.
+pub const TABLET_MAX: u32 = 0x7fff;
+
+/// A **virtio-input** device (virtio 1.x, device 18) over virtio-mmio: a
+/// keyboard (every key code) or a tablet (absolute X and Y, three buttons, a
+/// wheel). Linux's `virtio_input` makes each an evdev device. The host hands it
+/// events ([`Cpu::input_event`]); each goes into a buffer the guest posted on
+/// the event queue, 8 bytes: type, code, value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Input {
+    tablet: bool,
+    status: u32,
+    device_features_sel: u32,
+    driver_features_sel: u32,
+    driver_features: [u32; 2],
+    queue_sel: u32,
+    queue_num: [u32; 2],
+    queue_ready: [u32; 2],
+    desc_addr: [u64; 2],
+    avail_addr: [u64; 2],
+    used_addr: [u64; 2],
+    last_avail: [u16; 2],
+    interrupt_status: u32,
+    /// The configuration query the driver selected (select, subsel).
+    select: u8,
+    subsel: u8,
+    /// Events waiting for a buffer (not machine state: a snapshot drops them).
+    pending: alloc::collections::VecDeque<[u8; 8]>,
+}
+
+impl Input {
+    fn new(tablet: bool) -> Self {
+        Input {
+            tablet,
+            status: 0,
+            device_features_sel: 0,
+            driver_features_sel: 0,
+            driver_features: [0; 2],
+            queue_sel: 0,
+            queue_num: [0; 2],
+            queue_ready: [0; 2],
+            desc_addr: [0; 2],
+            avail_addr: [0; 2],
+            used_addr: [0; 2],
+            last_avail: [0; 2],
+            interrupt_status: 0,
+            select: 0,
+            subsel: 0,
+            pending: alloc::collections::VecDeque::new(),
+        }
+    }
+
+    /// The answer to the selected configuration query (virtio 1.2, 5.8.4).
+    fn config(&self) -> Vec<u8> {
+        let bits = |codes: &[u16]| {
+            let mut b = vec![
+                0u8;
+                codes
+                    .iter()
+                    .map(|c| usize::from(*c) / 8 + 1)
+                    .max()
+                    .unwrap_or(0)
+            ];
+            for c in codes {
+                b[usize::from(*c) / 8] |= 1 << (c % 8);
+            }
+            b
+        };
+        match (self.select, self.subsel, self.tablet) {
+            (0x01, _, false) => b"holospace keyboard".to_vec(),
+            (0x01, _, true) => b"holospace tablet".to_vec(),
+            // ID_DEVIDS: bus virtual (6), vendor, product, version.
+            (0x03, _, t) => [6u16, 0x1af4, 0x0001 + u16::from(t), 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            // EV_BITS
+            (0x11, 0x01, false) => bits(&(1..=248).collect::<Vec<u16>>()), // EV_KEY: every key
+            (0x11, 0x01, true) => bits(&[0x110, 0x111, 0x112]), // BTN_LEFT, RIGHT, MIDDLE
+            (0x11, 0x02, true) => bits(&[0x08]),                // EV_REL: REL_WHEEL
+            (0x11, 0x03, true) => bits(&[0x00, 0x01]),          // EV_ABS: X, Y
+            // ABS_INFO for X and Y: min, max, fuzz, flat, res.
+            (0x12, 0x00 | 0x01, true) => [0u32, TABLET_MAX, 0, 0, 0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A register, or `width` bytes of the configuration space, little-endian: the
+    /// driver reads ABS_INFO's 32-bit `min`/`max` whole, and a byte-wide answer to
+    /// that would leave the tablet's range 0..255.
+    fn read(&self, off: u64, width: usize) -> u64 {
+        if (0x108..0x188).contains(&off) {
+            let config = self.config();
+            let at = (off - 0x108) as usize;
+            return (0..width.clamp(1, 8)).fold(0u64, |v, k| {
+                v | u64::from(*config.get(at + k).unwrap_or(&0)) << (8 * k)
+            });
+        }
+        let q = self.queue_sel.min(1) as usize;
+        match off {
+            0x000 => 0x7472_6976,
+            0x004 => 2,
+            0x008 => 18, // input
+            0x00c => 0x554d_4551,
+            0x010 => u64::from(self.device_features_sel == 1), // VERSION_1
+            0x034 => 64,
+            0x044 => u64::from(self.queue_ready[q]),
+            0x060 => u64::from(self.interrupt_status),
+            0x070 => u64::from(self.status),
+            0x0fc => 0,
+            0x100 => u64::from(self.select),
+            0x101 => u64::from(self.subsel),
+            0x102 => self.config().len().min(128) as u64,
+            _ => 0,
+        }
+    }
+
+    /// A register written; `true` when the event queue was notified.
+    fn write(&mut self, off: u64, value: u32) -> bool {
+        let q = self.queue_sel.min(1) as usize;
+        match off {
+            0x014 => self.device_features_sel = value,
+            0x020 => self.driver_features[self.driver_features_sel.min(1) as usize] = value,
+            0x024 => self.driver_features_sel = value,
+            0x030 => self.queue_sel = value,
+            0x038 => self.queue_num[q] = value,
+            0x044 => self.queue_ready[q] = value,
+            0x050 => return value == 0,
+            0x064 => self.interrupt_status &= !value,
+            0x070 => {
+                self.status = value;
+                if value == 0 {
+                    // A reset.
+                    *self = Input {
+                        tablet: self.tablet,
+                        ..Input::new(self.tablet)
+                    };
+                }
+            }
+            0x080 => self.desc_addr[q] = (self.desc_addr[q] & !0xffff_ffff) | u64::from(value),
+            0x084 => {
+                self.desc_addr[q] = (self.desc_addr[q] & 0xffff_ffff) | (u64::from(value) << 32)
+            }
+            0x090 => self.avail_addr[q] = (self.avail_addr[q] & !0xffff_ffff) | u64::from(value),
+            0x094 => {
+                self.avail_addr[q] = (self.avail_addr[q] & 0xffff_ffff) | (u64::from(value) << 32)
+            }
+            0x0a0 => self.used_addr[q] = (self.used_addr[q] & !0xffff_ffff) | u64::from(value),
+            0x0a4 => {
+                self.used_addr[q] = (self.used_addr[q] & 0xffff_ffff) | (u64::from(value) << 32)
+            }
+            0x100 => self.select = value as u8,
+            0x101 => self.subsel = value as u8,
+            _ => {}
+        }
+        false
+    }
+
+    /// Put waiting events in buffers the guest posted; `true` when any went.
+    fn deliver(&mut self, mem: &mut super::devbus::GuestRam) -> bool {
+        let qsz = self.queue_num[0] as u16;
+        if self.queue_ready[0] == 0 || qsz == 0 {
+            return false;
+        }
+        let mut sent = false;
+        while let Some(ev) = self.pending.front().copied() {
+            let avail_idx = mem.rd16(self.avail_addr[0] + 2);
+            if self.last_avail[0] == avail_idx {
+                break; // no buffer: the event waits
+            }
+            let slot = self.last_avail[0] % qsz;
+            let head = mem.rd16(self.avail_addr[0] + 4 + 2 * u64::from(slot));
+            let addr = mem.rd64(self.desc_addr[0] + 16 * u64::from(head));
+            mem.write_bytes(addr, &ev);
+            let used_idx = mem.rd16(self.used_addr[0] + 2);
+            let ring = self.used_addr[0] + 4 + 8 * u64::from(used_idx % qsz);
+            mem.wr32(ring, u32::from(head));
+            mem.wr32(ring + 4, 8);
+            mem.wr16(self.used_addr[0] + 2, used_idx.wrapping_add(1));
+            self.last_avail[0] = self.last_avail[0].wrapping_add(1);
+            self.pending.pop_front();
+            sent = true;
+        }
+        if sent {
+            self.interrupt_status |= 1;
+        }
+        sent
+    }
+
+    fn snapshot_into(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(self.tablet));
+        for v in [
+            self.status,
+            self.device_features_sel,
+            self.driver_features_sel,
+            self.driver_features[0],
+            self.driver_features[1],
+            self.queue_sel,
+            self.interrupt_status,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for q in 0..2 {
+            out.extend_from_slice(&self.queue_num[q].to_le_bytes());
+            out.extend_from_slice(&self.queue_ready[q].to_le_bytes());
+            out.extend_from_slice(&self.desc_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.avail_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.used_addr[q].to_le_bytes());
+            out.extend_from_slice(&self.last_avail[q].to_le_bytes());
+        }
+        out.push(self.select);
+        out.push(self.subsel);
+    }
+
+    fn restore(r: &mut super::SnapshotReader) -> Result<Self, super::SnapshotError> {
+        let mut d = Input::new(r.u8()? != 0);
+        d.status = r.u32()?;
+        d.device_features_sel = r.u32()?;
+        d.driver_features_sel = r.u32()?;
+        d.driver_features = [r.u32()?, r.u32()?];
+        d.queue_sel = r.u32()?;
+        d.interrupt_status = r.u32()?;
+        for q in 0..2 {
+            d.queue_num[q] = r.u32()?;
+            d.queue_ready[q] = r.u32()?;
+            d.desc_addr[q] = r.u64()?;
+            d.avail_addr[q] = r.u64()?;
+            d.used_addr[q] = r.u64()?;
+            d.last_avail[q] = r.u16()?;
+        }
+        d.select = r.u8()?;
+        d.subsel = r.u8()?;
+        Ok(d)
+    }
+}
+
+/// The end of every device window under `VIRTIO_BLK_BASE`.
+const DEVICES_END: u64 = DISPLAY_END;
+/// The display's framebuffer: this much at the top of RAM below the device
+/// window, a power of two, so its BAR is aligned to its size.
+const FB_SIZE: u64 = 8 << 20;
+
+/// A **bochs-display** (QEMU's `-device bochs-display`, PCI 1234:1111): the
+/// device Linux's `bochs` DRM driver drives. Its framebuffer is ordinary RAM,
+/// so the guest draws with plain stores and a host reads the pixels straight
+/// from `Cpu::ram`; its mode is the VBE DISPI registers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Display {
+    /// Where the framebuffer is in RAM (and so in guest-physical memory).
+    fb_base: u64,
+    /// The DISPI registers, by index (ID, XRES, YRES, BPP, ENABLE, BANK,
+    /// VIRT_WIDTH, VIRT_HEIGHT, X_OFFSET, Y_OFFSET, VIDEO_MEMORY_64K).
+    regs: [u16; 16],
+    /// PCI command register, and the BARs as the guest last wrote them.
+    command: u16,
+    bar0: u32,
+    bar2: u32,
+}
+
+impl Display {
+    fn new(fb_base: u64) -> Self {
+        let mut regs = [0u16; 16];
+        regs[0] = 0xB0C5; // VBE_DISPI_ID5
+        regs[0xa] = (FB_SIZE >> 16) as u16; // VIDEO_MEMORY_64K
+        Display {
+            fb_base,
+            regs,
+            command: 0,
+            bar0: fb_base as u32 | 0x8,
+            bar2: DISPLAY_BASE as u32,
+        }
+    }
+
+    /// A configuration dword of PCI 0:1.0.
+    fn config(&self, reg: u32) -> u32 {
+        match reg {
+            0x00 => 0x1111_1234,             // vendor 1234, device 1111
+            0x04 => u32::from(self.command), // command; status 0
+            0x08 => 0x0380_0002,             // display controller, other; revision 2
+            0x10 => self.bar0,               // framebuffer (prefetchable, 32-bit)
+            0x18 => self.bar2,               // registers
+            0x2c => 0x1100_1af4,             // subsystem: QEMU's
+            _ => 0,
+        }
+    }
+
+    /// A configuration dword written. A BAR answers its size when written all
+    /// ones, as BARs do; an address written elsewhere is kept.
+    fn set_config(&mut self, reg: u32, value: u32) {
+        match reg {
+            0x04 => self.command = value as u16,
+            0x10 => self.bar0 = (value & !(FB_SIZE as u32 - 1)) | 0x8,
+            0x18 => self.bar2 = value & !0xfff,
+            _ => {}
+        }
+    }
+
+    /// A register of the MMIO window.
+    fn read(&self, off: u64, width: usize) -> u64 {
+        match off {
+            0x500..=0x51f => u64::from(self.regs[((off - 0x500) / 2) as usize]),
+            0x600 => 8,                          // the QEMU extension's size
+            0x604 => 0x1e1e_1e1e,                // little-endian framebuffer
+            _ if width == 1 || off < 0x500 => 0, // no EDID; the VGA ports read 0
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, off: u64, value: u64) {
+        if let 0x500..=0x51f = off {
+            let i = ((off - 0x500) / 2) as usize;
+            // ID and the memory size are the device's own.
+            if i != 0 && i != 0xa {
+                self.regs[i] = value as u16;
+            }
+        }
+    }
+
+    /// The mode the guest set: (width, height, bits per pixel, the width of a
+    /// line in pixels, the first line shown), or `None` while the display is off.
+    fn mode(&self) -> Option<(u32, u32, u32, u32, u32)> {
+        (self.regs[4] & 1 != 0).then(|| {
+            let (x, y, bpp) = (
+                u32::from(self.regs[1]),
+                u32::from(self.regs[2]),
+                u32::from(self.regs[3]),
+            );
+            let line = u32::from(self.regs[6]).max(x);
+            (x, y, bpp, line, u32::from(self.regs[9]))
+        })
+    }
+
+    fn snapshot_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.fb_base.to_le_bytes());
+        for r in self.regs {
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        out.extend_from_slice(&self.command.to_le_bytes());
+        out.extend_from_slice(&self.bar0.to_le_bytes());
+        out.extend_from_slice(&self.bar2.to_le_bytes());
+    }
+
+    fn restore(r: &mut super::SnapshotReader) -> Result<Self, super::SnapshotError> {
+        let fb_base = r.u64()?;
+        let mut regs = [0u16; 16];
+        for v in &mut regs {
+            *v = r.u16()?;
+        }
+        Ok(Display {
+            fb_base,
+            regs,
+            command: r.u16()?,
+            bar0: r.u32()?,
+            bar2: r.u32()?,
+        })
+    }
+}
 
 /// The base of guest RAM (a flat physical address space; the boot core runs with
 /// paging off / identity-mapped until the kernel installs its own page tables).
@@ -630,6 +1018,14 @@ pub struct MmuStats {
     pub tlb_fills: u64,
 }
 
+#[path = "x64_fpu.rs"]
+mod fpu;
+#[path = "x64_legacy.rs"]
+mod legacy;
+#[path = "x64_pager.rs"]
+mod pager;
+pub use pager::PageSource;
+
 /// The x86-64 long-mode integer core.
 pub struct Cpu {
     /// The 16 general-purpose registers (`rax`,`rcx`,`rdx`,`rbx`,`rsp`,`rbp`,
@@ -639,6 +1035,40 @@ pub struct Cpu {
     rip: u64,
     /// The flags register (`RFLAGS`).
     rflags: u64,
+    /// Where a compiled block is handed the value it read from memory.
+    jit_val: u64,
+    /// Compiled code's own translation cache (`x64_jit`): per TLB set, a read
+    /// and a write entry of (page tag, host offset). Empty without compiled code.
+    jtlb: Vec<u64>,
+    /// Where `jtlb` starts in memory, for compiled code to read; 0 without it.
+    jtlb_ptr: u64,
+    /// The jtlb's current epoch, odd; an entry is live only while its tag
+    /// carries it. Bumping it drops every entry at once.
+    jtlb_epoch: u64,
+    /// What the jtlb's entries were made under (`x64_jit`): when it changes,
+    /// the epoch moves.
+    jtlb_key: (u64, u16, u64, u8, u64),
+    /// Compiled code's dispatch table (`x64_jit`): addresses compiled pages
+    /// are entered at, so one page goes on into the next without the run loop.
+    /// Four words a slot; empty without compiled code.
+    dispatch: Vec<u64>,
+    /// Where `dispatch` starts in memory; 0 without it.
+    dispatch_ptr: u64,
+    /// The dispatch table's epoch, odd: a slot is live only while it carries it.
+    dispatch_epoch: u64,
+    /// The code generation the dispatch table was filled at.
+    dispatch_code_gen: u64,
+    /// What the dispatch table's slots were made under: when it changes, its
+    /// epoch moves. (Not the CPL: each slot carries its own.)
+    dispatch_key: (u64, u16, u64, bool),
+    /// A count per TLB set, moved whenever that set is filled or dropped: a
+    /// dispatch slot is live only while its page's set has the count it had.
+    tlb_ver: Vec<u32>,
+    /// Where `tlb_ver` starts in memory; 0 without it.
+    tlb_ver_ptr: u64,
+    /// Where compiled code that goes on into another page leaves which: its
+    /// piece in the low half, its function in the high.
+    jit_chain: u64,
     /// Retired-instruction counter — a monotonic count of guest instructions the
     /// core has executed (informational; the x86-64 analogue of the RISC-V
     /// `INSTRET` CSR).
@@ -672,6 +1102,13 @@ pub struct Cpu {
     /// …) are SSE2, and `movd`/`movq`/`movdqa` appear from process startup. The
     /// integer + data-movement SSE/SSE2 instructions operate on these (`sse_0f`).
     xmm: [u128; 16],
+    /// The x87 floating-point unit (`x64_fpu.rs`).
+    fpu: fpu::Fpu,
+    /// The pages a machine resumed by name is still waiting for (`x64_pager.rs`).
+    pager: Option<Box<pager::Pager>>,
+    /// Tests only: which physical pages the processor reached, when sized.
+    #[cfg(test)]
+    touched: core::cell::RefCell<Vec<u8>>,
     /// The six segment registers (`ES,CS,SS,DS,FS,GS` — indexed by [`SegId`]).
     /// In long mode the bases are 0 except `FS`/`GS`; `CS.long` selects 64-bit.
     seg: [Seg; 6],
@@ -692,6 +1129,41 @@ pub struct Cpu {
     /// one more instruction (SDM Vol 2, STI), so `sti; hlt` and `sti; ret` cannot
     /// be split by an interrupt.
     sti_shadow: bool,
+    /// The decode-once fast path is in use ([`Cpu::set_fast_path`]).
+    fast: bool,
+    /// Its cache of decoded instructions; allocated when first used. Not machine
+    /// state: a record is checked against guest memory every time it is used.
+    fast_cache: Vec<Fast>,
+    /// What runs compiled blocks, when something does; see [`jit`].
+    blocks: Option<Box<dyn jit::BlockHost>>,
+    jit_cache: Vec<jit::Slot>,
+    /// Compiled pages of guest code, and where each is by guest page and frame.
+    jit_pages: Vec<jit::PageCode>,
+    jit_page_index: BTreeMap<(u64, usize), Vec<u32>>,
+    /// One byte a page of RAM: compiled code was made from this page and it
+    /// has not been stored to since. A store to such a page moves `code_gen`.
+    code_bits: Vec<u8>,
+    /// Moves whenever RAM compiled code came from may have changed; a compiled
+    /// page checked at the current generation needs no checking again.
+    code_gen: u64,
+    /// Instructions compiled blocks have run.
+    jit_insns: u64,
+    /// How often an address is reached before it is compiled.
+    jit_hot: u32,
+    /// What the compiled blocks did, counted; not machine state.
+    jit_stats: jit::BlockStats,
+    /// `jit_stats.module_bytes` at the last flush ([`Cpu::flush_compiled`]).
+    jit_flushed_bytes: u64,
+    /// When asked for: the instructions run outside compiled blocks in quiet
+    /// stretches, by opcode and why no block took them. Not machine state.
+    jit_census: Option<BTreeMap<(u8, u16), u64>>,
+    /// [`Cpu::run_until_idle`] is running: an idle `HLT` ends the run.
+    stop_on_idle: bool,
+    /// An idle `HLT` happened while `stop_on_idle` was set.
+    idle_hit: bool,
+    /// The instruction now running touched a device. Set by the MMIO paths,
+    /// cleared by the fast path before each instruction; see [`Cpu::run_quiet`].
+    noisy: bool,
     /// Guest RAM (physical, based at [`RAM_BASE`]).
     ram: Vec<u8>,
     /// A page fault latched mid-instruction by the MMU (a not-present page-table
@@ -724,6 +1196,28 @@ pub struct Cpu {
     /// Indexed by the 12-bit PCID.
     pcid_gen: Vec<u64>,
     sys: Option<Box<Sys>>,
+    /// The machine is a legacy PC ([`Cpu::from_pc`]): outside long mode it runs
+    /// the legacy decoder (`x64_legacy.rs`).
+    legacy: bool,
+    /// Each segment's limit and default size, which only legacy modes use.
+    lseg: [legacy::LSeg; 6],
+    /// The A20 line (legacy PC): when clear, physical bit 20 reads as zero.
+    a20: bool,
+    /// The legacy processor is halted, waiting for an interrupt.
+    halted_legacy: bool,
+    /// The 8254 channel-0 read state (legacy PC): a latched count, and whether
+    /// the next read returns the high byte.
+    lpit: (Option<u16>, bool),
+    /// The task register's selector (legacy `LTR`/`STR`).
+    l_tr: u16,
+    /// The last fault the legacy decoder delivered (vector, CS, IP); diagnosis.
+    l_last_fault: Option<(u8, u16, u32)>,
+    /// The drive a legacy PC boots from.
+    pc_boot: crate::emulator::pc::BootDrive,
+    /// The host's tablet as a legacy PC's mouse sees it: the last position
+    /// reported (in screen pixels), the position being reported, the buttons
+    /// last sent and the buttons now.
+    tablet: (Option<(i32, i32)>, (u32, u32), u8, u8),
 }
 
 /// A page fault latched by the MMU during an instruction's memory access (`#12`):
@@ -821,11 +1315,28 @@ impl Cpu {
             r: [0; 16],
             rip: RAM_BASE,
             rflags: 0x2, // bit 1 is reserved-1
+            jit_val: 0,
+            jtlb: Vec::new(),
+            jtlb_ptr: 0,
+            jtlb_epoch: 1,
+            jtlb_key: (u64::MAX, 0, 0, 0, 0),
+            dispatch: Vec::new(),
+            dispatch_ptr: 0,
+            dispatch_epoch: 1,
+            dispatch_code_gen: 0,
+            dispatch_key: (u64::MAX, 0, 0, false),
+            tlb_ver: Vec::new(),
+            tlb_ver_ptr: 0,
+            jit_chain: 0,
             insns: 0,
             int_counts: Box::new([0; 256]),
             mmu_stats: MmuStats::default(),
             dr: [0; 8],
             xmm: [0; 16],
+            fpu: fpu::Fpu::default(),
+            pager: None,
+            #[cfg(test)]
+            touched: core::cell::RefCell::new(Vec::new()),
             cr0: 0,
             cr2: 0,
             cr3: 0,
@@ -836,6 +1347,22 @@ impl Cpu {
             cur_seg: None,
             rex_present: false,
             sti_shadow: false,
+            fast: true,
+            fast_cache: Vec::new(),
+            blocks: None,
+            jit_cache: Vec::new(),
+            jit_pages: Vec::new(),
+            jit_page_index: BTreeMap::new(),
+            code_bits: Vec::new(),
+            code_gen: 0,
+            jit_insns: 0,
+            jit_hot: jit::HOT,
+            jit_stats: jit::BlockStats::default(),
+            jit_flushed_bytes: 0,
+            jit_census: None,
+            stop_on_idle: false,
+            idle_hit: false,
+            noisy: false,
             ram: vec![0u8; ram_bytes],
             fault: None,
             tlb: vec![
@@ -860,6 +1387,15 @@ impl Cpu {
             ifetch_pcid: 0,
             pcid_gen: vec![1; 4096],
             sys: Some(Box::new(Sys::new())),
+            legacy: false,
+            lseg: [legacy::LSeg::default(); 6],
+            a20: true,
+            halted_legacy: false,
+            lpit: (None, false),
+            l_tr: 0,
+            l_last_fault: None,
+            pc_boot: crate::emulator::pc::BootDrive::Floppy,
+            tablet: (None, (0, 0), 0, 0),
         }
     }
 
@@ -870,7 +1406,8 @@ impl Cpu {
         const PG: u64 = 1 << 31;
         const PAE: u64 = 1 << 5;
         const LME: u64 = 1 << 8;
-        self.cr0 & PG != 0 && self.cr4 & PAE != 0 && self.efer & LME != 0
+        self.cr0 & PG != 0
+            && (self.cr4 & PAE != 0 && self.efer & LME != 0 || self.legacy && self.efer & LME == 0)
     }
 
     /// Translate a linear address to a physical one through the 4-level page
@@ -892,6 +1429,9 @@ impl Cpu {
     /// `write`/`user` shape the error code; when paging is off the address is
     /// physical (the identity-mapped boot core before it installs `CR3`).
     fn walk(&self, vaddr: u64) -> Result<(u64, bool, bool, u64, bool), ()> {
+        if self.legacy && self.efer & (1 << 8) == 0 {
+            return self.walk_legacy(vaddr);
+        }
         // The caller (`translate_acc`/`translate`) checks paging is on. The returned
         // tuple is `(physical address, writable, user-accessible, leaf-entry phys
         // addr)` — the effective R/W and U/S permissions are the AND of those bits
@@ -974,6 +1514,7 @@ impl Cpu {
         if want != pte {
             let a = leaf as usize;
             if a + 8 <= self.ram.len() {
+                self.note_write(a);
                 self.ram[a..a + 8].copy_from_slice(&want.to_le_bytes());
             }
         }
@@ -1026,6 +1567,7 @@ impl Cpu {
         // interpreter cost). It holds only successful (present) walks; a miss or a
         // not-present page falls through to the full walk below.
         if !self.paging() {
+            self.ensure_page(vaddr);
             return vaddr;
         }
         let pcid = self.active_pcid();
@@ -1056,9 +1598,11 @@ impl Cpu {
                 from_tlb = true;
                 (e.frame, e.writable, e.user_ok, e.no_exec, None)
             } else {
+                self.ensure_walk(vaddr);
                 match self.walk(vaddr) {
                     Ok((pa, w, u, lf, x)) => {
                         self.mmu_stats.tlb_fills += 1;
+                        self.jtlb_drop(set);
                         self.tlb[set] = TlbEntry {
                             tag: page,
                             frame: pa & !0xfff,
@@ -1092,7 +1636,9 @@ impl Cpu {
             // denial sourced from the TLB, re-walk to confirm before faulting (qemu's
             // hardware TLB is always coherent; ours must be made so on the fault edge).
             if from_tlb {
+                self.ensure_walk(vaddr);
                 if let Ok((pa, w, u, lf, x)) = self.walk(vaddr) {
+                    self.jtlb_drop(set);
                     self.tlb[set] = TlbEntry {
                         tag: page,
                         frame: pa & !0xfff,
@@ -1107,6 +1653,8 @@ impl Cpu {
                     if !denied(w, u, x) {
                         self.mmu_stats.tlb_revalidations += 1;
                         self.set_accessed_dirty(lf, write);
+                        #[cfg(test)]
+                        self.touch(pa);
                         return (pa & !0xfff) | (vaddr & 0xfff);
                     }
                 }
@@ -1126,7 +1674,16 @@ impl Cpu {
         if let Some(lf) = walk_leaf {
             self.set_accessed_dirty(lf, write);
         }
+        #[cfg(test)]
+        self.touch(frame);
         frame | (vaddr & 0xfff)
+    }
+
+    #[cfg(test)]
+    fn touch(&self, pa: u64) {
+        if let Some(t) = self.touched.borrow_mut().get_mut((pa >> 12) as usize) {
+            *t = 1;
+        }
     }
 
     /// Flush the whole software TLB (bump the global generation) — the architected
@@ -1202,6 +1759,8 @@ impl Cpu {
 
     /// A raw physical read (the page-table walk reads physical memory directly).
     fn rd_phys(&self, addr: u64, size: u8) -> u64 {
+        #[cfg(test)]
+        self.touch(addr);
         let a = addr as usize;
         let mut v = 0u64;
         for i in 0..size as usize {
@@ -1217,8 +1776,12 @@ impl Cpu {
     /// them as raw physical offsets would return zero and vector every fault to
     /// `RIP 0`. A non-faulting walk (the CPU's own table access never page-faults
     /// against the kernel's permanently-mapped descriptor tables).
-    fn rd_virt(&self, vaddr: u64, size: u8) -> u64 {
+    fn rd_virt(&mut self, vaddr: u64, size: u8) -> u64 {
+        if self.sys.is_some() {
+            self.ensure_walk(vaddr);
+        }
         let pa = self.sys.as_ref().map_or(vaddr, |_| self.translate(vaddr));
+        self.ensure_page(pa);
         self.rd_phys(pa, size)
     }
 
@@ -1228,6 +1791,7 @@ impl Cpu {
         let a = addr as usize;
         let n = image.len().min(self.ram.len().saturating_sub(a));
         self.ram[a..a + n].copy_from_slice(&image[..n]);
+        self.note_ram_changed();
         self.rip = addr;
         self.r[RSP] = self.ram.len() as u64; // a stack at the top of RAM
     }
@@ -1294,7 +1858,14 @@ impl Cpu {
     #[must_use]
     pub fn peek(&self, vaddr: u64, n: usize) -> Vec<u8> {
         (0..n as u64)
-            .map(|i| self.rd_virt(vaddr + i, 1) as u8)
+            .map(|i| {
+                self.rd_phys(
+                    self.sys
+                        .as_ref()
+                        .map_or(vaddr + i, |_| self.translate(vaddr + i)),
+                    1,
+                ) as u8
+            })
             .collect()
     }
 
@@ -1303,6 +1874,19 @@ impl Cpu {
     #[must_use]
     pub fn insns(&self) -> u64 {
         self.insns
+    }
+
+    /// The guest's own elapsed time in nanoseconds: its TSC at the rate the kernel
+    /// calibrates (`TSC_PER_STEP × TICK_DIV × 1.193182 MHz`). It runs ahead of the
+    /// host's clock while an idle `HLT` jumps to the next timer deadline, and behind
+    /// it while the host is slower than that rate; a host that paces the machine
+    /// against its own clock reads it here. Zero for a machine without the platform.
+    #[must_use]
+    pub fn guest_nanos(&self) -> u64 {
+        const TSC_HZ: u128 = (TSC_PER_STEP * TICK_DIV) as u128 * 1_193_182;
+        self.sys
+            .as_ref()
+            .map_or(0, |sys| (u128::from(sys.tsc) * 1_000_000_000 / TSC_HZ) as u64)
     }
 
     /// Advance the PIT (channel 0 + the channel-2 calibration gate) and the LAPIC
@@ -1322,13 +1906,13 @@ impl Cpu {
         }
         if sys.pit.enabled && sys.pit.reload != 0 {
             if sys.pit.counter == 0 {
-                sys.pit.counter = u32::from(sys.pit.reload);
+                sys.pit.counter = sys.pit.reload;
             }
             sys.pit.counter = sys.pit.counter.saturating_sub(1);
             if sys.pit.counter == 0 {
                 sys.raise_irq(0);
                 if sys.pit.ch0_periodic {
-                    sys.pit.counter = u32::from(sys.pit.reload);
+                    sys.pit.counter = sys.pit.reload;
                 } else {
                     sys.pit.enabled = false;
                 }
@@ -1359,7 +1943,7 @@ impl Cpu {
     fn rd(&mut self, addr: u64, size: u8) -> u64 {
         let user = self.cpl == 3;
         let pa = self.translate_acc(addr, false, user);
-        if (VIRTIO_BLK_BASE..VIRTIO_NET_END).contains(&pa) {
+        if (VIRTIO_BLK_BASE..DEVICES_END).contains(&pa) {
             return self.mmio_read(pa, size as usize);
         }
         if (LAPIC_BASE..LAPIC_END).contains(&pa) {
@@ -1374,6 +1958,24 @@ impl Cpu {
         // translation instead of `size`. Only a page crossing falls back to per-byte.
         let last = addr.wrapping_add(u64::from(size).saturating_sub(1));
         let same_page = (addr >> 12) == (last >> 12);
+        // Ordinary RAM, all of the access inside it: one load, not a byte loop.
+        // (The device windows were answered above, and lie above any RAM that
+        // reaches here only when RAM is smaller than their base.)
+        if same_page && pa < VIRTIO_BLK_BASE {
+            let at = pa as usize;
+            if let Some(bytes) = self.ram.get(at..at + size as usize) {
+                return match size {
+                    1 => u64::from(bytes[0]),
+                    2 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+                    4 => u64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
+                    8 => u64::from_le_bytes(bytes.try_into().unwrap()),
+                    _ => bytes
+                        .iter()
+                        .enumerate()
+                        .fold(0, |v, (i, b)| v | u64::from(*b) << (8 * i)),
+                };
+            }
+        }
         let mut v = 0u64;
         if same_page {
             for i in 0..u64::from(size) {
@@ -1400,7 +2002,7 @@ impl Cpu {
     fn wr(&mut self, addr: u64, size: u8, val: u64) {
         let user = self.cpl == 3;
         let pa = self.translate_acc(addr, true, user);
-        if (VIRTIO_BLK_BASE..VIRTIO_NET_END).contains(&pa) {
+        if (VIRTIO_BLK_BASE..DEVICES_END).contains(&pa) {
             self.mmio_write(pa, size as usize, val);
             return;
         }
@@ -1426,8 +2028,17 @@ impl Cpu {
             let _ = std::io::stderr().flush();
         }
         let last = addr.wrapping_add(u64::from(size).saturating_sub(1));
+        // Ordinary RAM, all of the access inside it: one store, not a byte loop.
+        if (addr >> 12) == (last >> 12) && pa < VIRTIO_BLK_BASE {
+            let at = pa as usize;
+            self.note_write(at);
+            if let Some(bytes) = self.ram.get_mut(at..at + size as usize) {
+                bytes.copy_from_slice(&val.to_le_bytes()[..size as usize]);
+                return;
+            }
+        }
         if (addr >> 12) == (last >> 12) {
-            // Same-page store: contiguous physical bytes, one translation (above).
+            self.note_write(pa as usize);
             for i in 0..u64::from(size) {
                 if let Some(b) = self.ram.get_mut((pa + i) as usize) {
                     *b = (val >> (8 * i)) as u8;
@@ -1436,6 +2047,7 @@ impl Cpu {
         } else {
             for i in 0..u64::from(size) {
                 let p = self.translate_acc(addr.wrapping_add(i), true, user) as usize;
+                self.note_write(p);
                 if let Some(b) = self.ram.get_mut(p) {
                     *b = (val >> (8 * i)) as u8;
                 }
@@ -1564,7 +2176,8 @@ impl Cpu {
 
     /// Run up to `max_steps` instructions; returns why it stopped.
     pub fn run(&mut self, max_steps: u64) -> Halt {
-        for i in 0..max_steps {
+        let mut i = 0u64;
+        while i < max_steps {
             #[cfg(feature = "cc44-trace")]
             if i & 0x3ff_ffff == 0 {
                 use std::io::Write as _;
@@ -1618,6 +2231,8 @@ impl Cpu {
                     sys.raise_irq(4);
                 }
             }
+            // Whether this step looked for an interrupt: after `STI` it does not.
+            let looked = !self.sti_shadow;
             if self.sti_shadow {
                 self.sti_shadow = false;
             } else {
@@ -1650,9 +2265,29 @@ impl Cpu {
                     self.r[RSP],
                 );
             }
-            match self.step() {
-                Ok(()) => self.insns = self.insns.wrapping_add(1),
+            let quiet = match self.step_fast() {
+                Ok(quiet) => {
+                    self.insns = self.insns.wrapping_add(1);
+                    quiet
+                }
                 Err(h) => return h,
+            };
+            if let Some(page) = self.pager.as_ref().and_then(|p| p.failed) {
+                return Halt::PageMissing(page);
+            }
+            // After a quiet instruction that followed an interrupt check, nothing
+            // the checks above look at has changed: the stretch of quiet
+            // instructions that follows runs without them.
+            let stretch = if quiet && looked {
+                match self.run_quiet(i + 1, max_steps) {
+                    Ok(n) => n,
+                    Err(h) => return h,
+                }
+            } else {
+                0
+            };
+            if let Some(page) = self.pager.as_ref().and_then(|p| p.failed) {
+                return Halt::PageMissing(page);
             }
             #[cfg(feature = "cc44-trace")]
             if self.rip < 0x1000 && prev_rip >= 0x1000 {
@@ -1685,8 +2320,102 @@ impl Cpu {
                 );
                 panic!("[cc44-trace] control transferred to low memory (rip<0x1000)");
             }
+            i += 1 + stretch;
+            // Only under `run_until_idle`: the guest has nothing to do until
+            // time passes or input arrives, so this run ends here.
+            if self.idle_hit {
+                break;
+            }
         }
         Halt::OutOfBudget
+    }
+
+    /// [`Cpu::run`], but it also stops after an idle `HLT`: one with
+    /// interrupts enabled and no console input waiting, where the guest has
+    /// nothing to do until a timer or input wakes it. Returns why it stopped
+    /// and whether that was an idle `HLT`.
+    ///
+    /// Stopping changes nothing in the machine: the `HLT` has run as it would
+    /// have, and the next run continues from it. A host uses this to run a
+    /// busy guest back to back and to rest while it waits. Run in chunks, a
+    /// machine with a network device pumps it at different instructions than
+    /// one run in a single call, as with any chunking of [`Cpu::run`].
+    pub fn run_until_idle(&mut self, max_steps: u64) -> (Halt, bool) {
+        self.stop_on_idle = true;
+        self.idle_hit = false;
+        let halt = self.run(max_steps);
+        self.stop_on_idle = false;
+        let idle = core::mem::take(&mut self.idle_hit);
+        (halt, idle && halt == Halt::OutOfBudget)
+    }
+
+    /// Console input the guest has not read yet.
+    fn input_waiting(&self) -> bool {
+        self.sys
+            .as_ref()
+            .is_some_and(|s| s.uart.in_cursor < s.uart.input.len())
+    }
+
+    /// Run quiet instructions from step `i` until one is not quiet or one of
+    /// the per-step checks of [`Cpu::run`] would have something to do; returns
+    /// how many it ran.
+    ///
+    /// [`Cpu::run`] does five things before every instruction: pumps the
+    /// network every 1024th step, advances the clocks, raises the serial port's
+    /// interrupts, and looks for an interrupt to deliver. A quiet instruction is
+    /// one the fast path ran that touched no device and raised nothing, so after
+    /// it the interrupt controllers, the serial port and `IF` are as they were.
+    /// Then only the clocks still have work, and only every sixteenth step. This
+    /// advances the clocks, and stops before any step where one of the other four
+    /// would act, leaving that step to `run`.
+    fn run_quiet(&mut self, mut i: u64, max_steps: u64) -> Result<u64, Halt> {
+        let from = i;
+        // Compiled code is looked for only where a piece of it can begin: where
+        // the stretch starts, where a block left off, after the instruction a
+        // block stopped before, and after a jump (`rip` moved back, or further
+        // than one instruction's length). Elsewhere the lookup costs more than
+        // it finds. Where it looks changes nothing the machine does.
+        let mut look = true;
+        let mut after_block = false;
+        while i < max_steps {
+            // A compiled block for the code here, when it fits in what may run
+            // before the next step with something to check.
+            if self.blocks.is_some() && look {
+                let n = self.run_block(self.quiet_room(i, max_steps));
+                if n > 0 {
+                    self.skip_quiet(n);
+                    i += n;
+                    after_block = true;
+                    continue;
+                }
+                // Nothing ran here (a block that stopped before its first
+                // instruction, or none yet): look again after this one.
+                after_block = true;
+                if self.jit_census.is_some() {
+                    self.census();
+                }
+            }
+            let before = self.rip;
+            let Some(sys) = self.sys.as_mut() else { break };
+            if sys.tdiv.wrapping_add(1) % TICK_DIV == 0
+                || (i & 0x3ff == 0 && sys.virtionet.is_some())
+                || (sys.uart.ier & 0x02 != 0 && !sys.uart.thre_pending)
+                || (sys.uart.ier & 0x01 != 0 && sys.uart.in_cursor < sys.uart.input.len())
+            {
+                break;
+            }
+            sys.tsc = sys.tsc.wrapping_add(TSC_PER_STEP);
+            sys.tdiv = sys.tdiv.wrapping_add(1);
+            let quiet = self.step_fast()?;
+            self.insns = self.insns.wrapping_add(1);
+            i += 1;
+            look = after_block || self.rip.wrapping_sub(before) > 15;
+            after_block = false;
+            if !quiet {
+                break;
+            }
+        }
+        Ok(i - from)
     }
 
     // ── ModRM / effective-address decode ──────────────────────────────────────
@@ -2027,13 +2756,15 @@ impl Cpu {
             }
             0x40 => {
                 if sys.pit.write_hi {
-                    sys.pit.reload = (sys.pit.reload & 0x00ff) | (u16::from(val) << 8);
+                    // A count of 0 is the 8254's largest, 65536.
+                    let r = (sys.pit.reload & 0x00ff) | (u32::from(val) << 8);
+                    sys.pit.reload = if r == 0 { 0x10000 } else { r };
                     sys.pit.enabled = true;
                     // The high byte completes the count — (re)arm the down-counter.
                     // For one-shot this is the new deadline the tick handler set.
-                    sys.pit.counter = u32::from(sys.pit.reload);
+                    sys.pit.counter = sys.pit.reload;
                 } else {
-                    sys.pit.reload = (sys.pit.reload & 0xff00) | u16::from(val);
+                    sys.pit.reload = (sys.pit.reload & 0xff00) | u32::from(val);
                 }
                 sys.pit.write_hi = !sys.pit.write_hi;
             }
@@ -2204,10 +2935,15 @@ impl Cpu {
     /// host bridge, so the kernel's type-1 sanity check finds a host bridge and uses
     /// mechanism #1; every other function reads all-ones (absent). The machine's
     /// real devices are virtio-mmio, not PCI.
-    fn pci_config_dword(pci_addr: u32) -> u32 {
+    fn pci_config_dword(&self, pci_addr: u32) -> u32 {
         let bus = (pci_addr >> 16) & 0xff;
         let dev = (pci_addr >> 11) & 0x1f;
         let func = (pci_addr >> 8) & 0x7;
+        if bus == 0 && dev == 1 && func == 0 {
+            if let Some(d) = self.sys().display.as_ref() {
+                return d.config(pci_addr & 0xfc);
+            }
+        }
         if bus != 0 || dev != 0 || func != 0 {
             return 0xffff_ffff; // no device
         }
@@ -2230,7 +2966,7 @@ impl Cpu {
             // Config-data read (mechanism #1): the latched address selects the
             // device/register; the port offset within 0xcfc..0xcff selects the byte
             // within the register dword.
-            let dword = Self::pci_config_dword(self.sys().pci_addr);
+            let dword = self.pci_config_dword(self.sys().pci_addr);
             let shift = 8 * u32::from(port - 0xcfc);
             return u64::from(dword >> shift) & Self::mask(size);
         }
@@ -2254,7 +2990,15 @@ impl Cpu {
             return;
         }
         if (0xcfc..=0xcff).contains(&port) {
-            return; // PCI config data — no host bridge / no devices
+            // PCI config data: only the display's registers take writes (a
+            // whole dword, as Linux writes them).
+            let a = self.sys().pci_addr;
+            if port == 0xcfc && size == 4 && (a >> 8) & 0xffff == 1 << 3 {
+                if let Some(d) = self.sys_mut().display.as_mut() {
+                    d.set_config(a & 0xfc, val as u32);
+                }
+            }
+            return;
         }
         for i in 0..u64::from(size) {
             self.port_out(port.wrapping_add(i as u16), (val >> (8 * i)) as u8);
@@ -2266,6 +3010,7 @@ impl Cpu {
     /// Read a local-APIC register at byte offset `off` (the MMIO window at
     /// [`LAPIC_BASE`]). Only the registers a UP boot reads are modelled.
     fn lapic_read(&mut self, off: u32) -> u32 {
+        self.noisy = true;
         let l = &self.sys().lapic;
         match off {
             0x020 => 0,               // APIC ID (CPU 0)
@@ -2293,6 +3038,7 @@ impl Cpu {
     /// IOREGSEL (`+0x00`) / IOWIN (`+0x10`) — the I/O APIC's indirect register
     /// window (see [`Ioapic`]).
     fn ioapic_read(&mut self, off: u32) -> u32 {
+        self.noisy = true;
         match off {
             0x00 => self.sys().ioapic.ioregsel,
             0x10 => self.sys().ioapic.read(),
@@ -2300,6 +3046,7 @@ impl Cpu {
         }
     }
     fn ioapic_write(&mut self, off: u32, val: u32) {
+        self.noisy = true;
         match off {
             0x00 => self.sys_mut().ioapic.ioregsel = val & 0xff,
             0x10 => self.sys_mut().ioapic.write(val),
@@ -2308,6 +3055,7 @@ impl Cpu {
     }
 
     fn lapic_write(&mut self, off: u32, val: u32) {
+        self.noisy = true;
         // EOI must reach the I/O APIC (Remote IRR), so it can't borrow only `lapic`.
         if off == 0x0b0 {
             self.sys_mut().lapic_eoi();
@@ -2350,6 +3098,7 @@ impl Cpu {
     /// guest-physical `pa` — the x86-64 transport's side of the *same* devbus the
     /// RISC-V and AArch64 cores drive (Law L4; only the MMIO window differs).
     fn mmio_read(&mut self, pa: u64, _width: usize) -> u64 {
+        self.noisy = true;
         if (VIRTIO_BLK_BASE..VIRTIO_BLK_END).contains(&pa) {
             return super::devbus::blk_mmio_read(self.sys().virtio.as_ref(), pa - VIRTIO_BLK_BASE);
         }
@@ -2362,6 +3111,20 @@ impl Cpu {
                 pa - VIRTIO_NET_BASE,
             );
         }
+        if (DISPLAY_BASE..DISPLAY_END).contains(&pa) {
+            return self
+                .sys()
+                .display
+                .as_ref()
+                .map_or(0, |d| d.read(pa - DISPLAY_BASE, _width));
+        }
+        for (i, base) in INPUT_BASE.iter().enumerate() {
+            if (*base..base + 0x200).contains(&pa) {
+                return self.sys().input[i]
+                    .as_ref()
+                    .map_or(0, |d| d.read(pa - base, _width));
+            }
+        }
         0
     }
 
@@ -2372,12 +3135,27 @@ impl Cpu {
     /// device-level witness drains the used ring directly (the same way the
     /// AArch64 witness reads the device's reply without taking the SPI).
     fn mmio_write(&mut self, pa: u64, _width: usize, value: u64) {
+        self.noisy = true;
         if (VIRTIO_BLK_BASE..VIRTIO_BLK_END).contains(&pa) {
             self.virtio_blk_write(pa - VIRTIO_BLK_BASE, value as u32);
         } else if (VIRTIO_9P_BASE..VIRTIO_9P_END).contains(&pa) {
             self.virtio_9p_write(pa - VIRTIO_9P_BASE, value as u32);
         } else if (VIRTIO_NET_BASE..VIRTIO_NET_END).contains(&pa) {
             self.virtio_net_write(pa - VIRTIO_NET_BASE, value as u32);
+        } else if (DISPLAY_BASE..DISPLAY_END).contains(&pa) {
+            if let Some(d) = self.sys_mut().display.as_mut() {
+                d.write(pa - DISPLAY_BASE, value);
+            }
+        } else if let Some(i) = INPUT_BASE
+            .iter()
+            .position(|b| (*b..b + 0x200).contains(&pa))
+        {
+            let notified = self.sys_mut().input[i]
+                .as_mut()
+                .is_some_and(|d| d.write(pa - INPUT_BASE[i], value as u32));
+            if notified {
+                self.deliver_input(i);
+            }
         }
     }
 
@@ -2404,9 +3182,18 @@ impl Cpu {
     /// A guest-RAM view for the shared devbus to walk virtqueues over (x86-64 RAM
     /// is based at [`RAM_BASE`] = 0).
     fn guest_ram(&mut self) -> super::devbus::GuestRam<'_> {
+        // A device's stores to pages compiled code came from move the code
+        // generation, as the guest's own do.
+        let watch =
+            (!self.code_bits.is_empty()).then_some((&mut self.code_bits[..], &mut self.code_gen));
         super::devbus::GuestRam {
             ram: &mut self.ram,
             base: RAM_BASE,
+            present: self
+                .pager
+                .as_deref_mut()
+                .map(|p| p as &mut dyn super::devbus::Present),
+            watch,
         }
     }
 
@@ -2644,14 +3431,92 @@ impl Cpu {
 
     /// Attach the **VirtIO network device** + the userspace TCP/IP NAT (`CC-16`
     /// parity): the guest drives a real NIC, its frames terminate in the shared
-    /// [`net`](super::net) NAT and stream out over `egress`.
+    /// [`net`](super::net) NAT and stream out over `egress`. A resumed machine
+    /// whose card the guest already drives keeps it, and takes `egress`.
     pub fn attach_net(&mut self, egress: Box<dyn super::net::Egress>) {
         if let Some(sys) = self.sys.as_mut() {
-            sys.virtionet = Some(super::VirtioNet::new(
-                egress,
-                Box::new(super::net::NoIngress),
-            ));
+            match sys.virtionet.as_mut() {
+                Some(dev) => dev.egress = egress,
+                None => {
+                    sys.virtionet = Some(super::VirtioNet::new(
+                        egress,
+                        Box::new(super::net::NoIngress),
+                    ));
+                }
+            }
         }
+    }
+
+    /// The mode the guest set on its display: (width, height, bits per pixel,
+    /// pixels a line, first line shown); `None` without a display, or while it
+    /// is off.
+    #[must_use]
+    pub fn display_mode(&self) -> Option<(u32, u32, u32, u32, u32)> {
+        if self.legacy {
+            return self.legacy_display_mode();
+        }
+        self.sys.as_ref()?.display.as_ref()?.mode()
+    }
+
+    /// An input event from the host: `device` 0 the keyboard, 1 the tablet;
+    /// `kind`, `code` and `value` as Linux's evdev has them (EV_KEY 1, EV_REL 2,
+    /// EV_ABS 3; a report ends with EV_SYN 0, SYN_REPORT 0, which the host sends).
+    /// It reaches the guest at once if the guest has a buffer posted, else when
+    /// it posts one. `false` when the machine has no such device.
+    pub fn input_event(&mut self, device: usize, kind: u16, code: u16, value: u32) -> bool {
+        if self.legacy {
+            return self.legacy_input(device, kind, code, value);
+        }
+        let Some(dev) = self
+            .sys_mut()
+            .input
+            .get_mut(device)
+            .and_then(Option::as_mut)
+        else {
+            return false;
+        };
+        let mut ev = [0u8; 8];
+        ev[0..2].copy_from_slice(&kind.to_le_bytes());
+        ev[2..4].copy_from_slice(&code.to_le_bytes());
+        ev[4..8].copy_from_slice(&value.to_le_bytes());
+        // A guest that does not read its events does not make them pile up.
+        if dev.pending.len() < 4096 {
+            dev.pending.push_back(ev);
+        }
+        self.deliver_input(device);
+        true
+    }
+
+    fn deliver_input(&mut self, device: usize) {
+        let Some(mut dev) = self.sys_mut().input[device].take() else {
+            return;
+        };
+        let sent = {
+            let mut mem = self.guest_ram();
+            dev.deliver(&mut mem)
+        };
+        self.sys_mut().input[device] = Some(dev);
+        if sent {
+            self.sys_mut().raise_irq(INPUT_IRQ[device]);
+        }
+    }
+
+    /// The display's framebuffer: the RAM the guest draws in (32-bit pixels,
+    /// B, G, R, unused, a line every `pixels a line` of [`Cpu::display_mode`]).
+    #[must_use]
+    pub fn framebuffer(&self) -> Option<&[u8]> {
+        if self.legacy {
+            return self.legacy_framebuffer();
+        }
+        let d = self.sys.as_ref()?.display.as_ref()?;
+        self.ram
+            .get(d.fb_base as usize..(d.fb_base + FB_SIZE) as usize)
+    }
+
+    /// Whether the machine has a network card (one its guest may already drive).
+    #[must_use]
+    pub fn has_net(&self) -> bool {
+        self.sys.as_ref().is_some_and(|s| s.virtionet.is_some())
     }
 
     /// Enable the **in-process loopback bridge** (ADR-020, `CC-33` parity) on the
@@ -2735,8 +3600,12 @@ impl Cpu {
     /// driver would build in RAM.
     #[doc(hidden)]
     pub fn vv_ram_write(&mut self, pa: u64, bytes: &[u8]) {
+        if let Some(pager) = self.pager.as_mut() {
+            pager.ensure_range(&mut self.ram, pa - RAM_BASE, bytes.len() as u64);
+        }
         let o = (pa - RAM_BASE) as usize;
         self.ram[o..o + bytes.len()].copy_from_slice(bytes);
+        self.note_ram_changed();
     }
 
     /// **V&V hook** (`CC-46`): read `len` bytes of guest RAM at guest-physical
@@ -2817,6 +3686,10 @@ impl Cpu {
             }
         }
         let op = self.fetch_u8();
+        // The XMM registers are a quarter of a kilobyte, and only the two-byte
+        // opcode map writes them: they are kept for a rollback only then, not
+        // copied on every instruction.
+        let snap_xmm = (op == 0x0f).then_some(self.xmm);
         let size: u8 = if rex & 8 != 0 {
             8
         } else if opsz {
@@ -3325,6 +4198,9 @@ impl Cpu {
                 // loop re-check `need_resched` and run a task woken by the timer
                 // IRQ. Resetting `rip` back onto HLT would make `IRET` re-enter the
                 // halt forever, stranding the woken task — the NO_HZ idle deadlock.
+                if self.stop_on_idle && !self.input_waiting() {
+                    self.idle_hit = true;
+                }
                 self.idle_until_interrupt();
             }
             0xfe => {
@@ -3672,32 +4548,8 @@ impl Cpu {
                 self.deliver_interrupt(vec, 0, false);
             }
             0x9b => {} // FWAIT/WAIT — no pending unmasked FP exception to service.
-            0xd8..=0xdf => {
-                // x87 FPU escape opcodes. The integer boot path only *initialises*
-                // the FPU (`fpu__init_cpu_generic`: `FNINIT`) and probes the control
-                // word; it never depends on an x87 *computation*. With `CR0.TS/EM`
-                // clear the FPU is "present and usable", so these execute as no-ops
-                // here — but their operands must still be consumed so decoding stays
-                // aligned. A register-form escape (`DB E3` = FNINIT, `DF E0` =
-                // FNSTSW AX, …) is `op,modrm`; a memory form carries a full ModRM.
-                let modrm = self.fetch_u8();
-                if modrm < 0xc0 {
-                    // Memory operand: re-decode it (consume SIB/disp). The byte was
-                    // already fetched, so step rip back over it first.
-                    self.rip = self.rip.wrapping_sub(1);
-                    let (_r, rm) = self.modrm(rex);
-                    // FNSTCW/FNSTSW store a benign control/status word so the
-                    // kernel's read-back probe sees a sane FPU (`0x037f` default CW,
-                    // `0` status); other memory forms are ignored.
-                    match (op, (modrm >> 3) & 7) {
-                        (0xd9, 7) => self.store_rm(rm, 2, 0x037f),        // FNSTCW
-                        (0xdd, 7) | (0xdf, 7) => self.store_rm(rm, 2, 0), // FNSTSW
-                        _ => {}
-                    }
-                }
-                // Register-form escapes (modrm >= 0xc0) are pure FPU-internal ops;
-                // the second byte is already consumed — nothing more to do.
-            }
+            // x87: the floating-point unit (x64_fpu.rs).
+            0xd8..=0xdf => self.x87(op, rex),
             _ => return Err(Halt::Undefined(start)),
         }
         // A page fault latched while executing this instruction: discard its
@@ -3707,6 +4559,9 @@ impl Cpu {
         // demand-paging of boot data through `early_top_pgt`).
         if let Some(pf) = self.fault.take() {
             self.restore_snapshot(snap);
+            if let Some(xmm) = snap_xmm {
+                self.xmm = xmm;
+            }
             self.rip = start;
             self.cr2 = pf.addr;
             self.raise_exception(VEC_PAGE_FAULT, pf.error, true);
@@ -3724,7 +4579,6 @@ impl Cpu {
             rflags: self.rflags,
             seg: self.seg,
             cpl: self.cpl,
-            xmm: self.xmm,
         }
     }
 
@@ -3735,7 +4589,6 @@ impl Cpu {
         self.rflags = s.rflags;
         self.seg = s.seg;
         self.cpl = s.cpl;
-        self.xmm = s.xmm;
     }
 }
 
@@ -3749,7 +4602,6 @@ struct RegSnapshot {
     rflags: u64,
     seg: [Seg; 6],
     cpl: u8,
-    xmm: [u128; 16],
 }
 
 // The guest-physical layout the 64-bit boot protocol uses (a low region below
@@ -3777,6 +4629,83 @@ impl Cpu {
     #[must_use]
     pub fn boot_linux(ram_bytes: usize, kernel: &[u8], cmdline: &str) -> Self {
         Self::boot_linux_inner(ram_bytes, kernel, cmdline, None)
+    }
+
+    /// Boot like [`Cpu::boot_linux_disk`] (or with no disk), and hand the kernel
+    /// an **initramfs**: `initrd` is placed at the top of low RAM, page-aligned,
+    /// and named in `boot_params` (`ramdisk_image` / `ramdisk_size`), as a boot
+    /// loader does. This is how a distribution's own kernel boots: Alpine's
+    /// `vmlinuz-virt` carries its disk and network drivers as modules in its
+    /// initramfs, and its `/init` finds the root and switches to it.
+    #[must_use]
+    pub fn boot_linux_initrd(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        rootfs: Option<Vec<u8>>,
+        cmdline: &str,
+    ) -> Self {
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, cmdline, false)
+    }
+
+    /// [`Cpu::boot_linux_initrd`], with a display: a bochs-display PCI device
+    /// (0:1.0) whose framebuffer is the top [`FB_SIZE`] of RAM below the device
+    /// window, kept out of the kernel's memory map. Linux's `bochs` driver
+    /// drives it; [`Cpu::display_mode`] and [`Cpu::framebuffer`] give a host
+    /// what to show.
+    #[must_use]
+    pub fn boot_linux_initrd_display(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        rootfs: Option<Vec<u8>>,
+        cmdline: &str,
+    ) -> Self {
+        // The keyboard and the tablet, told to the kernel as virtio-mmio devices.
+        let cmdline = alloc::format!(
+            "{cmdline} virtio_mmio.device=0x200@{:#x}:{} virtio_mmio.device=0x200@{:#x}:{}",
+            INPUT_BASE[0],
+            INPUT_IRQ[0],
+            INPUT_BASE[1],
+            INPUT_IRQ[1]
+        );
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, &cmdline, true)
+    }
+
+    fn boot_linux_initrd_with(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        rootfs: Option<Vec<u8>>,
+        cmdline: &str,
+        display: bool,
+    ) -> Self {
+        let mut cpu = Self::boot_linux_at(
+            ram_bytes,
+            kernel,
+            cmdline,
+            rootfs.map(super::VirtioBlk::new),
+            display,
+        );
+        // The top of the RAM below the device window (and below a display's
+        // framebuffer), less a page of slack.
+        let top = cpu
+            .sys()
+            .display
+            .as_ref()
+            .map_or(VIRTIO_BLK_BASE, |d| d.fb_base);
+        let low_end = (ram_bytes as u64).min(top) - 0x1000;
+        let at = (low_end - initrd.len() as u64) & !0xfff;
+        assert!(
+            at >= 0x0400_0000,
+            "an initramfs of {} bytes does not fit above the kernel in {ram_bytes} bytes of RAM",
+            initrd.len()
+        );
+        cpu.ram[at as usize..at as usize + initrd.len()].copy_from_slice(initrd);
+        let zp = ZERO_PAGE as usize;
+        cpu.ram[zp + 0x218..zp + 0x21c].copy_from_slice(&(at as u32).to_le_bytes());
+        cpu.ram[zp + 0x21c..zp + 0x220].copy_from_slice(&(initrd.len() as u32).to_le_bytes());
+        cpu
     }
 
     /// Boot like [`Cpu::boot_linux`], additionally attaching a **`virtio-blk`
@@ -3891,6 +4820,16 @@ impl Cpu {
         cmdline: &str,
         disk: Option<super::VirtioBlk>,
     ) -> Self {
+        Self::boot_linux_at(ram_bytes, kernel, cmdline, disk, false)
+    }
+
+    fn boot_linux_at(
+        ram_bytes: usize,
+        kernel: &[u8],
+        cmdline: &str,
+        disk: Option<super::VirtioBlk>,
+        display: bool,
+    ) -> Self {
         // Validate the guest sizing up front so callers of the public
         // `boot_linux*` APIs get a clear message rather than a slice OOB / e820
         // underflow deep inside. The boot needs the legacy 1 MiB region plus room
@@ -3904,6 +4843,11 @@ impl Cpu {
         );
 
         let mut cpu = Cpu::new(ram_bytes);
+        if display {
+            let fb_base = ((ram_bytes as u64).min(VIRTIO_BLK_BASE) - FB_SIZE) & !(FB_SIZE - 1);
+            cpu.sys_mut().display = Some(Display::new(fb_base));
+            cpu.sys_mut().input = [Some(Input::new(false)), Some(Input::new(true))];
+        }
         let entry = cpu.load_elf64(kernel);
 
         // The command line + the zero page (boot_params).
@@ -4043,6 +4987,12 @@ impl Cpu {
     /// the heap/ramdisk fields) and an **e820 memory map** so the kernel discovers
     /// RAM, the MMIO/APIC holes, and reserved low memory.
     fn build_boot_params(&mut self, _cmdline: &str, ram_bytes: u64, _has_disk: bool) {
+        // A display's framebuffer is RAM the kernel must not take for its own.
+        let ram_bytes = self
+            .sys()
+            .display
+            .as_ref()
+            .map_or(ram_bytes, |d| d.fb_base.min(ram_bytes));
         let zp = ZERO_PAGE as usize;
         let put32 = |ram: &mut [u8], off: usize, v: u32| {
             ram[zp + off..zp + off + 4].copy_from_slice(&v.to_le_bytes());
@@ -4233,7 +5183,7 @@ impl Cpu {
         // decrements once per `TICK_DIV` steps in `sys_tick`).
         let pit = (sys.pit.enabled && sys.pit.reload != 0).then(|| {
             u64::from(if sys.pit.counter == 0 {
-                u32::from(sys.pit.reload)
+                sys.pit.reload
             } else {
                 sys.pit.counter
             })
@@ -4271,7 +5221,7 @@ impl Cpu {
             if pt == ticks {
                 sys.raise_irq(0);
                 if sys.pit.ch0_periodic {
-                    sys.pit.counter = u32::from(sys.pit.reload);
+                    sys.pit.counter = sys.pit.reload;
                 } else {
                     sys.pit.counter = 0;
                     sys.pit.enabled = false;
@@ -4298,6 +5248,9 @@ impl Cpu {
     /// and the kernel has installed an IDT. Returns `true` if an interrupt was
     /// taken (the caller then re-enters the run loop at the handler).
     fn take_pending_interrupt(&mut self) -> bool {
+        if self.in_legacy() {
+            return self.take_pending_legacy();
+        }
         if self.rflags & RFLAGS_IF == 0 {
             return false;
         }
@@ -4387,7 +5340,7 @@ impl Cpu {
 
     /// The kernel stack for a ring transition: `RSP0` (IST 0) or the indexed IST
     /// entry from the TSS the kernel loaded with `LTR`.
-    fn tss_stack(&self, ist: u64) -> u64 {
+    fn tss_stack(&mut self, ist: u64) -> u64 {
         let base = self.sys().tr_base;
         if base == 0 {
             return 0;
@@ -5133,6 +6086,7 @@ impl Cpu {
                 let page = addr & !0xfff;
                 let set = (page >> 12) as usize & (TLB_SETS - 1);
                 self.tlb[set].valid = false;
+                self.jtlb_drop(set);
             }
             _ => {}
         }
@@ -5223,11 +6177,8 @@ impl Cpu {
                             // the XMM state is REQUIRED: the kernel FXSAVE/FXRSTORs it
                             // around a context switch, so without it a preempted SSE
                             // task's XMM registers are silently corrupted.
-                            self.wr(addr, 8, 0x0000_0000_0000_037f); // FCW (+FSW/FTW=0)
+                            self.fxsave_x87(addr);
                             self.wr(addr + 24, 8, 0xffff_0000_0000_1f80); // MXCSR|MASK
-                            for i in 4..20u64 {
-                                self.wr(addr + i * 8, 8, 0); // x87 ST/MM region
-                            }
                             for i in 0..16u64 {
                                 let x = self.xmm[i as usize];
                                 self.wr(addr + 160 + i * 16, 8, x as u64);
@@ -5235,7 +6186,8 @@ impl Cpu {
                             }
                         }
                         1 => {
-                            // FXRSTOR — reload the 16 XMM registers the kernel saved.
+                            // FXRSTOR — reload the x87 unit and the 16 XMM registers.
+                            self.fxrstor_x87(addr);
                             for i in 0..16u64 {
                                 let lo = self.rd(addr + 160 + i * 16, 8);
                                 let hi = self.rd(addr + 168 + i * 16, 8);
@@ -5592,6 +6544,179 @@ impl Cpu {
             0xd6 => {
                 let (reg, rm) = self.modrm(rex);
                 self.xmm_store_lo(rm, self.xmm[reg] as u64, 8);
+            }
+            // CMPPS/CMPPD/CMPSS/CMPSD imm8: each lane compared by the predicate
+            // (EQ, LT, LE, UNORD, NEQ, NLT, NLE, ORD) becomes all ones or zero.
+            // Scalar forms change the low lane only.
+            0xc2 => {
+                let (reg, rm) = self.modrm(rex);
+                let imm = self.fetch_u8();
+                let holds = |a: f64, b: f64| -> bool {
+                    let unordered = a.is_nan() || b.is_nan();
+                    match imm & 7 {
+                        0 => a == b,
+                        1 => a < b,
+                        2 => a <= b,
+                        3 => unordered,
+                        4 => a != b || unordered,
+                        5 => !(a < b),
+                        6 => !(a <= b),
+                        _ => !unordered,
+                    }
+                };
+                let d = self.xmm[reg];
+                if f2 {
+                    let b = f64::from_bits(self.xmm_load_rm_lo(rm, 8));
+                    let r = if holds(f64::from_bits(d as u64), b) {
+                        u64::MAX
+                    } else {
+                        0
+                    };
+                    self.xmm[reg] = (d & !u128::from(u64::MAX)) | u128::from(r);
+                } else if f3 {
+                    let b = f32::from_bits(self.xmm_load_rm_lo(rm, 4) as u32);
+                    let a = f32::from_bits(d as u32);
+                    let r = if holds(f64::from(a), f64::from(b)) {
+                        u32::MAX
+                    } else {
+                        0
+                    };
+                    self.xmm[reg] = (d & !0xffff_ffffu128) | u128::from(r);
+                } else if p66 {
+                    let s = self.xmm_load_rm(rm);
+                    let mut out = 0u128;
+                    for l in 0..2 {
+                        let a = f64::from_bits((d >> (l * 64)) as u64);
+                        let b = f64::from_bits((s >> (l * 64)) as u64);
+                        if holds(a, b) {
+                            out |= u128::from(u64::MAX) << (l * 64);
+                        }
+                    }
+                    self.xmm[reg] = out;
+                } else {
+                    let s = self.xmm_load_rm(rm);
+                    let mut out = 0u128;
+                    for l in 0..4 {
+                        let a = f32::from_bits((d >> (l * 32)) as u32);
+                        let b = f32::from_bits((s >> (l * 32)) as u32);
+                        if holds(f64::from(a), f64::from(b)) {
+                            out |= u128::from(u32::MAX) << (l * 32);
+                        }
+                    }
+                    self.xmm[reg] = out;
+                }
+            }
+            // CVTDQ2PD (F3) · CVTTPD2DQ (66, truncate) · CVTPD2DQ (F2, round): two
+            // int32 lanes and two doubles, either way; a double out of range (or
+            // NaN) gives the "integer indefinite", 0x8000_0000.
+            0xe6 => {
+                let (reg, rm) = self.modrm(rex);
+                if f3 {
+                    let src = self.xmm_load_rm_lo(rm, 8);
+                    let lo = f64::from(src as u32 as i32).to_bits();
+                    let hi = f64::from((src >> 32) as u32 as i32).to_bits();
+                    self.xmm[reg] = u128::from(lo) | (u128::from(hi) << 64);
+                } else if p66 || f2 {
+                    let src = self.xmm_load_rm(rm);
+                    let int = |d: f64| -> u32 {
+                        let r = if f2 { libm::rint(d) } else { libm::trunc(d) };
+                        if r >= -2_147_483_648.0 && r < 2_147_483_648.0 {
+                            r as i32 as u32
+                        } else {
+                            0x8000_0000
+                        }
+                    };
+                    let lo = int(f64::from_bits(src as u64));
+                    let hi = int(f64::from_bits((src >> 64) as u64));
+                    self.xmm[reg] = u128::from(lo) | (u128::from(hi) << 32);
+                } else {
+                    return Err(Halt::Undefined(start));
+                }
+            }
+            // RSQRTPS/SS · RCPPS/SS: approximations on hardware (12 bits); exact here,
+            // which is within what they promise.
+            0x52 | 0x53 => {
+                let (reg, rm) = self.modrm(rex);
+                let f = |x: f32| -> f32 {
+                    if op2 == 0x52 {
+                        1.0 / libm::sqrtf(x)
+                    } else {
+                        1.0 / x
+                    }
+                };
+                let d = self.xmm[reg];
+                if f3 {
+                    let b = f32::from_bits(self.xmm_load_rm_lo(rm, 4) as u32);
+                    self.xmm[reg] = (d & !0xffff_ffffu128) | u128::from(f(b).to_bits());
+                } else {
+                    let s = self.xmm_load_rm(rm);
+                    let mut out = 0u128;
+                    for l in 0..4 {
+                        let b = f32::from_bits((s >> (l * 32)) as u32);
+                        out |= u128::from(f(b).to_bits()) << (l * 32);
+                    }
+                    self.xmm[reg] = out;
+                }
+            }
+            // MOVNTPS/MOVNTPD (2B) · MOVNTDQ (66 E7): stores that skip the cache,
+            // which this core does not have.
+            0x2b | 0xe7 => {
+                let (reg, rm) = self.modrm(rex);
+                if matches!(rm, Rm::Reg(_)) {
+                    return Err(Halt::Undefined(start));
+                }
+                self.xmm_store_rm(rm, self.xmm[reg]);
+            }
+            // MOVNTI m32/m64, r: a plain store here.
+            0xc3 => {
+                let (reg, rm) = self.modrm(rex);
+                if matches!(rm, Rm::Reg(_)) {
+                    return Err(Halt::Undefined(start));
+                }
+                let size = if rex & 0x8 != 0 { 8 } else { 4 };
+                self.store_rm(rm, size, self.r[reg]);
+            }
+            // MASKMOVDQU (66): the bytes of reg whose mask byte has its top bit set,
+            // stored at [rdi].
+            0xf7 => {
+                let (reg, rm) = self.modrm(rex);
+                let mask = self.xmm_load_rm(rm).to_le_bytes();
+                let bytes = self.xmm[reg].to_le_bytes();
+                let at = self.r[RDI];
+                for i in 0..16 {
+                    if mask[i] & 0x80 != 0 {
+                        self.wr(at.wrapping_add(i as u64), 1, u64::from(bytes[i]));
+                    }
+                }
+            }
+            // PACKSSWB (63) · PACKSSDW (6B): signed saturation to half the width.
+            0x63 => {
+                let (reg, rm) = self.modrm(rex);
+                let a = to_words(self.xmm[reg]);
+                let b = to_words(self.xmm_load_rm(rm));
+                let sat = |w: u16| -> u8 { (w as i16).clamp(-128, 127) as i8 as u8 };
+                let mut o = [0u8; 16];
+                for i in 0..8 {
+                    o[i] = sat(a[i]);
+                    o[8 + i] = sat(b[i]);
+                }
+                self.xmm[reg] = u128::from_le_bytes(o);
+            }
+            0x6b => {
+                let (reg, rm) = self.modrm(rex);
+                let a = to_dwords(self.xmm[reg]);
+                let b = to_dwords(self.xmm_load_rm(rm));
+                let sat = |d: u32| -> u16 { (d as i32).clamp(-32768, 32767) as i16 as u16 };
+                let mut o = [0u16; 8];
+                for i in 0..4 {
+                    o[i] = sat(a[i]);
+                    o[4 + i] = sat(b[i]);
+                }
+                let mut v = 0u128;
+                for (i, w) in o.iter().enumerate() {
+                    v |= u128::from(*w) << (i * 16);
+                }
+                self.xmm[reg] = v;
             }
             // SHUFPS/SHUFPD imm8.
             0xc6 => {
@@ -6153,11 +7278,943 @@ enum StringOp {
     Cmps,
 }
 
+// ── The decode-once fast path ────────────────────────────────────────────────
+//
+// `step` decodes an instruction every time it runs: prefixes, opcode, ModRM,
+// SIB, displacement and immediate, a byte at a time. Most of what a guest runs
+// it has run before. The fast path decodes an instruction once into a `Fast`
+// record and keeps it; the next time the same bytes are at the same address it
+// goes straight to the work.
+//
+// A record is trusted only against the bytes it was made from: every use
+// compares the instruction's bytes in guest memory with the record's. Nothing
+// has to tell the cache that code changed — a guest that rewrites its code, a
+// page reused for other code, a device writing into RAM all simply stop
+// matching. The cache cannot run stale code.
+//
+// The fast path does the same thing `step` does, through the same helpers
+// (`alu`, `load_rm`, `store_rm`, `push`, `pop`, `cond`), and covers only the
+// commonest instructions. Anything else is recorded as "not here" and goes to
+// `step`. It is a cache and nothing more: a machine runs the same with it off.
+
+#[path = "x64_jit.rs"]
+mod jit;
+#[cfg(any(test, feature = "jit-wasmi"))]
+pub use jit::wasmi_host::WasmiBlocks;
+pub use jit::{BlockHost, BlockStats, BLOCK_STATE_BYTES, BLOCK_STATE_WORDS};
+
+/// Records in the cache; a power of two.
+const FAST_SLOTS: usize = 1 << 14;
+
+const K_SLOW: u8 = 0;
+const K_ALU_RM_R: u8 = 1;
+const K_ALU_R_RM: u8 = 2;
+const K_ALU_RM_IMM: u8 = 3;
+const K_ALU_ACC_IMM: u8 = 4;
+const K_TEST_RM_R: u8 = 5;
+const K_MOV_RM_R: u8 = 6;
+const K_MOV_R_RM: u8 = 7;
+const K_LEA: u8 = 8;
+const K_MOV_R_IMM: u8 = 9;
+const K_MOV_RM_IMM: u8 = 10;
+const K_MOVSXD: u8 = 11;
+const K_MOVZX: u8 = 12;
+const K_MOVSX: u8 = 13;
+const K_JCC: u8 = 14;
+const K_JMP: u8 = 15;
+const K_CALL: u8 = 16;
+const K_RET: u8 = 17;
+const K_PUSH: u8 = 18;
+const K_POP: u8 = 19;
+const K_NOP: u8 = 20;
+/// `INC` / `DEC` r/m (`FF /0`, `/1`); `sub` is 0 or 1.
+const K_INCDEC: u8 = 21;
+/// `CALL` / `JMP` / `PUSH` r/m64 (`FF /2`, `/4`, `/6`).
+const K_CALL_RM: u8 = 22;
+const K_JMP_RM: u8 = 23;
+const K_PUSH_RM: u8 = 24;
+/// `XCHG r/m, r` (`86`, `87`), and `XCHG rAX, r` (`91`..`97`) as `XCHG r, rAX`.
+const K_XCHG: u8 = 25;
+/// `TEST r/m, imm`, `NOT`, `NEG` (`F6`/`F7` `/0`..`/3`); `sub` is the `/` digit.
+const K_GROUP3: u8 = 26;
+/// The shifts and rotates (`C0`, `C1`, `D0`..`D3`); `sub` is the `/` digit and
+/// `imm` the count, or [`SHIFT_BY_CL`].
+const K_SHIFT: u8 = 27;
+/// A shift's count is `CL`'s.
+const SHIFT_BY_CL: u64 = 0x100;
+
+/// The operand is a register.
+const M_REG: u8 = 0;
+/// The operand is memory at `base + (index << scale) + disp`.
+const M_MEM: u8 = 1;
+/// The operand is memory at an address fixed when the instruction was decoded
+/// (RIP-relative), in `target`.
+const M_ABS: u8 = 2;
+/// No register in this position.
+const NONE: u8 = 0xff;
+
+/// Which of sixteen bytes belong to an instruction of each length.
+const KEEP: [[u64; 2]; 17] = {
+    let mut t = [[0u64; 2]; 17];
+    let mut n = 0;
+    while n <= 16 {
+        t[n][0] = if n >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * n)) - 1
+        };
+        t[n][1] = if n >= 16 {
+            u64::MAX
+        } else if n > 8 {
+            (1u64 << (8 * (n - 8))) - 1
+        } else {
+            0
+        };
+        n += 1;
+    }
+    t
+};
+
+/// One decoded instruction: one cache line, so a lookup touches one.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Fast {
+    /// The address it was decoded at; `u64::MAX` in an empty slot.
+    tag: u64,
+    /// Its bytes; [`KEEP`] says which of the sixteen are its own.
+    raw: [u64; 2],
+    /// A branch target, or a RIP-relative operand's address.
+    target: u64,
+    imm: u64,
+    disp: i32,
+    len: u8,
+    kind: u8,
+    /// Operand size in bytes.
+    size: u8,
+    /// The ALU operation, the condition code, or the source size of an extension.
+    sub: u8,
+    reg: u8,
+    mode: u8,
+    /// The register operand, or the base of a memory operand.
+    rm: u8,
+    index: u8,
+    scale: u8,
+    /// 0 none, 1 FS, 2 GS.
+    seg: u8,
+    rex: bool,
+    /// The one general register it may write, to put back if it faults.
+    dst: u8,
+}
+
+impl Fast {
+    const EMPTY: Fast = Fast {
+        tag: u64::MAX,
+        raw: [0; 2],
+        target: 0,
+        imm: 0,
+        disp: 0,
+        len: 0,
+        kind: K_SLOW,
+        size: 0,
+        sub: 0,
+        reg: 0,
+        mode: M_REG,
+        rm: 0,
+        index: NONE,
+        scale: 0,
+        seg: 0,
+        rex: false,
+        dst: 0,
+    };
+
+    /// Decode the instruction at `rip` from its first sixteen bytes. Follows
+    /// `Cpu::step` and `Cpu::modrm` exactly, for the instructions it knows;
+    /// anything else comes back as `K_SLOW`.
+    fn decode(rip: u64, b: &[u8; 16]) -> Fast {
+        let mut f = Fast::EMPTY;
+        f.tag = rip;
+        Self::fill(&mut f, rip, b);
+        if f.kind == K_SLOW {
+            // Bound to the opcode alone is not enough to refuse it again safely,
+            // so the whole window is kept: any change sends it back to decode.
+            f.len = 16;
+        }
+        let keep = KEEP[f.len as usize];
+        f.raw = [
+            u64::from_le_bytes(b[..8].try_into().unwrap()) & keep[0],
+            u64::from_le_bytes(b[8..].try_into().unwrap()) & keep[1],
+        ];
+        f
+    }
+
+    fn fill(f: &mut Fast, rip: u64, b: &[u8; 16]) {
+        let mut i = 0usize;
+        let mut rex = 0u8;
+        let mut opsz = false;
+        // The same prefix loop as `step`: REX ends it.
+        for _ in 0..15 {
+            if i >= 15 {
+                return;
+            }
+            match b[i] {
+                0x66 => opsz = true,
+                0xf3 | 0xf2 | 0x67 | 0xf0 | 0x2e | 0x36 | 0x3e | 0x26 => {}
+                0x64 => f.seg = 1,
+                0x65 => f.seg = 2,
+                0x40..=0x4f => {
+                    rex = b[i];
+                    f.rex = true;
+                }
+                _ => break,
+            }
+            i += 1;
+            if f.rex {
+                break;
+            }
+        }
+        let size: u8 = if rex & 8 != 0 {
+            8
+        } else if opsz {
+            2
+        } else {
+            4
+        };
+        let op = b[i];
+        i += 1;
+        let rex_b = (rex & 1) << 3;
+
+        // The pieces `fetch` gives, off the byte window; `None` past its end.
+        let take = |at: usize, n: usize| -> Option<u64> {
+            if at + n > 16 {
+                return None;
+            }
+            let mut v = 0u64;
+            for k in 0..n {
+                v |= u64::from(b[at + k]) << (8 * k);
+            }
+            Some(v)
+        };
+        let imm_z = |at: usize, size: u8| -> Option<(u64, usize)> {
+            if size == 2 {
+                Some((take(at, 2)?, 2))
+            } else {
+                let v = take(at, 4)?;
+                Some((if size == 8 { v as i32 as i64 as u64 } else { v }, 4))
+            }
+        };
+
+        // ModRM, as `Cpu::modrm` reads it. Returns the index past it, and
+        // whether the operand is RIP-relative (its address is fixed up below).
+        let modrm = |f: &mut Fast, at: usize| -> Option<(usize, bool)> {
+            let m = *b.get(at)?;
+            let mut at = at + 1;
+            let md = m >> 6;
+            f.reg = ((m >> 3) & 7) | ((rex >> 2) & 1) << 3;
+            let rm_field = m & 7;
+            if md == 3 {
+                f.mode = M_REG;
+                f.rm = rm_field | rex_b;
+                return Some((at, false));
+            }
+            f.mode = M_MEM;
+            f.index = NONE;
+            f.disp = 0;
+            if rm_field == 4 {
+                let sib = *b.get(at)?;
+                at += 1;
+                f.scale = sib >> 6;
+                let index = ((sib >> 3) & 7) | ((rex >> 1) & 1) << 3;
+                if index != 4 {
+                    f.index = index;
+                }
+                if sib & 7 == 5 && md == 0 {
+                    f.rm = NONE;
+                    f.disp = take(at, 4)? as i32;
+                    at += 4;
+                } else {
+                    f.rm = (sib & 7) | rex_b;
+                }
+            } else if rm_field == 5 && md == 0 {
+                f.mode = M_ABS;
+                f.disp = take(at, 4)? as i32;
+                return Some((at + 4, true));
+            } else {
+                f.rm = rm_field | rex_b;
+            }
+            match md {
+                1 => {
+                    f.disp = f.disp.wrapping_add(i32::from(take(at, 1)? as i8));
+                    at += 1;
+                }
+                2 => {
+                    f.disp = f.disp.wrapping_add(take(at, 4)? as i32);
+                    at += 4;
+                }
+                _ => {}
+            }
+            Some((at, false))
+        };
+        // The register a byte-sized register operand really lives in.
+        let backing = |f: &Fast, n: u8, size: u8| -> u8 {
+            if size == 1 && !f.rex && (4..8).contains(&n) {
+                n - 4
+            } else {
+                n
+            }
+        };
+
+        let mut riprel = false;
+        let kind;
+        let end;
+        match op {
+            0x00..=0x3f if op & 7 < 4 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.sub = op >> 3;
+                f.size = if op & 1 == 0 { 1 } else { size };
+                if op & 2 == 0 {
+                    kind = K_ALU_RM_R;
+                    f.dst = if f.mode == M_REG {
+                        backing(f, f.rm, f.size)
+                    } else {
+                        0
+                    };
+                } else {
+                    kind = K_ALU_R_RM;
+                    f.dst = backing(f, f.reg, f.size);
+                }
+            }
+            0x00..=0x3f if op & 7 < 6 => {
+                f.sub = op >> 3;
+                if op & 1 == 0 {
+                    f.size = 1;
+                    let Some(v) = take(i, 1) else { return };
+                    f.imm = v;
+                    end = i + 1;
+                } else {
+                    f.size = size;
+                    let Some((v, n)) = imm_z(i, size) else { return };
+                    f.imm = v;
+                    end = i + n;
+                }
+                kind = K_ALU_ACC_IMM;
+            }
+            0x50..=0x57 => {
+                f.reg = (op - 0x50) | rex_b;
+                kind = K_PUSH;
+                end = i;
+            }
+            0x58..=0x5f => {
+                f.reg = (op - 0x58) | rex_b;
+                f.dst = f.reg;
+                kind = K_POP;
+                end = i;
+            }
+            0x63 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = size;
+                f.dst = f.reg;
+                kind = K_MOVSXD;
+            }
+            0x70..=0x7f => {
+                let Some(v) = take(i, 1) else { return };
+                end = i + 1;
+                f.sub = op - 0x70;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i8 as i64 as u64);
+                kind = K_JCC;
+            }
+            0x80 | 0x81 | 0x83 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.sub = f.reg & 7;
+                f.size = if op == 0x80 { 1 } else { size };
+                match op {
+                    0x80 => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v;
+                        end = at + 1;
+                    }
+                    0x81 => {
+                        let Some((v, n)) = imm_z(at, size) else {
+                            return;
+                        };
+                        f.imm = v;
+                        end = at + n;
+                    }
+                    _ => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v as i8 as i64 as u64;
+                        end = at + 1;
+                    }
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_ALU_RM_IMM;
+            }
+            0x84 | 0x85 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x84 { 1 } else { size };
+                kind = K_TEST_RM_R;
+            }
+            0x88 | 0x89 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x88 { 1 } else { size };
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_MOV_RM_R;
+            }
+            0x8a | 0x8b => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x8a { 1 } else { size };
+                f.dst = backing(f, f.reg, f.size);
+                kind = K_MOV_R_RM;
+            }
+            0x8d => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = size;
+                f.dst = f.reg;
+                kind = K_LEA;
+            }
+            0x90 if rex_b == 0 => {
+                kind = K_NOP;
+                end = i;
+            }
+            0xb0..=0xb7 => {
+                f.reg = (op - 0xb0) | rex_b;
+                f.size = 1;
+                let Some(v) = take(i, 1) else { return };
+                f.imm = v;
+                end = i + 1;
+                f.dst = backing(f, f.reg, 1);
+                kind = K_MOV_R_IMM;
+            }
+            0xb8..=0xbf => {
+                f.reg = (op - 0xb8) | rex_b;
+                f.size = size;
+                let Some(v) = take(i, size as usize) else {
+                    return;
+                };
+                f.imm = v;
+                end = i + size as usize;
+                f.dst = f.reg;
+                kind = K_MOV_R_IMM;
+            }
+            0xc3 => {
+                kind = K_RET;
+                end = i;
+            }
+            0xc6 | 0xc7 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                if op == 0xc6 {
+                    f.size = 1;
+                    let Some(v) = take(at, 1) else { return };
+                    f.imm = v;
+                    end = at + 1;
+                } else {
+                    f.size = size;
+                    let Some((v, n)) = imm_z(at, size) else {
+                        return;
+                    };
+                    f.imm = v;
+                    end = at + n;
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_MOV_RM_IMM;
+            }
+            0xe8 | 0xe9 => {
+                let Some(v) = take(i, 4) else { return };
+                end = i + 4;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i32 as i64 as u64);
+                kind = if op == 0xe8 { K_CALL } else { K_JMP };
+            }
+            0xeb => {
+                let Some(v) = take(i, 1) else { return };
+                end = i + 1;
+                f.target = rip
+                    .wrapping_add(end as u64)
+                    .wrapping_add(v as i8 as i64 as u64);
+                kind = K_JMP;
+            }
+            0x86 | 0x87 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                f.size = if op == 0x86 { 1 } else { size };
+                f.dst = backing(f, f.reg, f.size);
+                kind = K_XCHG;
+            }
+            // 0x90 without REX.B is NOP, above.
+            0x90..=0x97 => {
+                f.mode = M_REG;
+                f.rm = (op - 0x90) | rex_b;
+                f.reg = RAX as u8;
+                f.size = size;
+                f.dst = RAX as u8;
+                end = i;
+                kind = K_XCHG;
+            }
+            0xf6 | 0xf7 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.size = if op == 0xf6 { 1 } else { size };
+                f.sub = f.reg & 7;
+                match f.sub {
+                    0 | 1 => {
+                        let (v, n) = if f.size == 1 {
+                            let Some(v) = take(at, 1) else { return };
+                            (v, 1)
+                        } else {
+                            let Some(vn) = imm_z(at, f.size) else { return };
+                            vn
+                        };
+                        f.imm = v;
+                        end = at + n;
+                    }
+                    2 | 3 => end = at,
+                    // MUL, IMUL, DIV, IDIV: `step`.
+                    _ => return,
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_GROUP3;
+            }
+            0xc0 | 0xc1 | 0xd0..=0xd3 => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.size = if op & 1 == 0 { 1 } else { size };
+                f.sub = f.reg & 7;
+                match op {
+                    0xc0 | 0xc1 => {
+                        let Some(v) = take(at, 1) else { return };
+                        f.imm = v;
+                        end = at + 1;
+                    }
+                    0xd0 | 0xd1 => {
+                        f.imm = 1;
+                        end = at;
+                    }
+                    _ => {
+                        f.imm = SHIFT_BY_CL;
+                        end = at;
+                    }
+                }
+                f.dst = if f.mode == M_REG {
+                    backing(f, f.rm, f.size)
+                } else {
+                    0
+                };
+                kind = K_SHIFT;
+            }
+            0xff => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                end = at;
+                // As `step`: CALL, JMP and PUSH take 64 bits whatever the prefixes.
+                match f.reg & 7 {
+                    0 | 1 => {
+                        f.sub = f.reg & 7;
+                        f.size = size;
+                        f.dst = if f.mode == M_REG {
+                            backing(f, f.rm, size)
+                        } else {
+                            0
+                        };
+                        kind = K_INCDEC;
+                    }
+                    2 => {
+                        f.size = 8;
+                        f.dst = RSP as u8;
+                        kind = K_CALL_RM;
+                    }
+                    4 => {
+                        f.size = 8;
+                        kind = K_JMP_RM;
+                    }
+                    6 => {
+                        f.size = 8;
+                        f.dst = RSP as u8;
+                        kind = K_PUSH_RM;
+                    }
+                    _ => return,
+                }
+            }
+            0x0f => {
+                let Some(&op2) = b.get(i) else { return };
+                i += 1;
+                match op2 {
+                    0x80..=0x8f => {
+                        let Some(v) = take(i, 4) else { return };
+                        end = i + 4;
+                        f.sub = op2 - 0x80;
+                        f.target = rip
+                            .wrapping_add(end as u64)
+                            .wrapping_add(v as i32 as i64 as u64);
+                        kind = K_JCC;
+                    }
+                    0xb6 | 0xb7 | 0xbe | 0xbf => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        f.size = size;
+                        f.sub = if op2 & 1 == 0 { 1 } else { 2 };
+                        f.dst = f.reg;
+                        kind = if op2 < 0xbe { K_MOVZX } else { K_MOVSX };
+                    }
+                    // Multi-byte NOP and the hint NOPs (ENDBR64 is F3 0F 1E FA):
+                    // `step` reads the ModRM and does nothing else.
+                    0x18..=0x1f if f.seg == 0 => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        kind = K_NOP;
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        if end > 15 {
+            return;
+        }
+        if riprel {
+            f.target = rip
+                .wrapping_add(end as u64)
+                .wrapping_add(f.disp as i64 as u64);
+        }
+        f.len = end as u8;
+        f.kind = kind;
+    }
+}
+
+impl Cpu {
+    /// Turn the decode-once fast path on or off. It is a cache: a machine runs
+    /// the same either way, which is what the tests of it check.
+    pub fn set_fast_path(&mut self, on: bool) {
+        self.fast = on;
+    }
+
+    /// One instruction, by the fast path when its record is in the cache and
+    /// still matches the bytes in memory; by [`Cpu::step`] otherwise.
+    ///
+    /// `Ok(true)` says the instruction was a quiet one: it took the fast path,
+    /// touched no device and raised nothing. [`Cpu::run`] uses that to know
+    /// nothing an interrupt check looks at can have changed.
+    fn step_fast(&mut self) -> Result<bool, Halt> {
+        if self.in_legacy() {
+            return self.step_legacy();
+        }
+        if !self.fast {
+            return self.step().map(|()| false);
+        }
+        self.noisy = false;
+        let start = self.rip;
+        let user = self.cpl == 3;
+        let page = start & !0xfff;
+        let paging = self.paging();
+        // The translation `step` makes for its first byte. A TLB hit that
+        // permits the fetch changes nothing, so it is answered here; anything
+        // else — a miss to fill, a fault to latch — goes through the one
+        // translator, and the TLB is left as `step` would leave it.
+        let mut p = usize::MAX;
+        if paging && self.fault.is_none() {
+            let pcid = self.active_pcid();
+            let t = &self.tlb[(page >> 12) as usize & (TLB_SETS - 1)];
+            if t.valid
+                && t.tag == page
+                && t.gen == self.tlb_gen
+                && t.pcid as usize == pcid
+                && t.pgen == self.pcid_gen[pcid]
+                && !(user && !t.user_ok)
+                && !(t.no_exec && self.efer & EFER_NXE != 0)
+            {
+                p = (t.frame | (start & 0xfff)) as usize;
+            }
+        }
+        if p == usize::MAX {
+            p = self.translate_fetch(start, user) as usize;
+        }
+        if self.fault.is_some() || start & 0xfff > 0xff0 || p + 16 > self.ram.len() {
+            // A fault, an instruction that may cross its page, or code outside
+            // RAM: `step` does those.
+            return self.step().map(|()| false);
+        }
+        // The code-page cache, refreshed as `fetch_u8` refreshes it.
+        if paging {
+            let pcid = self.active_pcid();
+            if !(self.ifetch_gen == self.tlb_gen
+                && self.ifetch_tag == page
+                && self.ifetch_pcid as usize == pcid
+                && self.ifetch_pgen == self.pcid_gen[pcid])
+            {
+                self.ifetch_tag = page;
+                self.ifetch_frame = p as u64 & !0xfff;
+                self.ifetch_gen = self.tlb_gen;
+                self.ifetch_pcid = pcid as u16;
+                self.ifetch_pgen = self.pcid_gen[pcid];
+            }
+        }
+        let bytes: &[u8; 16] = self.ram[p..p + 16].try_into().unwrap();
+        let w0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if self.fast_cache.is_empty() {
+            self.fast_cache = vec![Fast::EMPTY; FAST_SLOTS];
+        }
+        let slot = ((start ^ (start >> 14)) as usize) & (FAST_SLOTS - 1);
+        let mut e = self.fast_cache[slot];
+        let keep = KEEP[e.len as usize];
+        if !(e.tag == start && w0 & keep[0] == e.raw[0] && w1 & keep[1] == e.raw[1]) {
+            e = Fast::decode(start, bytes);
+            self.fast_cache[slot] = e;
+        }
+        if e.kind == K_SLOW {
+            return self.step().map(|()| false);
+        }
+
+        // What `step` leaves set, and what its helpers read.
+        self.cur_seg = match e.seg {
+            1 => Some(SegId::Fs),
+            2 => Some(SegId::Gs),
+            _ => None,
+        };
+        self.rex_present = e.rex;
+        // All of this instruction that a fault would have to put back.
+        let old_flags = self.rflags;
+        let old_rsp = self.r[RSP];
+        let old_dst = self.r[e.dst as usize];
+        let next = start.wrapping_add(u64::from(e.len));
+        self.rip = next;
+
+        let size = e.size;
+        let reg = e.reg as usize;
+        let rm = match e.mode {
+            M_REG => Rm::Reg(e.rm as usize),
+            M_MEM => {
+                let base = if e.rm == NONE {
+                    0
+                } else {
+                    self.r[e.rm as usize]
+                };
+                let index = if e.index == NONE {
+                    0
+                } else {
+                    self.r[e.index as usize] << e.scale
+                };
+                Rm::Mem(
+                    base.wrapping_add(index)
+                        .wrapping_add(e.disp as i64 as u64)
+                        .wrapping_add(self.seg_base()),
+                )
+            }
+            _ => Rm::Mem(e.target.wrapping_add(self.seg_base())),
+        };
+        let reg_value = |cpu: &Cpu| {
+            if size == 1 {
+                cpu.reg8(reg)
+            } else {
+                cpu.r[reg] & Self::mask(size)
+            }
+        };
+        match e.kind {
+            K_ALU_RM_R => {
+                let (a, b) = (self.load_rm(rm, size), reg_value(self));
+                let res = self.alu(e.sub, a, b, size);
+                if e.sub != 7 {
+                    self.store_rm(rm, size, res);
+                }
+            }
+            K_ALU_R_RM => {
+                let (a, b) = (reg_value(self), self.load_rm(rm, size));
+                let res = self.alu(e.sub, a, b, size);
+                if e.sub != 7 {
+                    self.store_rm(Rm::Reg(reg), size, res);
+                }
+            }
+            K_ALU_RM_IMM => {
+                let a = self.load_rm(rm, size);
+                let res = self.alu(e.sub, a, e.imm, size);
+                if e.sub != 7 {
+                    self.store_rm(rm, size, res);
+                }
+            }
+            K_ALU_ACC_IMM => {
+                let a = self.r[RAX] & Self::mask(size);
+                let res = self.alu(e.sub, a, e.imm, size);
+                if e.sub != 7 {
+                    self.store_rm(Rm::Reg(RAX), size, res);
+                }
+            }
+            K_TEST_RM_R => {
+                let (a, b) = (self.load_rm(rm, size), reg_value(self));
+                self.flags_logic(a & b, size);
+            }
+            K_MOV_RM_R => {
+                let v = reg_value(self);
+                self.store_rm(rm, size, v);
+            }
+            K_MOV_R_RM => {
+                let v = self.load_rm(rm, size);
+                self.store_rm(Rm::Reg(reg), size, v);
+            }
+            K_LEA => {
+                if let Rm::Mem(a) = rm {
+                    self.store_rm(Rm::Reg(reg), size, a & Self::mask(size));
+                }
+            }
+            K_MOV_R_IMM => self.store_rm(Rm::Reg(reg), size, e.imm),
+            K_MOV_RM_IMM => self.store_rm(rm, size, e.imm),
+            K_MOVSXD => {
+                let v = self.load_rm(rm, 4) as u32 as i32 as i64 as u64;
+                self.store_rm(Rm::Reg(reg), size, v & Self::mask(size));
+            }
+            K_MOVZX => {
+                let v = self.load_rm(rm, e.sub);
+                self.store_rm(Rm::Reg(reg), size, v);
+            }
+            K_MOVSX => {
+                let v = self.load_rm(rm, e.sub);
+                let v = if e.sub == 1 {
+                    v as i8 as i64 as u64
+                } else {
+                    v as i16 as i64 as u64
+                };
+                self.store_rm(Rm::Reg(reg), size, v & Self::mask(size));
+            }
+            K_JCC => {
+                if self.cond(e.sub) {
+                    self.rip = e.target;
+                }
+            }
+            K_JMP => self.rip = e.target,
+            K_CALL => {
+                self.push(next);
+                self.rip = e.target;
+            }
+            K_RET => {
+                let v = self.pop();
+                self.rip = v;
+            }
+            K_PUSH => {
+                let v = self.r[reg];
+                self.push(v);
+            }
+            K_POP => {
+                let v = self.pop();
+                self.r[reg] = v;
+            }
+            K_INCDEC => {
+                let a = self.load_rm(rm, size);
+                let sub = e.sub == 1;
+                let r = if sub {
+                    a.wrapping_sub(1)
+                } else {
+                    a.wrapping_add(1)
+                };
+                let cf = self.rflags & flag::CF;
+                self.flags_arith(a, 1, r, size, sub);
+                self.rflags = (self.rflags & !flag::CF) | cf;
+                self.store_rm(rm, size, r);
+            }
+            K_CALL_RM => {
+                let t = self.load_rm(rm, 8);
+                self.push(next);
+                self.rip = t;
+            }
+            K_JMP_RM => self.rip = self.load_rm(rm, 8),
+            K_PUSH_RM => {
+                let v = self.load_rm(rm, 8);
+                self.push(v);
+            }
+            K_XCHG => {
+                let a = self.load_rm(rm, size);
+                let b = reg_value(self);
+                self.store_rm(rm, size, b);
+                self.store_rm(Rm::Reg(reg), size, a);
+            }
+            K_GROUP3 => {
+                let m = Self::mask(size);
+                match e.sub {
+                    0 | 1 => {
+                        let a = self.load_rm(rm, size);
+                        self.flags_logic(a & e.imm, size);
+                    }
+                    2 => {
+                        let a = self.load_rm(rm, size);
+                        self.store_rm(rm, size, !a & m);
+                    }
+                    _ => {
+                        let a = self.load_rm(rm, size) & m;
+                        let r = a.wrapping_neg() & m;
+                        self.flags_arith(0, a, r, size, true);
+                        self.set(flag::CF, a != 0);
+                        self.store_rm(rm, size, r);
+                    }
+                }
+            }
+            K_SHIFT => {
+                let cnt = if e.imm == SHIFT_BY_CL {
+                    (self.r[RCX] & 0xff) as u8
+                } else {
+                    e.imm as u8
+                };
+                self.shift_rotate(e.sub, rm, size, cnt);
+            }
+            _ => {}
+        }
+        // A page fault inside it: put back what it changed and vector the
+        // fault, as `step` does from its snapshot.
+        if let Some(pf) = self.fault.take() {
+            self.rflags = old_flags;
+            self.r[RSP] = old_rsp;
+            self.r[e.dst as usize] = old_dst;
+            self.rip = start;
+            self.cr2 = pf.addr;
+            self.raise_exception(VEC_PAGE_FAULT, pf.error, true);
+            return Ok(false);
+        }
+        Ok(!self.noisy)
+    }
+}
+
 /// The first bytes of an x86-64 snapshot, and the version of its layout.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"HX64";
-const SNAPSHOT_VERSION: u32 = 1;
+/// 2: the x87 unit's state follows the XMM registers. 6: the PIT's reload is
+/// 32 bits (0 written is 65536), and a legacy PC's section may follow RAM.
+const SNAPSHOT_VERSION: u32 = 6;
 /// The first bytes of a manifest: a snapshot whose RAM and disk are names.
 const MANIFEST_MAGIC: &[u8; 4] = b"HX6M";
+/// The manifest's own version: 3 names the disk per 4 KiB block and writes
+/// each index as its gap from the one before; 4 carries the network card; 5 the display; 6 its input;
+/// 7 the PIT's 32-bit reload, and a legacy PC's section after RAM.
+const MANIFEST_VERSION: u32 = 7;
 /// RAM is written a page at a time, and a page of zeros is not written.
 const SNAPSHOT_PAGE: usize = 4096;
 /// The `PCID` generation table has one entry per 12-bit PCID.
@@ -6195,6 +8252,10 @@ impl Cpu {
     /// The same machine state always gives the same bytes.
     #[must_use]
     pub fn snapshot(&self) -> Vec<u8> {
+        assert!(
+            self.pager.is_none(),
+            "a machine resumed by name is snapshotted after Cpu::materialize"
+        );
         let sys = self.sys();
         let mut out = Vec::new();
         let o = &mut out;
@@ -6217,6 +8278,29 @@ impl Cpu {
                 dev.snapshot_into(o);
             }
         }
+        match &sys.virtionet {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.registers_into(o);
+            }
+        }
+        match &sys.display {
+            None => put8(o, 0),
+            Some(d) => {
+                put8(o, 1);
+                d.snapshot_into(o);
+            }
+        }
+        for dev in &sys.input {
+            match dev {
+                None => put8(o, 0),
+                Some(d) => {
+                    put8(o, 1);
+                    d.snapshot_into(o);
+                }
+            }
+        }
 
         put64(o, self.ram.len() as u64);
         let live = self
@@ -6231,6 +8315,7 @@ impl Cpu {
                 o.extend_from_slice(page);
             }
         }
+        self.legacy_into(o);
         out
     }
 
@@ -6265,6 +8350,23 @@ impl Cpu {
         } else {
             None
         };
+        sys.virtionet = if flag(r.u8()?)? {
+            Some(super::VirtioNet::restore(&mut r)?)
+        } else {
+            None
+        };
+        sys.display = if flag(r.u8()?)? {
+            Some(Display::restore(&mut r)?)
+        } else {
+            None
+        };
+        for dev in &mut sys.input {
+            *dev = if flag(r.u8()?)? {
+                Some(Input::restore(&mut r)?)
+            } else {
+                None
+            };
+        }
         cpu.sys = Some(Box::new(sys));
 
         let len = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
@@ -6294,6 +8396,9 @@ impl Cpu {
             }
             ram[at..at + n].copy_from_slice(page);
         }
+        let mut sys = cpu.sys.take().expect("the devices were read");
+        cpu.legacy_from(&mut sys, &mut r, None)?;
+        cpu.sys = Some(sys);
         if !r.rest().is_empty() {
             return Err(Malformed);
         }
@@ -6327,6 +8432,7 @@ impl Cpu {
         for v in self.xmm {
             o.extend_from_slice(&v.to_le_bytes());
         }
+        self.fpu.snapshot_into(o);
         for s in &self.seg {
             put16(o, s.selector);
             put64(o, s.base);
@@ -6413,7 +8519,7 @@ impl Cpu {
             put8(o, v);
         }
 
-        put16(o, sys.pit.reload);
+        put32(o, sys.pit.reload);
         put32(o, sys.pit.counter);
         put8(o, u8::from(sys.pit.write_hi));
         put8(o, u8::from(sys.pit.enabled));
@@ -6485,6 +8591,7 @@ impl Cpu {
         for v in &mut cpu.xmm {
             *v = u128::from_le_bytes(r.bytes(16)?.try_into().map_err(|_| Truncated)?);
         }
+        cpu.fpu = fpu::Fpu::restore(r)?;
         for s in &mut cpu.seg {
             s.selector = r.u16()?;
             s.base = r.u64()?;
@@ -6587,7 +8694,7 @@ impl Cpu {
         sys.pic.init_master = r.u8()?;
         sys.pic.init_slave = r.u8()?;
 
-        sys.pit.reload = r.u16()?;
+        sys.pit.reload = r.u32()?;
         sys.pit.counter = r.u32()?;
         sys.pit.write_hi = flag(r.u8()?)?;
         sys.pit.enabled = flag(r.u8()?)?;
@@ -6642,11 +8749,15 @@ impl Cpu {
         store: &dyn hologram_space::KappaStore,
     ) -> Result<Vec<u8>, hologram_space::StoreError> {
         use hologram_space::StoreError;
+        assert!(
+            self.pager.is_none(),
+            "a machine resumed by name is suspended after Cpu::materialize"
+        );
         let sys = self.sys();
         let mut out = Vec::new();
         let o = &mut out;
         o.extend_from_slice(MANIFEST_MAGIC);
-        put32(o, SNAPSHOT_VERSION);
+        put32(o, MANIFEST_VERSION);
         self.state_into(o);
         match &sys.virtio {
             None => put8(o, 0),
@@ -6662,6 +8773,29 @@ impl Cpu {
                 dev.snapshot_into(o);
             }
         }
+        match &sys.virtionet {
+            None => put8(o, 0),
+            Some(dev) => {
+                put8(o, 1);
+                dev.registers_into(o);
+            }
+        }
+        match &sys.display {
+            None => put8(o, 0),
+            Some(d) => {
+                put8(o, 1);
+                d.snapshot_into(o);
+            }
+        }
+        for dev in &sys.input {
+            match dev {
+                None => put8(o, 0),
+                Some(d) => {
+                    put8(o, 1);
+                    d.snapshot_into(o);
+                }
+            }
+        }
         put64(o, self.ram.len() as u64);
         let live = self
             .ram
@@ -6669,15 +8803,18 @@ impl Cpu {
             .filter(|p| p.iter().any(|b| *b != 0))
             .count();
         put64(o, live as u64);
+        let mut next = 0u64;
         for (i, page) in self.ram.chunks(SNAPSHOT_PAGE).enumerate() {
             if page.iter().any(|b| *b != 0) {
                 let k = store.put("blake3", page)?;
                 let digest = hologram_space::piece::blake3_digest(&k)
                     .map_err(|_| StoreError::UnknownAxis)?;
-                put64(o, i as u64);
+                super::put_leb(o, i as u64 - next);
                 o.extend_from_slice(&digest);
+                next = i as u64 + 1;
             }
         }
+        self.legacy_names_into(store, o)?;
         Ok(out)
     }
 
@@ -6696,10 +8833,21 @@ impl Cpu {
         manifest: &[u8],
         store: Box<dyn hologram_space::KappaStore>,
     ) -> Result<Self, super::ResumeError> {
+        Ok(Self::resume_named(manifest, store, true)?.0)
+    }
+
+    /// The manifest read back: the machine, and the names of the RAM pages it
+    /// did not read (all of them when `eager` is false, none when true).
+    fn resume_named(
+        manifest: &[u8],
+        store: Box<dyn hologram_space::KappaStore>,
+        eager: bool,
+    ) -> Result<(Self, BTreeMap<u64, [u8; 32]>), super::ResumeError> {
         use super::ResumeError;
+        let mut names = BTreeMap::new();
         use super::SnapshotError::{Malformed, Truncated};
         let mut r = super::SnapshotReader::new(manifest);
-        if r.bytes(4)? != MANIFEST_MAGIC || r.u32()? != SNAPSHOT_VERSION {
+        if r.bytes(4)? != MANIFEST_MAGIC || r.u32()? != MANIFEST_VERSION {
             return Err(Malformed.into());
         }
         let flag = |v: u8| match v {
@@ -6722,6 +8870,23 @@ impl Cpu {
         } else {
             None
         };
+        sys.virtionet = if flag(r.u8()?)? {
+            Some(super::VirtioNet::restore(&mut r)?)
+        } else {
+            None
+        };
+        sys.display = if flag(r.u8()?)? {
+            Some(Display::restore(&mut r)?)
+        } else {
+            None
+        };
+        for dev in &mut sys.input {
+            *dev = if flag(r.u8()?)? {
+                Some(Input::restore(&mut r)?)
+            } else {
+                None
+            };
+        }
         let pages: &dyn hologram_space::KappaStore = match (&sys.virtio, &spare) {
             (Some(dev), _) => dev.disk.store.as_ref(),
             (None, Some(store)) => store.as_ref(),
@@ -6731,7 +8896,7 @@ impl Cpu {
         let len = usize::try_from(r.u64()?).map_err(|_| Malformed)?;
         let live = r.u64()?;
         let pages_total = len.div_ceil(SNAPSHOT_PAGE) as u64;
-        if live > pages_total || live > (r.rest().len() / 40) as u64 {
+        if live > pages_total || live > (r.rest().len() / 33) as u64 {
             return Err(Truncated.into());
         }
         let mut ram = Vec::new();
@@ -6739,12 +8904,16 @@ impl Cpu {
         ram.resize(len, 0u8);
         let mut next = 0u64;
         for _ in 0..live {
-            let i = r.u64()?;
-            if i < next || i >= pages_total {
+            let i = next.checked_add(r.leb()?).ok_or(Malformed)?;
+            if i >= pages_total {
                 return Err(Malformed.into());
             }
             next = i + 1;
             let digest: [u8; 32] = r.bytes(32)?.try_into().map_err(|_| Truncated)?;
+            if !eager {
+                names.insert(i, digest);
+                continue;
+            }
             let k = hologram_space::piece::blake3_kappa(&digest);
             let bytes = pages
                 .get(&k)
@@ -6761,12 +8930,13 @@ impl Cpu {
             }
             ram[at..at + n].copy_from_slice(page);
         }
+        cpu.legacy_from(&mut sys, &mut r, spare.take())?;
         if !r.rest().is_empty() {
             return Err(Malformed.into());
         }
         cpu.ram = ram;
         cpu.sys = Some(Box::new(sys));
-        Ok(cpu)
+        Ok((cpu, names))
     }
 }
 
@@ -6784,6 +8954,56 @@ mod tests {
             "unexpected halt: {h:?}"
         );
         cpu
+    }
+
+    /// The tablet's range read as the driver reads it, a 32-bit field at a time:
+    /// 0..TABLET_MAX, not the low byte of each.
+    #[test]
+    fn the_tablet_range_reads_whole() {
+        let mut tablet = Input::new(true);
+        assert!(!tablet.write(0x100, 0x12)); // select ABS_INFO
+        assert!(!tablet.write(0x101, 0x00)); // ABS_X
+        assert_eq!(tablet.read(0x102, 1), 20);
+        assert_eq!(tablet.read(0x108, 4), 0);
+        assert_eq!(tablet.read(0x10c, 4), u64::from(TABLET_MAX));
+        assert_eq!(tablet.read(0x10c, 1), u64::from(TABLET_MAX & 0xff));
+        assert!(!tablet.write(0x100, 0x01)); // ID_NAME, byte by byte
+        assert_eq!(tablet.read(0x108, 1), u64::from(b'h'));
+    }
+
+    /// A machine run in pieces that end at each idle `HLT` is the machine
+    /// run in one piece: stopping there changes nothing.
+    #[test]
+    fn stopping_at_an_idle_halt_changes_nothing() {
+        // sti ; top: inc rax ; hlt ; jmp top
+        let code = [0xfb, 0x48, 0xff, 0xc0, 0xf4, 0xeb, 0xfa];
+        let build = || {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.load_at(0, &code);
+            cpu
+        };
+        const STEPS: u64 = 1000;
+        let mut whole = build();
+        assert_eq!(whole.run(STEPS), Halt::OutOfBudget);
+        let mut pieces = build();
+        let mut idles = 0;
+        while pieces.insns < STEPS {
+            let (halt, idle) = pieces.run_until_idle(STEPS - pieces.insns);
+            assert_eq!(halt, Halt::OutOfBudget);
+            if idle {
+                idles += 1;
+            }
+        }
+        assert!(idles > 300, "it stopped at the halts: {idles}");
+        assert_eq!(pieces.insns, whole.insns);
+        assert_eq!(pieces.r, whole.r);
+        assert_eq!(pieces.rip, whole.rip);
+        assert_eq!(pieces.rflags, whole.rflags);
+        assert!(pieces.ram == whole.ram);
+        // And `run` itself never stops early.
+        let mut plain = build();
+        assert_eq!(plain.run(STEPS), Halt::OutOfBudget);
+        assert_eq!(plain.insns, STEPS);
     }
 
     #[test]
@@ -7179,6 +9399,181 @@ mod tests {
         assert_eq!(back.ram, cpu.ram);
     }
 
+    /// What a snapshot is made of: RAM's non-zero pages, the disk's occupied
+    /// sectors as 4 KiB blocks, how many of each are repeats, and how many RAM
+    /// pages are byte for byte a block of the disk (a page cache holding the
+    /// disk). A measurement, printed; `SNAPSHOT` names an uncompressed snapshot.
+    #[test]
+    #[ignore = "measures a snapshot file named by SNAPSHOT"]
+    fn what_a_snapshot_is_made_of() {
+        use std::collections::HashMap;
+        let path = std::env::var("SNAPSHOT").expect("SNAPSHOT names a snapshot file");
+        let bytes = std::fs::read(path).expect("read the snapshot");
+        let cpu = Cpu::restore(&bytes).expect("a snapshot");
+        let fnv = |b: &[u8]| {
+            b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+                (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3)
+            })
+        };
+        let pages: Vec<&[u8]> = cpu
+            .ram
+            .chunks(4096)
+            .filter(|p| p.iter().any(|&b| b != 0))
+            .collect();
+        let mut ram: HashMap<u64, usize> = HashMap::new();
+        for p in &pages {
+            *ram.entry(fnv(p)).or_default() += 1;
+        }
+        let (sectors, occ) = cpu
+            .sys()
+            .virtio
+            .as_ref()
+            .map(|d| d.disk.occupied())
+            .unwrap_or((0, Vec::new()));
+        let mut blocks: HashMap<u64, Vec<u8>> = HashMap::new();
+        for (i, s) in &occ {
+            blocks.entry(i / 8).or_insert_with(|| vec![0; 4096])[(*i as usize % 8) * 512..][..512]
+                .copy_from_slice(s);
+        }
+        let disk: HashMap<u64, usize> = blocks.values().fold(HashMap::new(), |mut m, b| {
+            *m.entry(fnv(b)).or_default() += 1;
+            m
+        });
+        let in_disk = pages.iter().filter(|p| disk.contains_key(&fnv(p))).count();
+        eprintln!(
+            "snapshot {} bytes\nRAM {} MiB: {} non-zero pages ({} MiB), {} distinct\ndisk {} sectors declared: {} occupied 4 KiB blocks ({} MiB), {} distinct\nRAM pages that are a disk block: {} ({} MiB)",
+            bytes.len(),
+            cpu.ram.len() >> 20,
+            pages.len(),
+            pages.len() >> 8,
+            ram.len(),
+            sectors,
+            blocks.len(),
+            blocks.len() >> 8,
+            disk.len(),
+            in_disk,
+            in_disk >> 8,
+        );
+    }
+
+    /// How much of a snapshot's RAM a first session reaches: resume it, flush the
+    /// TLB so every page is reached through a translation, idle at the prompt,
+    /// then run a few commands. A measurement, printed; `SNAPSHOT` names an
+    /// uncompressed snapshot.
+    #[test]
+    #[ignore = "measures a snapshot file named by SNAPSHOT"]
+    fn what_a_first_session_touches() {
+        let path = std::env::var("SNAPSHOT").expect("SNAPSHOT names a snapshot file");
+        let mut cpu = Cpu::restore(&std::fs::read(path).expect("read")).expect("a snapshot");
+        cpu.flush_tlb();
+        let pages = cpu.ram.len() / 4096;
+        *cpu.touched.borrow_mut() = vec![0; pages];
+        let live: Vec<bool> = cpu
+            .ram
+            .chunks(4096)
+            .map(|p| p.iter().any(|&b| b != 0))
+            .collect();
+        let count = |cpu: &Cpu| {
+            let t = cpu.touched.borrow();
+            let all = t.iter().filter(|&&x| x == 1).count();
+            let nonzero = t.iter().zip(&live).filter(|(&x, &l)| x == 1 && l).count();
+            (all, nonzero)
+        };
+        let report = |what: &str, cpu: &Cpu| {
+            let (all, nonzero) = count(cpu);
+            eprintln!("{what}: {all} pages reached, {nonzero} of them non-zero in the snapshot ({} MiB of {} MiB non-zero)", nonzero >> 8, live.iter().filter(|&&l| l).count() >> 8);
+        };
+        let _ = cpu.run(50_000_000);
+        report("idle at the prompt, 50 M instructions", &cpu);
+        for line in [
+            "ls /",
+            "cat /etc/alpine-release; uname -a",
+            "apk --version; apk info | head -3",
+            "echo $((6*7)) > /tmp/x; cat /tmp/x; ps | head -5",
+        ] {
+            cpu.feed_console(format!("{line}\n").as_bytes());
+            let _ = cpu.run(400_000_000);
+            report(&format!("after {line:?}"), &cpu);
+        }
+        let console = String::from_utf8_lossy(cpu.console()).into_owned();
+        eprintln!(
+            "--- console tail:\n{}",
+            &console[console.len().saturating_sub(700)..]
+        );
+    }
+
+    /// A machine resumed with its RAM by name runs exactly as one resumed with
+    /// all of it: the same first session (idle at the prompt, then commands)
+    /// from the same manifest ends in the same registers, flags, instruction
+    /// count, console and, once the rest is fetched, the same RAM. Prints how
+    /// many pages the lazy one fetched. `SNAPSHOT` names an uncompressed snapshot.
+    #[test]
+    #[ignore = "resumes a snapshot file named by SNAPSHOT twice"]
+    fn a_machine_resumed_by_name_runs_as_one_resumed_whole() {
+        use hologram_space::{KappaStore, MemKappaStore};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        struct Source(MemKappaStore, Arc<AtomicU64>);
+        impl PageSource for Source {
+            fn page(&mut self, _index: u64, digest: &[u8; 32]) -> Option<Vec<u8>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0
+                    .get(&hologram_space::piece::blake3_kappa(digest))
+                    .ok()
+                    .flatten()
+                    .map(|b| b.as_ref().to_vec())
+            }
+        }
+        let path = std::env::var("SNAPSHOT").expect("SNAPSHOT names a snapshot file");
+        let whole = Cpu::restore(&std::fs::read(path).expect("read")).expect("a snapshot");
+        let stores: Vec<MemKappaStore> = (0..3).map(|_| MemKappaStore::new()).collect();
+        let manifest = whole.suspend_into(&stores[0]).expect("names");
+        assert_eq!(whole.suspend_into(&stores[1]).expect("names"), manifest);
+        assert_eq!(whole.suspend_into(&stores[2]).expect("names"), manifest);
+        let mut stores = stores.into_iter();
+        let mut eager =
+            Cpu::resume_from(&manifest, Box::new(stores.next().unwrap())).expect("eager");
+        let fetched = Arc::new(AtomicU64::new(0));
+        let mut lazy = Cpu::resume_lazy(
+            &manifest,
+            Box::new(stores.next().unwrap()),
+            Box::new(Source(stores.next().unwrap(), fetched.clone())),
+        )
+        .expect("lazy");
+        // The lazy resume flushed its TLB; so does the eager one here, so both walk the same.
+        eager.flush_tlb();
+        let total = lazy.absent_pages();
+        let session = |cpu: &mut Cpu| {
+            let mut halts = vec![cpu.run(50_000_000)];
+            for line in [
+                "ls /",
+                "cat /etc/alpine-release; uname -a",
+                "echo $((6*7)) > /tmp/x; cat /tmp/x; ls /workspace",
+            ] {
+                cpu.feed_console(format!("{line}\n").as_bytes());
+                halts.push(cpu.run(400_000_000));
+            }
+            halts
+        };
+        let (he, hl) = (session(&mut eager), session(&mut lazy));
+        let used = fetched.load(Ordering::Relaxed);
+        eprintln!(
+            "lazy: {used} of {total} pages fetched in the session ({} MiB of {} MiB)",
+            used >> 8,
+            total >> 8
+        );
+        assert_eq!(he, hl);
+        assert_eq!(lazy.missing_page(), None);
+        assert_eq!(eager.insns, lazy.insns);
+        assert_eq!(eager.r, lazy.r);
+        assert_eq!((eager.rip, eager.rflags), (lazy.rip, lazy.rflags));
+        assert_eq!(eager.console(), lazy.console());
+        assert!(lazy.materialize());
+        assert_eq!(lazy.absent_pages(), 0);
+        assert!(eager.ram == lazy.ram, "the same RAM, byte for byte");
+        assert_eq!(eager.snapshot(), lazy.snapshot(), "the same machine");
+    }
+
     #[test]
     fn a_snapshot_that_is_not_one_is_refused() {
         let mut cpu = Cpu::new(1 << 16);
@@ -7199,7 +9594,7 @@ mod tests {
             Some(crate::emulator::SnapshotError::Malformed)
         );
         let mut newer = good.clone();
-        newer[4] = 2;
+        newer[4] = SNAPSHOT_VERSION as u8 + 1;
         assert!(Cpu::restore(&newer).is_err());
         // Bytes after the last page.
         let mut longer = good.clone();
@@ -7221,6 +9616,55 @@ mod tests {
         bytes[n - 16..n - 8].copy_from_slice(&(1u64 << 46).to_le_bytes());
         bytes[n - 8..].copy_from_slice(&(1u64 << 30).to_le_bytes());
         assert!(Cpu::restore(&bytes).is_err());
+    }
+
+    #[test]
+    fn the_display_answers_as_a_bochs_display_and_survives_a_snapshot() {
+        let mut cpu = Cpu::new(64 << 20);
+        let fb_base = (64 << 20) - FB_SIZE;
+        cpu.sys_mut().display = Some(Display::new(fb_base));
+        let config = |cpu: &mut Cpu, reg: u32| {
+            cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000 | 1 << 11 | reg));
+            cpu.port_in_wide(0xcfc, 4) as u32
+        };
+        // PCI 0:1.0 is a bochs-display; 0:2.0 is nothing.
+        assert_eq!(config(&mut cpu, 0x00), 0x1111_1234);
+        assert_eq!(config(&mut cpu, 0x08) >> 16, 0x0380);
+        cpu.port_out_wide(0xcf8, 4, 0x8000_0000 | 2 << 11);
+        assert_eq!(cpu.port_in_wide(0xcfc, 4), 0xffff_ffff);
+        // A BAR written all ones answers its size; an address written is kept.
+        assert_eq!(config(&mut cpu, 0x10), fb_base as u32 | 0x8);
+        cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000u32 | 1 << 11 | 0x10));
+        cpu.port_out_wide(0xcfc, 4, 0xffff_ffff);
+        assert_eq!(config(&mut cpu, 0x10), !(FB_SIZE as u32 - 1) | 0x8);
+        cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000u32 | 1 << 11 | 0x10));
+        cpu.port_out_wide(0xcfc, 4, fb_base);
+        assert_eq!(config(&mut cpu, 0x10), fb_base as u32 | 0x8);
+        assert_eq!(config(&mut cpu, 0x18), DISPLAY_BASE as u32);
+
+        // The DISPI registers: its ID and memory are its own; a mode, once enabled.
+        let dispi = |i: u64| DISPLAY_BASE + 0x500 + i * 2;
+        assert_eq!(cpu.mmio_read(dispi(0), 2), 0xB0C5);
+        assert_eq!(cpu.mmio_read(dispi(0xa), 2), FB_SIZE >> 16);
+        assert_eq!(cpu.display_mode(), None, "off until enabled");
+        for (i, v) in [(1, 1024), (2, 768), (3, 32), (4, 0x41)] {
+            cpu.mmio_write(dispi(i), 2, v);
+        }
+        cpu.mmio_write(dispi(0), 2, 0);
+        assert_eq!(
+            cpu.mmio_read(dispi(0), 2),
+            0xB0C5,
+            "the ID cannot be written"
+        );
+        assert_eq!(cpu.display_mode(), Some((1024, 768, 32, 1024, 0)));
+        // What the guest draws is RAM, where a host reads it.
+        cpu.ram[fb_base as usize] = 0x7f;
+        assert_eq!(cpu.framebuffer().unwrap()[0], 0x7f);
+
+        // A snapshot keeps it.
+        let back = Cpu::restore(&cpu.snapshot()).expect("restores");
+        assert_eq!(back.display_mode(), cpu.display_mode());
+        assert_eq!(back.sys().display, cpu.sys().display);
     }
 
     #[test]
@@ -7388,6 +9832,193 @@ mod tests {
             pending(&cpu),
             "the byte still waits, so the line is still asserted"
         );
+    }
+
+    /// A program that rewrites one of its own instructions and runs it again.
+    /// The fast path decoded the first form; it must run the second, because a
+    /// decoded record is only ever used against the bytes now in memory.
+    fn self_rewriting_program() -> Vec<u8> {
+        vec![
+            0xb8, 0x01, 0, 0, 0, // 0x00: mov eax, 1 (its immediate is rewritten below)
+            0x83, 0xfb, 0x01, // 0x05: cmp ebx, 1
+            0x74, 0x0f, // 0x08: je 0x19
+            0xc6, 0x04, 0x25, 0x01, 0, 0, 0, 0x02, // 0x0a: mov byte [1], 2
+            0xbb, 0x01, 0, 0, 0, // 0x12: mov ebx, 1
+            0xeb, 0xe7, // 0x17: jmp 0x00
+            0xf4, // 0x19: hlt
+        ]
+    }
+
+    #[test]
+    fn the_fast_path_runs_code_as_it_is_now_not_as_it_was_decoded() {
+        for fast in [false, true] {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &self_rewriting_program());
+            assert_eq!(cpu.run(1000), Halt::Halted);
+            assert_eq!(
+                cpu.reg(0),
+                2,
+                "fast path {fast}: the rewritten instruction ran"
+            );
+            assert_eq!(cpu.insns(), 9, "fast path {fast}");
+        }
+    }
+
+    /// The same program, by the fast path and by `step`, leaves the same
+    /// registers and flags: here over every kind of instruction the fast path
+    /// takes, with byte, word and high-byte registers and each addressing form.
+    #[test]
+    fn the_fast_path_runs_the_ff_group_as_step_does() {
+        let mut code = vec![0x90u8; 0x60];
+        let mut put = |at: usize, bytes: &[u8]| code[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0x00, &[0x48, 0xc7, 0xc4, 0x00, 0x10, 0, 0]); // mov rsp, 0x1000
+        put(0x07, &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0]); // mov rbx, 0x800
+        put(0x0e, &[0x48, 0xc7, 0x03, 0x40, 0, 0, 0]); // mov qword [rbx], 0x40
+        put(0x15, &[0xff, 0x43, 0x08]); // inc dword [rbx+8]
+        put(0x18, &[0x48, 0xff, 0xc9]); // dec rcx
+        put(0x1b, &[0x66, 0xff, 0xc0]); // inc ax
+        put(0x1e, &[0xff, 0x33]); // push qword [rbx]
+        put(0x20, &[0x5a]); // pop rdx
+        put(0x21, &[0xb8, 0x50, 0, 0, 0]); // mov eax, 0x50
+        put(0x26, &[0xff, 0xd0]); // call rax
+        put(0x28, &[0xff, 0x23]); // jmp qword [rbx]
+        put(0x2a, &[0xf4]); // hlt (not reached)
+        put(0x40, &[0xff, 0x4b, 0x08]); // dec dword [rbx+8]
+        put(0x43, &[0x41, 0xff, 0xc0]); // inc r8d
+        put(0x46, &[0xff, 0x74, 0x24, 0xf8]); // push qword [rsp-8]
+        put(0x4a, &[0xf4]); // hlt
+        put(0x50, &[0x48, 0xff, 0xc6]); // inc rsi
+        put(0x53, &[0xc3]); // ret
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            cpu.r[1] = 0x8000_0000;
+            cpu.r[8] = 0xffff_ffff;
+            assert_eq!(cpu.run(1000), Halt::Halted, "fast path {fast}");
+            let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+            (
+                regs,
+                cpu.rflags(),
+                cpu.insns(),
+                cpu.ram[0x800..0x810].to_vec(),
+                cpu.ram[0xfe0..0x1000].to_vec(),
+            )
+        };
+        let fast = run(true);
+        assert_eq!(fast, run(false));
+        assert_eq!(fast.0[6], 1, "the indirect call ran");
+        assert_eq!(fast.0[2], 0x40, "PUSH [rbx] pushed the target");
+    }
+
+    #[test]
+    fn the_fast_path_runs_xchg_group3_and_shifts_as_step_does() {
+        let code: Vec<u8> = [
+            &[0x48, 0xc7, 0xc4, 0x00, 0x10, 0, 0][..], // mov rsp, 0x1000
+            &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0],     // mov rbx, 0x800
+            &[0x48, 0xb8, 0xf1, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x92], // mov rax, imm64
+            &[0x48, 0x89, 0x03],                       // mov [rbx], rax
+            &[0x48, 0x87, 0xca],                       // xchg rdx, rcx
+            &[0x87, 0x43, 0x04],                       // xchg [rbx+4], eax
+            &[0x86, 0xe3],                             // xchg bl, ah
+            &[0x80, 0xc3, 0x00],                       // add bl, 0 (rbx back to a pointer below)
+            &[0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0],     // mov rbx, 0x800
+            &[0x41, 0x96],                             // xchg eax, r14d
+            &[0x66, 0x97],                             // xchg ax, di
+            &[0xf7, 0xc6, 0x0f, 0x00, 0xf0, 0x00],     // test esi, 0xf0000f
+            &[0xf6, 0x43, 0x01, 0x80],                 // test byte [rbx+1], 0x80
+            &[0x48, 0xf7, 0xd1],                       // not rcx
+            &[0xf6, 0x13],                             // not byte [rbx]
+            &[0x48, 0xf7, 0xda],                       // neg rdx
+            &[0xf7, 0x5b, 0x08],                       // neg dword [rbx+8]
+            &[0x66, 0xf7, 0xdf],                       // neg di
+            &[0x48, 0xc1, 0xe0, 0x05],                 // shl rax, 5
+            &[0xc1, 0xfe, 0x03],                       // sar esi, 3
+            &[0x48, 0xd1, 0xea],                       // shr rdx, 1
+            &[0xd0, 0xc4],                             // rol ah, 1
+            &[0xb1, 0x0d],                             // mov cl, 13
+            &[0x48, 0xd3, 0xc7],                       // rol rdi, cl
+            &[0xd3, 0x63, 0x0c],                       // shl dword [rbx+12], cl
+            &[0xc0, 0x4b, 0x02, 0x03],                 // ror byte [rbx+2], 3
+            &[0x66, 0xc1, 0xd7, 0x04],                 // rcl di, 4
+            &[0x41, 0xc1, 0xd8, 0x07],                 // rcr r8d, 7
+            &[0xf4],                                   // hlt
+        ]
+        .concat();
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            for (n, v) in [
+                (1, 0x1234_5678_9abc_def0u64),
+                (2, 7),
+                (6, 0xfff0_0f0f),
+                (7, 0x8001),
+                (8, 0xdead_beef),
+                (14, 0x55),
+            ] {
+                cpu.r[n] = v;
+            }
+            // One instruction at a time: every state on the way, not only the last.
+            let mut trace = Vec::new();
+            loop {
+                let halt = cpu.run(1);
+                let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+                trace.push((regs, cpu.rflags(), cpu.ram[0x800..0x810].to_vec()));
+                if halt != Halt::OutOfBudget {
+                    assert_eq!(halt, Halt::Halted, "fast path {fast}");
+                    break trace;
+                }
+            }
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn the_fast_path_leaves_what_step_leaves() {
+        let code = [
+            0x48, 0xc7, 0xc3, 0x00, 0x08, 0, 0, // mov rbx, 0x800
+            0x48, 0xb8, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23,
+            0x01, // mov rax, 0x0123456789abcdef
+            0x48, 0x89, 0x03, // mov [rbx], rax
+            0x66, 0x81, 0x43, 0x02, 0x34, 0x12, // add word [rbx+2], 0x1234
+            0x8a, 0x63, 0x01, // mov ah, [rbx+1]
+            0x00, 0xe0, // add al, ah
+            0x48, 0x8d, 0x4c, 0x43, 0x10, // lea rcx, [rbx+rax*2+0x10]
+            0x48, 0x0f, 0xbe, 0x13, // movsx rdx, byte [rbx]
+            0x0f, 0xb7, 0x73, 0x02, // movzx esi, word [rbx+2]
+            0x48, 0x63, 0x3b, // movsxd rdi, dword [rbx]
+            0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+            0x0f, 0x1f, 0x44, 0x00, 0x00, // nop dword [rax+rax+0]
+            0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, // nop word [rax+rax+0]
+            0x0f, 0x1f, 0x05, 0, 0, 0, 0, // nop dword [rip+0]
+            0x4c, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, // mov r8, [rip+0]
+            0x50, // push rax
+            0x41, 0x59, // pop r9
+            0x48, 0x39, 0xc8, // cmp rax, rcx
+            0x72, 0x02, // jb +2
+            0x31, 0xc0, // xor eax, eax (skipped when the branch is taken)
+            0xe8, 0x01, 0, 0, 0,    // call +1
+            0xf4, // hlt
+            0x48, 0x85, 0xd2, // test rdx, rdx
+            0x34, 0x5a, // xor al, 0x5a
+            0xc3, // ret
+        ];
+        let run = |fast: bool| {
+            let mut cpu = Cpu::new(64 * 1024);
+            cpu.set_fast_path(fast);
+            cpu.load_at(0, &code);
+            assert_eq!(cpu.run(1000), Halt::Halted, "fast path {fast}");
+            let regs: Vec<u64> = (0..16).map(|n| cpu.reg(n)).collect();
+            (
+                regs,
+                cpu.rflags(),
+                cpu.insns(),
+                cpu.ram[0x800..0x810].to_vec(),
+            )
+        };
+        assert_eq!(run(true), run(false));
     }
 
     /// A machine suspended between an `STI` and the instruction after it resumes
