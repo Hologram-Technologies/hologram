@@ -1217,8 +1217,12 @@ pub struct Cpu {
     /// The host's tablet as a legacy PC's mouse sees it: the last position
     /// reported (in screen pixels), the position being reported, the buttons
     /// last sent and the buttons now.
-    tablet: (Option<(i32, i32)>, (u32, u32), u8, u8),
+    tablet: Tablet,
 }
+
+/// A legacy PC's mouse, as [`Cpu`] keeps it: last position reported, position
+/// being reported, buttons last sent, buttons now.
+type Tablet = (Option<(i32, i32)>, (u32, u32), u8, u8);
 
 /// A page fault latched by the MMU during an instruction's memory access (`#12`):
 /// the faulting linear address (→ `CR2`) and the architectural error code.
@@ -4649,7 +4653,7 @@ impl Cpu {
     }
 
     /// [`Cpu::boot_linux_initrd`], with a display: a bochs-display PCI device
-    /// (0:1.0) whose framebuffer is the top [`FB_SIZE`] of RAM below the device
+    /// (0:1.0) whose framebuffer is the top `FB_SIZE` of RAM below the device
     /// window, kept out of the kernel's memory map. Linux's `bochs` driver
     /// drives it; [`Cpu::display_mode`] and [`Cpu::framebuffer`] give a host
     /// what to show.
@@ -6559,8 +6563,8 @@ impl Cpu {
                         2 => a <= b,
                         3 => unordered,
                         4 => a != b || unordered,
-                        5 => !(a < b),
-                        6 => !(a <= b),
+                        5 => a >= b || unordered,
+                        6 => a > b || unordered,
                         _ => !unordered,
                     }
                 };
@@ -6620,7 +6624,7 @@ impl Cpu {
                     let src = self.xmm_load_rm(rm);
                     let int = |d: f64| -> u32 {
                         let r = if f2 { libm::rint(d) } else { libm::trunc(d) };
-                        if r >= -2_147_483_648.0 && r < 2_147_483_648.0 {
+                        if (-2_147_483_648.0..2_147_483_648.0).contains(&r) {
                             r as i32 as u32
                         } else {
                             0x8000_0000
