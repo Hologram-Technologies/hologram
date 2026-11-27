@@ -1884,9 +1884,9 @@ impl Cpu {
     #[must_use]
     pub fn guest_nanos(&self) -> u64 {
         const TSC_HZ: u128 = (TSC_PER_STEP * TICK_DIV) as u128 * 1_193_182;
-        self.sys
-            .as_ref()
-            .map_or(0, |sys| (u128::from(sys.tsc) * 1_000_000_000 / TSC_HZ) as u64)
+        self.sys.as_ref().map_or(0, |sys| {
+            (u128::from(sys.tsc) * 1_000_000_000 / TSC_HZ) as u64
+        })
     }
 
     /// Advance the PIT (channel 0 + the channel-2 calibration gate) and the LAPIC
