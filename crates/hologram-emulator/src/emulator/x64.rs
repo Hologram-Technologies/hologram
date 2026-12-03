@@ -1157,6 +1157,9 @@ pub struct Cpu {
     /// When asked for: the instructions run outside compiled blocks in quiet
     /// stretches, by opcode and why no block took them. Not machine state.
     jit_census: Option<BTreeMap<(u8, u16), u64>>,
+    /// Why the last [`Cpu::run_block`] that ran nothing did not, for the
+    /// census (see [`Cpu::block_census`]). Not machine state.
+    jit_why: u8,
     /// [`Cpu::run_until_idle`] is running: an idle `HLT` ends the run.
     stop_on_idle: bool,
     /// An idle `HLT` happened while `stop_on_idle` was set.
@@ -1360,6 +1363,7 @@ impl Cpu {
             jit_stats: jit::BlockStats::default(),
             jit_flushed_bytes: 0,
             jit_census: None,
+            jit_why: 0,
             stop_on_idle: false,
             idle_hit: false,
             noisy: false,

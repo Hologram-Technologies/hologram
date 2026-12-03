@@ -95,6 +95,13 @@ pub(super) const HOT: u32 = 16;
 const NO_BLOCK: u32 = u32::MAX;
 /// A heat that says compiling was tried here and gave nothing.
 const REFUSED: u32 = u32::MAX;
+/// Why no block ran where one would cover the code, for the census
+/// ([`Cpu::block_census`]).
+const WHY_COLD: u8 = 2;
+const WHY_ROOM: u8 = 3;
+const WHY_FETCH: u8 = 4;
+const WHY_EMPTY: u8 = 5;
+const WHY_OTHER: u8 = 6;
 
 /// What runs compiled blocks.
 pub trait BlockHost {
@@ -2405,8 +2412,10 @@ impl Cpu {
 
     /// The counts: `(why, opcode, times)`, most frequent first. `why` is 0
     /// when the fast path does not decode the instruction, 1 when it does but
-    /// no block covers it, 2 when a block would cover it but none ran (not hot
-    /// yet, too little room, its code page not in the TLB). `opcode` is the
+    /// no block covers it, and when a block would cover it but none ran: 2 not
+    /// hot yet, 3 too little room, 4 its code page not in the TLB, 5 the block
+    /// stopped before its first instruction (a memory access refused), 6
+    /// anything else (code changed, compiling gave nothing). `opcode` is the
     /// first byte after the prefixes, or `0x0f00 | byte` for a two-byte one;
     /// bit 15 marks an `FS`/`GS` prefix.
     pub fn block_census(&self) -> Vec<(u8, u16, u64)> {
@@ -2451,7 +2460,7 @@ impl Cpu {
         } else if !covers(&e) {
             1
         } else {
-            2
+            self.jit_why
         };
         if let Some(m) = self.jit_census.as_mut() {
             *m.entry((why, op)).or_insert(0) += 1;
@@ -3101,6 +3110,7 @@ impl Cpu {
             self.jit_cache = vec![Slot::EMPTY; SLOTS];
         }
         let at = ((start ^ (start >> 12)) as usize) & (SLOTS - 1);
+        self.jit_why = WHY_FETCH;
         let Some(p) = self.quiet_fetch(start) else {
             self.jit_stats.fetch_miss += 1;
             return 0;
@@ -3108,6 +3118,7 @@ impl Cpu {
         if p + 16 > self.ram.len() {
             return 0;
         }
+        self.jit_why = WHY_COLD;
         if self.jit_cache[at].tag != start {
             self.jit_cache[at] = Slot {
                 tag: start,
@@ -3149,6 +3160,7 @@ impl Cpu {
                     ..keep
                 };
             }
+            self.jit_why = WHY_OTHER;
             if !(self.compile_entry(start, p) && self.link(at, start, p)) {
                 self.jit_cache[at].heat = REFUSED;
                 self.jit_stats.refused += 1;
@@ -3158,8 +3170,10 @@ impl Cpu {
         let slot = self.jit_cache[at];
         if u64::from(slot.count) > room {
             self.jit_stats.room_short += 1;
+            self.jit_why = WHY_ROOM;
             return 0;
         }
+        self.jit_why = WHY_OTHER;
         if !self.page_is_current(slot.page) {
             self.jit_cache[at].page = NO_BLOCK;
             self.jit_cache[at].heat = 1;
@@ -3213,6 +3227,7 @@ impl Cpu {
         }
         if ran == 0 {
             self.jit_stats.empty_runs += 1;
+            self.jit_why = WHY_EMPTY;
         } else {
             self.jit_stats.runs += 1;
             if ran < u32::from(slot.count) {
