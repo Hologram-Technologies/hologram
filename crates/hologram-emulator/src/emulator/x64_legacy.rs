@@ -21,6 +21,10 @@ use super::*;
 use crate::emulator::pc::cpu::Bus;
 use crate::emulator::pc::{self, Board, BootDrive, Regs};
 
+/// A legacy PC's framebuffer: always the default size, which its VBE BIOS
+/// and memory map are built around.
+const FB_SIZE: u64 = FB_DEFAULT as u64;
+
 /// A segment's legacy attributes: what long mode ignores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LSeg {
@@ -210,7 +214,7 @@ impl Cpu {
         let fb_base = (cpu.ram.len() as u64).saturating_sub(FB_SIZE);
         let with_display = fb_base >= 8 << 20;
         if with_display {
-            cpu.sys_mut().display = Some(Display::new(fb_base));
+            cpu.sys_mut().display = Some(Display::new(fb_base, FB_SIZE));
             cpu.write_vbe_rom();
         }
         // This core has the x87 unit; the BIOS reports it.

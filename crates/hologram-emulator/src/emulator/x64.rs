@@ -799,9 +799,24 @@ impl Input {
 
 /// The end of every device window under `VIRTIO_BLK_BASE`.
 const DEVICES_END: u64 = DISPLAY_END;
-/// The display's framebuffer: this much at the top of RAM below the device
-/// window, a power of two, so its BAR is aligned to its size.
-const FB_SIZE: u64 = 8 << 20;
+/// The display's framebuffer when the host names no size: this much at the top
+/// of RAM below the device window, a power of two, so its BAR is aligned to its
+/// size.
+pub const FB_DEFAULT: usize = 8 << 20;
+/// The largest framebuffer a machine may have: room for 3840x2160 at 32 bits
+/// with a second page, as Linux 6.12's `bochs` driver wants (see
+/// [`Cpu::set_display_preferred`]).
+pub const FB_MAX: usize = 64 << 20;
+
+/// Whether `bytes` can be a display's framebuffer: a power of two from
+/// [`FB_DEFAULT`] to [`FB_MAX`].
+#[must_use]
+pub const fn fb_size_ok(bytes: usize) -> bool {
+    bytes.is_power_of_two() && bytes >= FB_DEFAULT && bytes <= FB_MAX
+}
+
+/// The EDID block a host's monitor is described by: 128 bytes.
+const EDID_LEN: usize = 128;
 
 /// A **bochs-display** (QEMU's `-device bochs-display`, PCI 1234:1111): the
 /// device Linux's `bochs` DRM driver drives. Its framebuffer is ordinary RAM,
@@ -812,26 +827,39 @@ pub(super) struct Display {
     /// Where the framebuffer is in RAM (and so in guest-physical memory).
     fb_base: u64,
     /// The DISPI registers, by index (ID, XRES, YRES, BPP, ENABLE, BANK,
-    /// VIRT_WIDTH, VIRT_HEIGHT, X_OFFSET, Y_OFFSET, VIDEO_MEMORY_64K).
+    /// VIRT_WIDTH, VIRT_HEIGHT, X_OFFSET, Y_OFFSET, VIDEO_MEMORY_64K). The last
+    /// is the framebuffer's size, in 64 KiB.
     regs: [u16; 16],
     /// PCI command register, and the BARs as the guest last wrote them.
     command: u16,
     bar0: u32,
     bar2: u32,
+    /// The monitor: an EDID block at offset 0 of the registers, once the host
+    /// names a mode ([`Cpu::set_display_preferred`]). The monitor is the host's,
+    /// not the machine's, so a snapshot does not carry it: a resumed machine has
+    /// none until the host names a mode again.
+    edid: Option<[u8; EDID_LEN]>,
 }
 
 impl Display {
-    fn new(fb_base: u64) -> Self {
+    fn new(fb_base: u64, fb_size: u64) -> Self {
+        debug_assert!(fb_size_ok(fb_size as usize));
         let mut regs = [0u16; 16];
         regs[0] = 0xB0C5; // VBE_DISPI_ID5
-        regs[0xa] = (FB_SIZE >> 16) as u16; // VIDEO_MEMORY_64K
+        regs[0xa] = (fb_size >> 16) as u16; // VIDEO_MEMORY_64K
         Display {
             fb_base,
             regs,
             command: 0,
             bar0: fb_base as u32 | 0x8,
             bar2: DISPLAY_BASE as u32,
+            edid: None,
         }
+    }
+
+    /// The framebuffer's size in bytes, as VIDEO_MEMORY_64K tells it.
+    fn fb_size(&self) -> u64 {
+        u64::from(self.regs[0xa]) << 16
     }
 
     /// A configuration dword of PCI 0:1.0.
@@ -852,7 +880,7 @@ impl Display {
     fn set_config(&mut self, reg: u32, value: u32) {
         match reg {
             0x04 => self.command = value as u16,
-            0x10 => self.bar0 = (value & !(FB_SIZE as u32 - 1)) | 0x8,
+            0x10 => self.bar0 = (value & !(self.fb_size() as u32 - 1)) | 0x8,
             0x18 => self.bar2 = value & !0xfff,
             _ => {}
         }
@@ -861,10 +889,18 @@ impl Display {
     /// A register of the MMIO window.
     fn read(&self, off: u64, width: usize) -> u64 {
         match off {
+            // The EDID block, when the host named a mode; else nothing there,
+            // and the guest's driver finds no EDID header.
+            0..=0x7f => self.edid.map_or(0, |e| {
+                (0..width.min(8)).fold(0, |v, i| {
+                    let b = e.get(off as usize + i).copied().unwrap_or(0);
+                    v | u64::from(b) << (8 * i)
+                })
+            }),
             0x500..=0x51f => u64::from(self.regs[((off - 0x500) / 2) as usize]),
             0x600 => 8,                          // the QEMU extension's size
             0x604 => 0x1e1e_1e1e,                // little-endian framebuffer
-            _ if width == 1 || off < 0x500 => 0, // no EDID; the VGA ports read 0
+            _ if width == 1 || off < 0x500 => 0, // the VGA ports read 0
             _ => 0,
         }
     }
@@ -893,6 +929,22 @@ impl Display {
         })
     }
 
+    /// Whether the monitor may prefer `width` x `height`: at least 640x480,
+    /// both multiples of 8, no more than an EDID detailed timing holds (4095),
+    /// and two 32-bit pages of it in the framebuffer. Linux 6.12's `bochs`
+    /// driver checks modes with `drm_vram_helper_mode_valid`, which refuses a
+    /// mode larger than half the video memory; a preferred mode it refuses
+    /// would be dropped in the guest without a word.
+    fn mode_fits(&self, width: u32, height: u32) -> bool {
+        width >= 640
+            && height >= 480
+            && width.is_multiple_of(8)
+            && height.is_multiple_of(8)
+            && width <= 0xfff
+            && height <= 0xfff
+            && u64::from(width) * u64::from(height) * 4 <= self.fb_size() / 2
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.fb_base.to_le_bytes());
         for r in self.regs {
@@ -909,14 +961,96 @@ impl Display {
         for v in &mut regs {
             *v = r.u16()?;
         }
+        // The framebuffer's size is VIDEO_MEMORY_64K's; it is one a boot gives.
+        // (A legacy PC's framebuffer is the top 8 MiB of its RAM, which need not
+        // be aligned to its size, so the base is not checked.)
+        if !fb_size_ok((u64::from(regs[0xa]) << 16) as usize) {
+            return Err(super::SnapshotError::Malformed);
+        }
         Ok(Display {
             fb_base,
             regs,
             command: r.u16()?,
             bar0: r.u32()?,
             bar2: r.u32()?,
+            edid: None,
         })
     }
+}
+
+/// An EDID 1.4 block describing a monitor whose preferred mode is `width` x
+/// `height` at about 60 Hz, with 640x480, 800x600 and 1024x768 at 60 Hz as
+/// established timings. The caller has checked the mode ([`Display::mode_fits`]).
+///
+/// Layout (VESA E-EDID 1.4): 0-7 header; 8-17 vendor and product; 18-19
+/// version 1.4; 20-24 basic display parameters; 25-34 colour (sRGB); 35-37
+/// established timings; 38-53 standard timings (none); 54-125 four 18-byte
+/// descriptors (the preferred detailed timing, the name, two dummies); 126
+/// extensions (none); 127 checksum.
+fn edid(width: u32, height: u32) -> [u8; EDID_LEN] {
+    let mut e = [0u8; EDID_LEN];
+    e[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+    // Manufacturer "HLG" (three 5-bit letters, big-endian), product 1, no serial.
+    let id = |c: u8| u16::from(c - b'@');
+    let vendor = id(b'H') << 10 | id(b'L') << 5 | id(b'G');
+    e[8..10].copy_from_slice(&vendor.to_be_bytes());
+    e[10..12].copy_from_slice(&1u16.to_le_bytes());
+    e[17] = (2026 - 1990) as u8; // year of manufacture
+    e[18] = 1; // EDID 1.4
+    e[19] = 4;
+    e[20] = 0xa0; // digital input, 8 bits a colour, interface not named
+    e[21] = 0; // size not given: a window has no fixed size
+    e[22] = 0;
+    e[23] = 120; // gamma 2.2
+    e[24] = 0x06; // RGB 4:4:4; sRGB the default; the preferred mode is native
+
+    // sRGB's primaries and D65 white, 10 bits each (x 1024).
+    let c: [u16; 8] = [655, 338, 307, 614, 154, 61, 320, 337];
+    e[25] = ((c[0] & 3) << 6 | (c[1] & 3) << 4 | (c[2] & 3) << 2 | (c[3] & 3)) as u8;
+    e[26] = ((c[4] & 3) << 6 | (c[5] & 3) << 4 | (c[6] & 3) << 2 | (c[7] & 3)) as u8;
+    for (i, v) in c.iter().enumerate() {
+        e[27 + i] = (v >> 2) as u8;
+    }
+    e[35] = 0x21; // 640x480 and 800x600 at 60 Hz
+    e[36] = 0x08; // 1024x768 at 60 Hz
+    e[37] = 0x00;
+    e[38..54].fill(0x01); // no standard timings
+
+    // The preferred detailed timing: reduced blanking (CVT-RB's horizontal
+    // 48/32/80), a vertical blank of at least 460 us, about 60 Hz.
+    let (hblank, hfront, hsync) = (160u32, 48u32, 32u32);
+    let vblank = height.div_ceil(32).max(23);
+    let (vfront, vsync) = (3u32, 5u32);
+    let total = u64::from(width + hblank) * u64::from(height + vblank) * 60;
+    let clock = total.div_ceil(10_000).min(0xffff) as u16; // in 10 kHz
+    let d = &mut e[54..72];
+    d[0..2].copy_from_slice(&clock.to_le_bytes());
+    d[2] = width as u8;
+    d[3] = hblank as u8;
+    d[4] = ((width >> 8 & 0xf) << 4 | (hblank >> 8 & 0xf)) as u8;
+    d[5] = height as u8;
+    d[6] = vblank as u8;
+    d[7] = ((height >> 8 & 0xf) << 4 | (vblank >> 8 & 0xf)) as u8;
+    d[8] = hfront as u8;
+    d[9] = hsync as u8;
+    d[10] = ((vfront & 0xf) << 4 | (vsync & 0xf)) as u8;
+    d[11] = ((hfront >> 8 & 3) << 6
+        | (hsync >> 8 & 3) << 4
+        | (vfront >> 4 & 3) << 2
+        | (vsync >> 4 & 3)) as u8;
+    // 12-14: image size not given; 15-16: no border.
+    d[17] = 0x1e; // digital separate sync, both positive; not interlaced, no stereo
+
+    // The monitor's name; then two dummy descriptors.
+    let name = &mut e[72..90];
+    name[3] = 0xfc;
+    name[5..18].copy_from_slice(b"Hologram\n    ");
+    e[93] = 0x10;
+    e[111] = 0x10;
+
+    e[126] = 0; // no extension blocks
+    e[127] = 0u8.wrapping_sub(e[..127].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
+    e
 }
 
 /// The base of guest RAM (a flat physical address space; the boot core runs with
@@ -3516,7 +3650,38 @@ impl Cpu {
         }
         let d = self.sys.as_ref()?.display.as_ref()?;
         self.ram
-            .get(d.fb_base as usize..(d.fb_base + FB_SIZE) as usize)
+            .get(d.fb_base as usize..(d.fb_base + d.fb_size()) as usize)
+    }
+
+    /// Describe the display's monitor as preferring `width` x `height`: the
+    /// display's EDID block (at offset 0 of its registers) becomes one whose
+    /// preferred detailed timing is that mode, so a guest that reads it draws at
+    /// the host's own size. Rebuilding the EDID is all it does; the guest sees
+    /// it when its driver next reads it. Linux 6.12's `bochs` driver reads it
+    /// once, when it binds (so name the mode before the guest loads it); from
+    /// 6.13 the driver reads it on every probe of the connector (`xrandr`, or
+    /// `detect` written to the connector's `status` in sysfs).
+    ///
+    /// `false`, and the EDID as it was, when the machine has no display or the
+    /// mode does not fit: below 640x480, not multiples of 8, over 4095 either
+    /// way, or more than half the framebuffer at 32 bits a pixel (Linux 6.12
+    /// keeps room for a second page).
+    pub fn set_display_preferred(&mut self, width: u32, height: u32) -> bool {
+        let Some(d) = self.sys.as_mut().and_then(|s| s.display.as_mut()) else {
+            return false;
+        };
+        if !d.mode_fits(width, height) {
+            return false;
+        }
+        d.edid = Some(edid(width, height));
+        true
+    }
+
+    /// The display's framebuffer size in bytes (what its VIDEO_MEMORY register
+    /// and PCI BAR report); `None` without a display.
+    #[must_use]
+    pub fn display_memory(&self) -> Option<u64> {
+        Some(self.sys.as_ref()?.display.as_ref()?.fb_size())
     }
 
     /// Whether the machine has a network card (one its guest may already drive).
@@ -4661,14 +4826,20 @@ impl Cpu {
         rootfs: Option<Vec<u8>>,
         cmdline: &str,
     ) -> Self {
-        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, cmdline, false)
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, cmdline, None)
     }
 
     /// [`Cpu::boot_linux_initrd`], with a display: a bochs-display PCI device
-    /// (0:1.0) whose framebuffer is the top [`FB_SIZE`] of RAM below the device
-    /// window, kept out of the kernel's memory map. Linux's `bochs` driver
-    /// drives it; [`Cpu::display_mode`] and [`Cpu::framebuffer`] give a host
-    /// what to show.
+    /// (0:1.0) whose framebuffer is the top `fb_bytes` of RAM below the device
+    /// window (aligned to its size), kept out of the kernel's memory map.
+    /// `fb_bytes` is a power of two from [`FB_DEFAULT`] (8 MiB, what `None`
+    /// gives) to [`FB_MAX`]. Linux's `bochs` driver drives it;
+    /// [`Cpu::display_mode`] and [`Cpu::framebuffer`] give a host what to show,
+    /// and [`Cpu::set_display_preferred`] the mode its monitor prefers.
+    ///
+    /// # Panics
+    ///
+    /// When `fb_bytes` is not such a size ([`fb_size_ok`]).
     #[must_use]
     pub fn boot_linux_initrd_display(
         ram_bytes: usize,
@@ -4676,7 +4847,13 @@ impl Cpu {
         initrd: &[u8],
         rootfs: Option<Vec<u8>>,
         cmdline: &str,
+        fb_bytes: Option<usize>,
     ) -> Self {
+        let fb_bytes = fb_bytes.unwrap_or(FB_DEFAULT);
+        assert!(
+            fb_size_ok(fb_bytes),
+            "a display's framebuffer is a power of two from {FB_DEFAULT:#x} to {FB_MAX:#x}, not {fb_bytes:#x}"
+        );
         // The keyboard and the tablet, told to the kernel as virtio-mmio devices.
         let cmdline = alloc::format!(
             "{cmdline} virtio_mmio.device=0x200@{:#x}:{} virtio_mmio.device=0x200@{:#x}:{}",
@@ -4685,7 +4862,7 @@ impl Cpu {
             INPUT_BASE[1],
             INPUT_IRQ[1]
         );
-        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, &cmdline, true)
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, &cmdline, Some(fb_bytes))
     }
 
     fn boot_linux_initrd_with(
@@ -4694,7 +4871,7 @@ impl Cpu {
         initrd: &[u8],
         rootfs: Option<Vec<u8>>,
         cmdline: &str,
-        display: bool,
+        display: Option<usize>,
     ) -> Self {
         let mut cpu = Self::boot_linux_at(
             ram_bytes,
@@ -4836,7 +5013,7 @@ impl Cpu {
         cmdline: &str,
         disk: Option<super::VirtioBlk>,
     ) -> Self {
-        Self::boot_linux_at(ram_bytes, kernel, cmdline, disk, false)
+        Self::boot_linux_at(ram_bytes, kernel, cmdline, disk, None)
     }
 
     fn boot_linux_at(
@@ -4844,7 +5021,7 @@ impl Cpu {
         kernel: &[u8],
         cmdline: &str,
         disk: Option<super::VirtioBlk>,
-        display: bool,
+        display: Option<usize>,
     ) -> Self {
         // Validate the guest sizing up front so callers of the public
         // `boot_linux*` APIs get a clear message rather than a slice OOB / e820
@@ -4859,9 +5036,17 @@ impl Cpu {
         );
 
         let mut cpu = Cpu::new(ram_bytes);
-        if display {
-            let fb_base = ((ram_bytes as u64).min(VIRTIO_BLK_BASE) - FB_SIZE) & !(FB_SIZE - 1);
-            cpu.sys_mut().display = Some(Display::new(fb_base));
+        if let Some(fb_size) = display {
+            // The framebuffer: the top `fb_size` of RAM below the device window,
+            // aligned to its size as its BAR must be.
+            let fb_size = fb_size as u64;
+            let top = (ram_bytes as u64).min(VIRTIO_BLK_BASE);
+            assert!(
+                top > fb_size,
+                "a {fb_size:#x}-byte framebuffer does not fit in {ram_bytes:#x} bytes of RAM"
+            );
+            let fb_base = (top - fb_size) & !(fb_size - 1);
+            cpu.sys_mut().display = Some(Display::new(fb_base, fb_size));
             cpu.sys_mut().input = [Some(Input::new(false)), Some(Input::new(true))];
         }
         let entry = cpu.load_elf64(kernel);
@@ -9792,8 +9977,9 @@ mod tests {
     #[test]
     fn the_display_answers_as_a_bochs_display_and_survives_a_snapshot() {
         let mut cpu = Cpu::new(64 << 20);
-        let fb_base = (64 << 20) - FB_SIZE;
-        cpu.sys_mut().display = Some(Display::new(fb_base));
+        let fb_size = FB_DEFAULT as u64;
+        let fb_base = (64 << 20) - fb_size;
+        cpu.sys_mut().display = Some(Display::new(fb_base, fb_size));
         let config = |cpu: &mut Cpu, reg: u32| {
             cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000 | 1 << 11 | reg));
             cpu.port_in_wide(0xcfc, 4) as u32
@@ -9807,7 +9993,7 @@ mod tests {
         assert_eq!(config(&mut cpu, 0x10), fb_base as u32 | 0x8);
         cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000u32 | 1 << 11 | 0x10));
         cpu.port_out_wide(0xcfc, 4, 0xffff_ffff);
-        assert_eq!(config(&mut cpu, 0x10), !(FB_SIZE as u32 - 1) | 0x8);
+        assert_eq!(config(&mut cpu, 0x10), !(fb_size as u32 - 1) | 0x8);
         cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000u32 | 1 << 11 | 0x10));
         cpu.port_out_wide(0xcfc, 4, fb_base);
         assert_eq!(config(&mut cpu, 0x10), fb_base as u32 | 0x8);
@@ -9816,7 +10002,7 @@ mod tests {
         // The DISPI registers: its ID and memory are its own; a mode, once enabled.
         let dispi = |i: u64| DISPLAY_BASE + 0x500 + i * 2;
         assert_eq!(cpu.mmio_read(dispi(0), 2), 0xB0C5);
-        assert_eq!(cpu.mmio_read(dispi(0xa), 2), FB_SIZE >> 16);
+        assert_eq!(cpu.mmio_read(dispi(0xa), 2), fb_size >> 16);
         assert_eq!(cpu.display_mode(), None, "off until enabled");
         for (i, v) in [(1, 1024), (2, 768), (3, 32), (4, 0x41)] {
             cpu.mmio_write(dispi(i), 2, v);
@@ -9836,6 +10022,134 @@ mod tests {
         let back = Cpu::restore(&cpu.snapshot()).expect("restores");
         assert_eq!(back.display_mode(), cpu.display_mode());
         assert_eq!(back.sys().display, cpu.sys().display);
+    }
+
+    /// A machine with a display of `fb_size` bytes at the top of 128 MiB.
+    fn machine_with_display(fb_size: u64) -> Cpu {
+        let mut cpu = Cpu::new(128 << 20);
+        let fb_base = (128 << 20) - fb_size;
+        cpu.sys_mut().display = Some(Display::new(fb_base, fb_size));
+        cpu
+    }
+
+    /// The 128 bytes at offset 0 of the display's registers, read a byte at a
+    /// time as Linux's `bochs_get_edid_block` reads them.
+    fn edid_read(cpu: &mut Cpu) -> [u8; 128] {
+        core::array::from_fn(|i| cpu.mmio_read(DISPLAY_BASE + i as u64, 1) as u8)
+    }
+
+    /// The preferred detailed timing's active width and height, as Linux's
+    /// `drm_mode_detailed` decodes them, and its refresh in Hz.
+    fn preferred_timing(e: &[u8; 128]) -> (u32, u32, u32) {
+        let d = &e[54..72];
+        let w = u32::from(d[4] & 0xf0) << 4 | u32::from(d[2]);
+        let hblank = u32::from(d[4] & 0xf) << 8 | u32::from(d[3]);
+        let h = u32::from(d[7] & 0xf0) << 4 | u32::from(d[5]);
+        let vblank = u32::from(d[7] & 0xf) << 8 | u32::from(d[6]);
+        let clock = u32::from(u16::from_le_bytes([d[0], d[1]])) * 10_000;
+        (w, h, clock / ((w + hblank) * (h + vblank)))
+    }
+
+    #[test]
+    fn the_display_has_no_edid_until_the_host_names_a_mode() {
+        let mut cpu = machine_with_display(FB_DEFAULT as u64);
+        assert_eq!(edid_read(&mut cpu), [0; 128]);
+        assert_eq!(cpu.mmio_read(DISPLAY_BASE, 4), 0);
+        assert_eq!(cpu.mmio_read(DISPLAY_BASE, 8), 0);
+    }
+
+    #[test]
+    fn the_edid_names_the_hosts_mode_and_sums_to_zero() {
+        let mut cpu = machine_with_display(FB_MAX as u64);
+        for (w, h) in [
+            (640, 480),
+            (1024, 768),
+            (1920, 1080),
+            (2560, 1600),
+            (3840, 2160),
+            (4088, 2048),
+        ] {
+            assert!(cpu.set_display_preferred(w, h), "{w}x{h}");
+            let e = edid_read(&mut cpu);
+            assert_eq!(e[..8], [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+            assert_eq!((e[18], e[19]), (1, 4), "EDID 1.4");
+            assert_eq!(e.iter().fold(0u8, |s, b| s.wrapping_add(*b)), 0, "checksum");
+            assert_eq!(e[126], 0, "no extensions");
+            let (pw, ph, hz) = preferred_timing(&e);
+            assert_eq!((pw, ph), (w, h));
+            assert!((59..=60).contains(&hz), "{w}x{h} at {hz} Hz");
+            // Separate digital sync, nonzero sync widths (drm_mode_detailed's checks).
+            assert_eq!(e[54 + 17] & 0x18, 0x18);
+            assert_ne!(e[54 + 9], 0);
+            assert_ne!(e[54 + 10] & 0xf, 0);
+            // The established timings: 640x480, 800x600, 1024x768 at 60 Hz.
+            assert_eq!(e[35..38], [0x21, 0x08, 0x00]);
+            // Wider reads give the same bytes, little-endian.
+            assert_eq!(
+                cpu.mmio_read(DISPLAY_BASE, 4),
+                u64::from(u32::from_le_bytes([e[0], e[1], e[2], e[3]]))
+            );
+        }
+        // An EDID's detailed timing holds no more than 4095 either way.
+        assert!(!cpu.set_display_preferred(4096, 1024));
+        let (w, h, _) = preferred_timing(&edid_read(&mut cpu));
+        assert_eq!((w, h), (4088, 2048), "the refused mode left the last one");
+        // Past the block, nothing.
+        assert_eq!(cpu.mmio_read(DISPLAY_BASE + 0x80, 1), 0);
+    }
+
+    #[test]
+    fn a_mode_the_display_cannot_hold_leaves_the_edid_as_it_was() {
+        let mut cpu = machine_with_display(FB_DEFAULT as u64);
+        assert!(cpu.set_display_preferred(1280, 800));
+        let before = edid_read(&mut cpu);
+        // 1920x1080 at 32 bits is more than half of 8 MiB.
+        for (w, h) in [
+            (1920, 1080),
+            (632, 480),
+            (640, 472),
+            (1284, 800),
+            (1280, 804),
+        ] {
+            assert!(!cpu.set_display_preferred(w, h), "{w}x{h}");
+            assert_eq!(edid_read(&mut cpu), before, "{w}x{h}");
+        }
+        // Nor does a machine without a display take one.
+        assert!(!Cpu::new(1 << 20).set_display_preferred(1024, 768));
+        // A refused mode on a display with no EDID leaves it with none.
+        let mut bare = machine_with_display(FB_DEFAULT as u64);
+        assert!(!bare.set_display_preferred(1920, 1080));
+        assert_eq!(edid_read(&mut bare), [0; 128]);
+    }
+
+    #[test]
+    fn the_display_reports_the_framebuffer_the_boot_chose() {
+        for fb_size in [FB_DEFAULT as u64, 16 << 20, 32 << 20, FB_MAX as u64] {
+            let mut cpu = machine_with_display(fb_size);
+            assert_eq!(
+                cpu.mmio_read(DISPLAY_BASE + 0x500 + 0xa * 2, 2),
+                fb_size >> 16
+            );
+            assert_eq!(cpu.display_memory(), Some(fb_size));
+            assert_eq!(cpu.framebuffer().map(<[u8]>::len), Some(fb_size as usize));
+            // The BAR sized by writing all ones answers this size.
+            cpu.port_out_wide(0xcf8, 4, u64::from(0x8000_0000u32 | 1 << 11 | 0x10));
+            cpu.port_out_wide(0xcfc, 4, 0xffff_ffff);
+            assert_eq!(
+                cpu.port_in_wide(0xcfc, 4) as u32,
+                !(fb_size as u32 - 1) | 0x8
+            );
+            // A snapshot keeps the size, and the bytes the default always gave.
+            let back = Cpu::restore(&cpu.snapshot()).expect("restores");
+            assert_eq!(back.display_memory(), Some(fb_size));
+        }
+        assert!(fb_size_ok(FB_DEFAULT) && fb_size_ok(FB_MAX));
+        assert!(!fb_size_ok(FB_MAX * 2) && !fb_size_ok(4 << 20) && !fb_size_ok(24 << 20));
+        // The host's monitor is not the machine's: a snapshot leaves it out.
+        let mut cpu = machine_with_display(FB_DEFAULT as u64);
+        let plain = cpu.snapshot();
+        assert!(cpu.set_display_preferred(1024, 768));
+        assert_eq!(cpu.snapshot(), plain);
     }
 
     #[test]
