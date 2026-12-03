@@ -152,6 +152,12 @@ chrome.runtime.onConnectExternal.addListener((port) => {
 
   // OPEN: open a raw TCPSocket to the destination; pump its reads back as RDATA.
   async function open(id, ip, port_) {
+    // Never the visitor's own network (privateIPv4, as the content role): a raw socket to a loopback, private,
+    // link-local or reserved address, or to port 0, fails as an unreachable host does.
+    if (privateIPv4(ip[0], ip[1]) || port_ === 0) {
+      send(frame(OP_FAILED, id));
+      return;
+    }
     try {
       const host = `${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}`;
       // Direct Sockets — the raw socket a tab cannot have, but the extension can.
