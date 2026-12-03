@@ -2802,6 +2802,16 @@ impl X64Workspace {
         self.cpu.refresh_display();
     }
 
+    /// Describe the machine's virtio-mmio devices in ACPI (a FADT and a DSDT of
+    /// `LNRO0005` devices), for a distribution's own kernel that ignores
+    /// `virtio_mmio.device=` on its command line (Debian's). Call it once, right
+    /// after a `bootWithInitrd*` and before the first `run`; boot such a guest with
+    /// `pci=noacpi`.
+    #[wasm_bindgen(js_name = describeDevicesInAcpi)]
+    pub fn describe_devices_in_acpi(&mut self) {
+        self.cpu.describe_devices_in_acpi();
+    }
+
     /// The mode the guest set on its display, `[width, height, bits per pixel,
     /// pixels a line, first line shown]`; `undefined` without a display or while
     /// it is off.
