@@ -2987,7 +2987,27 @@ impl Cpu {
                     .collect()
             })
             .unwrap_or_default();
-        let b = self.compile_page(&[start], frame, &held);
+        // With it, the other addresses of the page that are warm (a quarter
+        // as hot) and not compiled yet: one module for what would otherwise be
+        // several, each compiled and installed on its own a little later.
+        let mut roots = alloc::vec![start];
+        let page = start & !0xfff;
+        let warm = (self.jit_hot / 4).max(2);
+        let base = (page ^ (page >> 12)) as usize & (SLOTS - 1);
+        for off in 0..0x1000usize {
+            // The slots of the page's addresses: its offset XOR the page's bits.
+            let s = &self.jit_cache[(base ^ off) & (SLOTS - 1)];
+            if s.tag & !0xfff == page
+                && s.tag != start
+                && s.page == NO_BLOCK
+                && s.heat != REFUSED
+                && s.heat >= warm
+                && !held.contains(&s.tag)
+            {
+                roots.push(s.tag);
+            }
+        }
+        let b = self.compile_page(&roots, frame, &held);
         let Some(b) = b else {
             return false;
         };
