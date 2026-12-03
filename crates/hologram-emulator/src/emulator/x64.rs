@@ -1884,9 +1884,9 @@ impl Cpu {
     #[must_use]
     pub fn guest_nanos(&self) -> u64 {
         const TSC_HZ: u128 = (TSC_PER_STEP * TICK_DIV) as u128 * 1_193_182;
-        self.sys
-            .as_ref()
-            .map_or(0, |sys| (u128::from(sys.tsc) * 1_000_000_000 / TSC_HZ) as u64)
+        self.sys.as_ref().map_or(0, |sys| {
+            (u128::from(sys.tsc) * 1_000_000_000 / TSC_HZ) as u64
+        })
     }
 
     /// Advance the PIT (channel 0 + the channel-2 calibration gate) and the LAPIC
@@ -7506,13 +7506,26 @@ const K_JMP_RM: u8 = 23;
 const K_PUSH_RM: u8 = 24;
 /// `XCHG r/m, r` (`86`, `87`), and `XCHG rAX, r` (`91`..`97`) as `XCHG r, rAX`.
 const K_XCHG: u8 = 25;
-/// `TEST r/m, imm`, `NOT`, `NEG` (`F6`/`F7` `/0`..`/3`); `sub` is the `/` digit.
+/// `TEST r/m, imm`, `NOT`, `NEG`, `MUL`, `IMUL`, `DIV`, `IDIV` (`F6`/`F7`);
+/// `sub` is the `/` digit. `TEST AL/eAX, imm` (`A8`, `A9`) is `/0` on register 0.
 const K_GROUP3: u8 = 26;
 /// The shifts and rotates (`C0`, `C1`, `D0`..`D3`); `sub` is the `/` digit and
 /// `imm` the count, or [`SHIFT_BY_CL`].
 const K_SHIFT: u8 = 27;
 /// A shift's count is `CL`'s.
 const SHIFT_BY_CL: u64 = 0x100;
+/// `SETcc r/m8` (`0F 90`..`9F`); `sub` is the condition.
+const K_SETCC: u8 = 28;
+/// `CMOVcc r, r/m` (`0F 40`..`4F`); `sub` is the condition.
+const K_CMOV: u8 = 29;
+/// `IMUL r, r/m` (`0F AF`, `sub` 0) and `IMUL r, r/m, imm` (`69`, `6B`, `sub`
+/// 1, `imm` the immediate sign-extended).
+const K_IMUL: u8 = 30;
+/// `CBW`/`CWDE`/`CDQE` (`98`, `sub` 0) and `CWD`/`CDQ`/`CQO` (`99`, `sub` 1).
+const K_CVT: u8 = 31;
+/// `BSF` (`sub` 0), `BSR` (1), `TZCNT` (2) and `LZCNT` (3): `0F BC`, `0F BD`,
+/// the last two with `F3`.
+const K_BITSCAN: u8 = 32;
 
 /// The operand is a register.
 const M_REG: u8 = 0;
@@ -7622,6 +7635,8 @@ impl Fast {
         let mut i = 0usize;
         let mut rex = 0u8;
         let mut opsz = false;
+        // The last of `F3` and `F2` was `F3` (`step`'s `RepKind::Rep`).
+        let mut f3 = false;
         // The same prefix loop as `step`: REX ends it.
         for _ in 0..15 {
             if i >= 15 {
@@ -7629,7 +7644,9 @@ impl Fast {
             }
             match b[i] {
                 0x66 => opsz = true,
-                0xf3 | 0xf2 | 0x67 | 0xf0 | 0x2e | 0x36 | 0x3e | 0x26 => {}
+                0xf3 => f3 = true,
+                0xf2 => f3 = false,
+                0x67 | 0xf0 | 0x2e | 0x36 | 0x3e | 0x26 => {}
                 0x64 => f.seg = 1,
                 0x65 => f.seg = 2,
                 0x40..=0x4f => {
@@ -7950,6 +7967,53 @@ impl Fast {
                 end = i;
                 kind = K_XCHG;
             }
+            0xa8 | 0xa9 => {
+                // TEST AL/eAX, imm: group 3's TEST on register 0.
+                f.mode = M_REG;
+                f.rm = RAX as u8;
+                f.sub = 0;
+                if op == 0xa8 {
+                    f.size = 1;
+                    let Some(v) = take(i, 1) else { return };
+                    f.imm = v;
+                    end = i + 1;
+                } else {
+                    f.size = size;
+                    let Some((v, n)) = imm_z(i, size) else { return };
+                    f.imm = v;
+                    end = i + n;
+                }
+                f.dst = RAX as u8;
+                kind = K_GROUP3;
+            }
+            0x69 | 0x6b => {
+                let Some((at, rr)) = modrm(f, i) else { return };
+                riprel = rr;
+                f.size = size;
+                if op == 0x6b {
+                    let Some(v) = take(at, 1) else { return };
+                    f.imm = v as i8 as i64 as u64;
+                    end = at + 1;
+                } else if size == 2 {
+                    let Some(v) = take(at, 2) else { return };
+                    f.imm = v as i16 as i64 as u64;
+                    end = at + 2;
+                } else {
+                    let Some(v) = take(at, 4) else { return };
+                    f.imm = v as i32 as i64 as u64;
+                    end = at + 4;
+                }
+                f.sub = 1;
+                f.dst = f.reg;
+                kind = K_IMUL;
+            }
+            0x98 | 0x99 => {
+                f.size = size;
+                f.sub = op - 0x98;
+                f.dst = if op == 0x98 { RAX as u8 } else { RDX as u8 };
+                end = i;
+                kind = K_CVT;
+            }
             0xf6 | 0xf7 => {
                 let Some((at, rr)) = modrm(f, i) else { return };
                 riprel = rr;
@@ -7967,9 +8031,7 @@ impl Fast {
                         f.imm = v;
                         end = at + n;
                     }
-                    2 | 3 => end = at,
-                    // MUL, IMUL, DIV, IDIV: `step`.
-                    _ => return,
+                    _ => end = at,
                 }
                 f.dst = if f.mode == M_REG {
                     backing(f, f.rm, f.size)
@@ -8059,6 +8121,31 @@ impl Fast {
                         f.sub = if op2 & 1 == 0 { 1 } else { 2 };
                         f.dst = f.reg;
                         kind = if op2 < 0xbe { K_MOVZX } else { K_MOVSX };
+                    }
+                    0x40..=0x4f | 0xaf | 0xbc | 0xbd => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        f.size = size;
+                        f.dst = f.reg;
+                        (kind, f.sub) = match op2 {
+                            0xaf => (K_IMUL, 0),
+                            0xbc | 0xbd => (K_BITSCAN, (op2 - 0xbc) | u8::from(f3) << 1),
+                            _ => (K_CMOV, op2 - 0x40),
+                        };
+                    }
+                    0x90..=0x9f => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        f.size = 1;
+                        f.sub = op2 - 0x90;
+                        f.dst = if f.mode == M_REG {
+                            backing(f, f.rm, 1)
+                        } else {
+                            0
+                        };
+                        kind = K_SETCC;
                     }
                     // Multi-byte NOP and the hint NOPs (ENDBR64 is F3 0F 1E FA):
                     // `step` reads the ModRM and does nothing else.
@@ -8341,12 +8428,136 @@ impl Cpu {
                         let a = self.load_rm(rm, size);
                         self.store_rm(rm, size, !a & m);
                     }
-                    _ => {
+                    3 => {
                         let a = self.load_rm(rm, size) & m;
                         let r = a.wrapping_neg() & m;
                         self.flags_arith(0, a, r, size, true);
                         self.set(flag::CF, a != 0);
                         self.store_rm(rm, size, r);
+                    }
+                    // MUL, IMUL, DIV, IDIV, as `group3`: they write RAX and
+                    // RDX, so nothing is written when the operand faulted.
+                    sub => {
+                        let a = self.r[RAX] & m;
+                        let b = self.load_rm(rm, size) & m;
+                        if self.fault.is_none() {
+                            match sub {
+                                4 => self.store_mul_result(u128::from(a) * u128::from(b), size),
+                                5 => {
+                                    let p = i128::from(sign_extend(a, size))
+                                        * i128::from(sign_extend(b, size));
+                                    self.store_imul_result(p, size);
+                                }
+                                6 => {
+                                    let dividend = self.dividend(size);
+                                    let q = dividend.checked_div(u128::from(b));
+                                    match q {
+                                        Some(q) if q <= u128::from(m) => {
+                                            let r = dividend % u128::from(b);
+                                            self.store_div_result(q as u64, r as u64, size);
+                                        }
+                                        // #DE: `step` raises it, reading the
+                                        // operand again.
+                                        _ => {
+                                            self.rip = start;
+                                            return self.step().map(|()| false);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let divisor = i128::from(sign_extend(b, size));
+                                    let dividend = self.dividend_signed(size);
+                                    let bits = u32::from(size) * 8;
+                                    let q = dividend.checked_div(divisor);
+                                    match q {
+                                        Some(q)
+                                            if q >= -(1i128 << (bits - 1))
+                                                && q < (1i128 << (bits - 1)) =>
+                                        {
+                                            let r = dividend % divisor;
+                                            self.store_div_result(q as u64, r as u64, size);
+                                        }
+                                        // #DE: `step` raises it, reading the
+                                        // operand again.
+                                        _ => {
+                                            self.rip = start;
+                                            return self.step().map(|()| false);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            K_SETCC => {
+                let v = u64::from(self.cond(e.sub));
+                self.store_rm(rm, 1, v);
+            }
+            K_CMOV => {
+                let v = self.load_rm(rm, size);
+                let v = if self.cond(e.sub) {
+                    v
+                } else {
+                    self.r[reg] & Self::mask(size)
+                };
+                self.store_rm(Rm::Reg(reg), size, v);
+            }
+            K_IMUL => {
+                let m = Self::mask(size);
+                let (a, b) = if e.sub == 0 {
+                    (self.r[reg] & m, self.load_rm(rm, size))
+                } else {
+                    (self.load_rm(rm, size), e.imm)
+                };
+                let full = i128::from(sign_extend(a, size)) * i128::from(sign_extend(b & m, size));
+                let r = full as u64;
+                self.store_rm(Rm::Reg(reg), size, r & m);
+                self.set_imul_flags(full, r, size);
+            }
+            K_CVT => {
+                if e.sub == 0 {
+                    let v = match size {
+                        8 => self.r[RAX] as i32 as i64 as u64,
+                        2 => (self.r[RAX] as i8 as i16 as u16) as u64,
+                        _ => self.r[RAX] as i16 as i32 as u32 as u64,
+                    };
+                    self.store_rm(Rm::Reg(RAX), size, v);
+                } else {
+                    let ext = if Self::sign(self.r[RAX], size) {
+                        Self::mask(size)
+                    } else {
+                        0
+                    };
+                    self.store_rm(Rm::Reg(RDX), size, ext);
+                }
+            }
+            K_BITSCAN => {
+                let v = self.load_rm(rm, size) & Self::mask(size);
+                let bits = u32::from(size) * 8;
+                match e.sub {
+                    0 | 1 => {
+                        self.set(flag::ZF, v == 0);
+                        if v != 0 {
+                            let idx = if e.sub == 0 {
+                                v.trailing_zeros()
+                            } else {
+                                63 - v.leading_zeros()
+                            };
+                            self.store_rm(Rm::Reg(reg), size, u64::from(idx));
+                        }
+                    }
+                    _ => {
+                        let r = if v == 0 {
+                            bits
+                        } else if e.sub == 2 {
+                            v.trailing_zeros()
+                        } else {
+                            v.leading_zeros() - (64 - bits)
+                        };
+                        self.store_rm(Rm::Reg(reg), size, u64::from(r));
+                        self.set(flag::CF, v == 0);
+                        self.set(flag::ZF, r == 0);
                     }
                 }
             }

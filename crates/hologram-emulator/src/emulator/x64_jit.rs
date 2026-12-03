@@ -32,10 +32,14 @@
 //! instruction followed by a logic one has its flags worked out first.
 //!
 //! **What is covered.** `MOV`, `ADD`, `OR`, `AND`, `SUB`, `XOR`, `CMP`, `TEST`,
-//! the zero and sign extensions, `LEA`, `PUSH`, `POP`, `NOP`, and as a block's
-//! last instruction `Jcc`, `JMP`, `CALL` and `RET`. Not covered: `ADC`/`SBB`,
-//! the high-byte registers, and `FS`/`GS` operands; a block ends before the
-//! first instruction it does not cover.
+//! the zero and sign extensions, `LEA`, `PUSH`, `POP`, `NOP`, `INC`, `DEC`,
+//! `XCHG`, `NOT`, `NEG`, the shifts of 32 and 64 bits, `SETcc`, `CMOVcc`,
+//! `IMUL`, `MUL`, `DIV`/`IDIV` of 32 and 64 bits (a block stops before one
+//! that could fault, or needs a 128-bit dividend), `CBW`..`CQO`,
+//! `BSF`/`BSR`/`TZCNT`/`LZCNT`, the high-byte registers, `FS`/`GS` operands, and
+//! as a block's last instruction `Jcc`, `JMP`, `CALL` and `RET`. Not covered:
+//! `ADC`/`SBB`, and everything the fast path does not decode; a block ends
+//! before the first instruction it does not cover.
 //!
 //! **Who runs a block.** Something that can instantiate WebAssembly: a
 //! [`BlockHost`]. In a browser that is the page. Here, for the tests, it is a
@@ -256,6 +260,9 @@ const L_C: u32 = 14;
 const L_G0: u32 = 15;
 /// (i32) The function's answer, while its exit writes the registers back.
 const L_RET: u32 = 31;
+/// (i64) Scratch: a wide product's partial sums, a high half, a remainder.
+const L_T0: u32 = 32;
+const L_T1: u32 = 33;
 
 /// What a block reports of the last instruction it ran, as `step_fast` would
 /// leave it: bit 0 its REX prefix, bits 1-2 its segment prefix.
@@ -598,6 +605,114 @@ impl Code {
             self.or();
         }
         self.set(L_G0 + u32::from(n));
+    }
+    /// Push register operand `n` of `e`, `size` bytes, as `step_fast` reads
+    /// it: without REX, byte registers 4 to 7 are AH, CH, DH and BH, bits 8
+    /// to 15 of registers 0 to 3.
+    fn opreg(&mut self, e: &Fast, n: u8, size: u8) {
+        if high(e, n, size) {
+            self.reg(n - 4, 8);
+            self.const64(8);
+            self.shr_u();
+            self.const64(0xff);
+            self.and();
+        } else {
+            self.reg(n, size);
+        }
+    }
+    /// Store local `from`, already cut to `size` bytes, in register operand
+    /// `n` of `e`, as [`Cpu::store_rm`] does (AH to BH as [`Code::opreg`]).
+    fn set_opreg(&mut self, e: &Fast, n: u8, size: u8, from: u32) {
+        if high(e, n, size) {
+            let r = n - 4;
+            self.used |= 1 << r;
+            self.written |= 1 << r;
+            self.get(L_G0 + u32::from(r));
+            self.const64(!0xff00);
+            self.and();
+            self.get(from);
+            self.const64(8);
+            self.shl();
+            self.or();
+            self.set(L_G0 + u32::from(r));
+        } else {
+            self.set_reg(n, size, from);
+        }
+    }
+    /// The value on the stack, its low `size` bytes taken as signed, to 64 bits.
+    fn sext(&mut self, size: u8) {
+        match size {
+            1 => self.op(0xc2), // i64.extend8_s
+            2 => self.op(0xc3), // i64.extend16_s
+            4 => self.op(0xc4), // i64.extend32_s
+            _ => {}
+        }
+    }
+    fn mul(&mut self) {
+        self.op(0x7e);
+    }
+    /// Push the high 64 bits of the 128-bit product of `L_A` and `L_B`,
+    /// unsigned or signed, from four 32-bit partial products (in `L_T0`, `L_T1`).
+    fn mulhi(&mut self, signed: bool) {
+        let lo = |c: &mut Code, l: u32| {
+            c.get(l);
+            c.const64(0xffff_ffff);
+            c.and();
+        };
+        let hi = |c: &mut Code, l: u32| {
+            c.get(l);
+            c.const64(32);
+            c.shr_u();
+        };
+        // t = alo * blo
+        lo(self, L_A);
+        lo(self, L_B);
+        self.mul();
+        self.set(L_T0);
+        // u = ahi * blo + (t >> 32)
+        hi(self, L_A);
+        lo(self, L_B);
+        self.mul();
+        hi(self, L_T0);
+        self.add();
+        self.set(L_T1);
+        // v = alo * bhi + (u & 0xffffffff)
+        lo(self, L_A);
+        hi(self, L_B);
+        self.mul();
+        lo(self, L_T1);
+        self.add();
+        self.set(L_T0);
+        // ahi * bhi + (u >> 32) + (v >> 32)
+        hi(self, L_A);
+        hi(self, L_B);
+        self.mul();
+        hi(self, L_T1);
+        self.add();
+        hi(self, L_T0);
+        self.add();
+        if signed {
+            // Less b where a is negative, and a where b is.
+            for (x, y) in [(L_B, L_A), (L_A, L_B)] {
+                self.get(x);
+                self.get(y);
+                self.const64(63);
+                self.op(0x87); // i64.shr_s
+                self.and();
+                self.sub();
+            }
+        }
+    }
+    /// `rflags` with the bits of `clear` cleared, then the i64 `bits` pushes ORed in.
+    fn put_flags(&mut self, clear: u64, bits: impl FnOnce(&mut Code)) {
+        self.get(L_STATE);
+        self.get(L_STATE);
+        self.load64(STATE_RFLAGS);
+        self.const64(!clear);
+        self.and();
+        bits(self);
+        self.or();
+        self.store64(STATE_RFLAGS);
     }
 
     /// Work out the flags of the pending instruction into `rflags`, as
@@ -973,7 +1088,7 @@ impl Code {
     /// address in `L_ADDR`.
     fn load_rm(&mut self, e: &Fast, size: u8, here: Here) {
         if e.mode == M_REG {
-            self.reg(e.rm, size);
+            self.opreg(e, e.rm, size);
         } else {
             self.address(e);
             self.read(size, here);
@@ -983,7 +1098,7 @@ impl Code {
     /// already in `L_ADDR`.
     fn store_rm(&mut self, e: &Fast, size: u8, from: u32, here: Here) {
         if e.mode == M_REG {
-            self.set_reg(e.rm, size, from);
+            self.set_opreg(e, e.rm, size, from);
         } else {
             self.write(size, from, here);
         }
@@ -1062,28 +1177,27 @@ fn ends_piece(kind: u8) -> bool {
     matches!(kind, K_JCC | K_JMP | K_CALL | K_RET | K_CALL_RM | K_JMP_RM)
 }
 
+/// Whether register operand `n` of `e`, `size` bytes, is AH, CH, DH or BH: a
+/// byte register 4..8 without REX.
+fn high(e: &Fast, n: u8, size: u8) -> bool {
+    size == 1 && !e.rex && (4..8).contains(&n)
+}
+
 /// Whether the instruction is one a block can hold.
 fn covers(e: &Fast) -> bool {
-    // AH, CH, DH or BH: a byte register 4..8 without REX.
-    let high = |n: u8, size: u8| size == 1 && !e.rex && (4..8).contains(&n);
-    let high_rm = |size: u8| e.mode == M_REG && high(e.rm, size);
     let alu = matches!(e.sub, 0 | 1 | 4 | 5 | 6 | 7);
     match e.kind {
         K_NOP | K_JCC | K_JMP | K_CALL | K_RET | K_PUSH | K_POP => true,
-        K_ALU_RM_R | K_ALU_R_RM => alu && !high(e.reg, e.size) && !high_rm(e.size),
-        K_ALU_RM_IMM => alu && !high_rm(e.size),
-        K_ALU_ACC_IMM => alu,
-        K_TEST_RM_R | K_MOV_RM_R | K_MOV_R_RM => !high(e.reg, e.size) && !high_rm(e.size),
-        K_MOV_R_IMM => !high(e.reg, e.size),
-        K_MOV_RM_IMM => !high_rm(e.size),
+        K_ALU_RM_R | K_ALU_R_RM | K_ALU_RM_IMM | K_ALU_ACC_IMM => alu,
+        K_TEST_RM_R | K_MOV_RM_R | K_MOV_R_RM | K_MOV_R_IMM | K_MOV_RM_IMM => true,
         K_LEA => e.mode != M_REG,
-        K_MOVZX | K_MOVSX => !high_rm(e.sub),
-        K_MOVSXD => true,
-        K_INCDEC | K_PUSH_RM | K_CALL_RM | K_JMP_RM => true,
-        K_XCHG => !high(e.reg, e.size) && !high_rm(e.size),
-        K_GROUP3 => !high_rm(e.size),
+        K_MOVZX | K_MOVSX | K_MOVSXD => true,
+        K_INCDEC | K_PUSH_RM | K_CALL_RM | K_JMP_RM | K_XCHG => true,
+        // DIV and IDIV of 32 or 64 bits only.
+        K_GROUP3 => e.sub < 6 || matches!(e.size, 4 | 8),
         // SHL/SAL, SHR, SAR of 32 or 64 bits (8- and 16-bit counts can pass the width).
         K_SHIFT => matches!(e.sub, 0 | 1 | 4..=7) && matches!(e.size, 4 | 8),
+        K_SETCC | K_CMOV | K_IMUL | K_CVT | K_BITSCAN => true,
         _ => false,
     }
 }
@@ -1099,13 +1213,13 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 K_ALU_RM_R => {
                     c.load_rm(e, size, at);
                     c.set(L_A);
-                    c.reg(e.reg, size);
+                    c.opreg(e, e.reg, size);
                     c.set(L_B);
                 }
                 K_ALU_R_RM => {
                     c.load_rm(e, size, at);
                     c.set(L_B);
-                    c.reg(e.reg, size);
+                    c.opreg(e, e.reg, size);
                     c.set(L_A);
                 }
                 K_ALU_RM_IMM => {
@@ -1125,7 +1239,7 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
             if e.sub != 7 {
                 match e.kind {
                     K_ALU_RM_R | K_ALU_RM_IMM => c.store_rm(e, size, L_R, at),
-                    K_ALU_R_RM => c.set_reg(e.reg, size, L_R),
+                    K_ALU_R_RM => c.set_opreg(e, e.reg, size, L_R),
                     _ => c.set_reg(RAX as u8, size, L_R),
                 }
             }
@@ -1134,14 +1248,14 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
         K_TEST_RM_R => {
             c.load_rm(e, size, at);
             c.set(L_A);
-            c.reg(e.reg, size);
+            c.opreg(e, e.reg, size);
             c.set(L_B);
             // TEST is AND with the result thrown away.
             c.alu(4, size, at.pending);
             here.pending = c.alu_done(4, size);
         }
         K_MOV_RM_R => {
-            c.reg(e.reg, size);
+            c.opreg(e, e.reg, size);
             c.set(L_R);
             if e.mode != M_REG {
                 c.address(e);
@@ -1151,12 +1265,12 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
         K_MOV_R_RM => {
             c.load_rm(e, size, at);
             c.set(L_R);
-            c.set_reg(e.reg, size, L_R);
+            c.set_opreg(e, e.reg, size, L_R);
         }
         K_MOV_R_IMM => {
             c.const64(e.imm & Cpu::mask(size));
             c.set(L_R);
-            c.set_reg(e.reg, size, L_R);
+            c.set_opreg(e, e.reg, size, L_R);
         }
         K_MOV_RM_IMM => {
             c.const64(e.imm & Cpu::mask(size));
@@ -1261,10 +1375,10 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
         K_XCHG => {
             c.load_rm(e, size, at);
             c.set(L_A);
-            c.reg(e.reg, size);
+            c.opreg(e, e.reg, size);
             c.set(L_B);
             c.store_rm(e, size, L_B, at);
-            c.set_reg(e.reg, size, L_A);
+            c.set_opreg(e, e.reg, size, L_A);
         }
         K_GROUP3 => match e.sub {
             0 | 1 => {
@@ -1283,7 +1397,7 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 c.set(L_R);
                 c.store_rm(e, size, L_R, at);
             }
-            _ => {
+            3 => {
                 // NEG is 0 - a, flags and all: CF is 0 < a.
                 c.load_rm(e, size, at);
                 c.set(L_B);
@@ -1293,7 +1407,322 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 c.store_rm(e, size, L_R, at);
                 here.pending = c.alu_done(5, size);
             }
+            4 | 5 => {
+                // MUL and IMUL: rDX:rAX (AX for a byte) = rAX * r/m; CF and
+                // OF say the high half is more than the low half's extension.
+                let signed = e.sub == 5;
+                let bits = u64::from(size) * 8;
+                c.load_rm(e, size, at);
+                if signed {
+                    c.sext(size);
+                }
+                c.set(L_B);
+                c.reg(RAX as u8, size);
+                if signed {
+                    c.sext(size);
+                }
+                c.set(L_A);
+                c.get(L_A);
+                c.get(L_B);
+                c.mul();
+                c.set(L_R);
+                if size == 8 {
+                    c.mulhi(signed);
+                    c.set(L_T0);
+                    c.get(L_T0);
+                    if signed {
+                        c.get(L_R);
+                        c.const64(63);
+                        c.op(0x87); // i64.shr_s
+                    } else {
+                        c.const64(0);
+                    }
+                    c.op(0x52); // i64.ne
+                    c.set(L_C);
+                    c.set_reg(RAX as u8, 8, L_R);
+                    c.set_reg(RDX as u8, 8, L_T0);
+                } else {
+                    if signed {
+                        c.get(L_R);
+                        c.mask(size);
+                        c.sext(size);
+                        c.get(L_R);
+                    } else {
+                        c.get(L_R);
+                        c.const64(bits);
+                        c.shr_u();
+                        c.const64(0);
+                    }
+                    c.op(0x52); // i64.ne
+                    c.set(L_C);
+                    if size == 1 {
+                        c.get(L_R);
+                        c.mask(2);
+                        c.set(L_R);
+                        c.set_reg(RAX as u8, 2, L_R);
+                    } else {
+                        c.get(L_R);
+                        c.const64(bits);
+                        c.shr_u();
+                        c.mask(size);
+                        c.set(L_T0);
+                        c.get(L_R);
+                        c.mask(size);
+                        c.set(L_R);
+                        c.set_reg(RAX as u8, size, L_R);
+                        c.set_reg(RDX as u8, size, L_T0);
+                    }
+                }
+                c.flags(at.pending);
+                here.pending = Pending::None;
+                c.put_flags(flag::CF | flag::OF, |c| {
+                    c.get(L_C);
+                    c.op(0xad); // i64.extend_i32_u
+                    c.const64(flag::CF | flag::OF);
+                    c.mul();
+                });
+            }
+            _ => {
+                // DIV and IDIV of 32 or 64 bits, when the quotient is sure to
+                // fit (else the block stops before it, and the interpreter
+                // raises #DE or divides 128 bits). No flag changes.
+                let signed = e.sub == 7;
+                c.load_rm(e, size, at);
+                if signed {
+                    c.sext(size);
+                }
+                c.set(L_B);
+                let (div, rem) = if signed { (0x7f, 0x81) } else { (0x80, 0x82) };
+                // The divisor is not 0.
+                c.get(L_B);
+                c.const64(0);
+                c.op(0x52); // i64.ne
+                if size == 8 {
+                    c.reg(RAX as u8, 8);
+                    c.set(L_A);
+                    // rDX is rAX's extension, and not i64::MIN / -1.
+                    c.reg(RDX as u8, 8);
+                    if signed {
+                        c.get(L_A);
+                        c.const64(63);
+                        c.op(0x87); // i64.shr_s
+                    } else {
+                        c.const64(0);
+                    }
+                    c.op(0x51); // i64.eq
+                    c.op(0x71); // i32.and
+                    if signed {
+                        c.get(L_A);
+                        c.const64(1 << 63);
+                        c.op(0x52);
+                        c.get(L_B);
+                        c.const64(u64::MAX);
+                        c.op(0x52);
+                        c.op(0x72); // i32.or
+                        c.op(0x71);
+                    }
+                    c.stop_unless(at);
+                } else {
+                    // The dividend: EDX:EAX.
+                    c.reg(RDX as u8, 4);
+                    c.const64(32);
+                    c.shl();
+                    c.reg(RAX as u8, 4);
+                    c.or();
+                    c.set(L_A);
+                    if signed {
+                        // Not i64::MIN / -1, which WebAssembly traps on.
+                        c.get(L_A);
+                        c.const64(1 << 63);
+                        c.op(0x52);
+                        c.get(L_B);
+                        c.const64(u64::MAX);
+                        c.op(0x52);
+                        c.op(0x72);
+                        c.op(0x71);
+                    } else {
+                        // EDX below the divisor: the quotient fits 32 bits.
+                        c.reg(RDX as u8, 4);
+                        c.get(L_B);
+                        c.op(0x54); // i64.lt_u
+                        c.op(0x71);
+                    }
+                    c.stop_unless(at);
+                }
+                c.get(L_A);
+                c.get(L_B);
+                c.op(div);
+                c.set(L_R);
+                if signed && size == 4 {
+                    // The quotient fits 32 bits.
+                    c.get(L_R);
+                    c.sext(4);
+                    c.get(L_R);
+                    c.op(0x51);
+                    c.stop_unless(at);
+                }
+                c.get(L_A);
+                c.get(L_B);
+                c.op(rem);
+                c.mask(size);
+                c.set(L_T0);
+                c.get(L_R);
+                c.mask(size);
+                c.set(L_R);
+                c.set_reg(RAX as u8, size, L_R);
+                c.set_reg(RDX as u8, size, L_T0);
+            }
         },
+        K_SETCC => {
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            c.cond(e.sub);
+            c.op(0xad); // i64.extend_i32_u
+            c.set(L_R);
+            if e.mode != M_REG {
+                c.address(e);
+            }
+            c.store_rm(e, 1, L_R, at);
+        }
+        K_CMOV => {
+            // The source is read whatever the condition, and the destination
+            // written: a false one still clears a 32-bit register's upper half.
+            c.load_rm(e, size, at);
+            c.set(L_B);
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            c.get(L_B);
+            c.reg(e.reg, size);
+            c.cond(e.sub);
+            c.op(0x1b); // select
+            c.set(L_R);
+            c.set_reg(e.reg, size, L_R);
+        }
+        K_IMUL => {
+            // IMUL r, r/m (and r, r/m, imm): only CF and OF change, set when the
+            // product does not fit the operand size.
+            c.load_rm(e, size, at);
+            c.sext(size);
+            c.set(L_A);
+            if e.sub == 0 {
+                c.reg(e.reg, size);
+                c.sext(size);
+            } else {
+                c.const64(e.imm);
+            }
+            c.set(L_B);
+            c.get(L_A);
+            c.get(L_B);
+            c.mul();
+            c.set(L_R);
+            if size == 8 {
+                c.mulhi(true);
+                c.get(L_R);
+                c.const64(63);
+                c.op(0x87); // i64.shr_s
+            } else {
+                c.get(L_R);
+                c.mask(size);
+                c.sext(size);
+                c.get(L_R);
+            }
+            c.op(0x52); // i64.ne
+            c.set(L_C);
+            c.get(L_R);
+            c.mask(size);
+            c.set(L_R);
+            c.set_reg(e.reg, size, L_R);
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            c.put_flags(flag::CF | flag::OF, |c| {
+                c.get(L_C);
+                c.op(0xad);
+                c.const64(flag::CF | flag::OF);
+                c.mul();
+            });
+        }
+        K_CVT => {
+            c.reg(RAX as u8, 8);
+            if e.sub == 0 {
+                // CBW, CWDE, CDQE: rAX from its lower half, sign-extended.
+                c.sext(size / 2);
+                c.mask(size);
+                c.set(L_R);
+                c.set_reg(RAX as u8, size, L_R);
+            } else {
+                // CWD, CDQ, CQO: rDX all rAX's sign.
+                c.const64(64 - u64::from(size) * 8);
+                c.shl();
+                c.const64(63);
+                c.op(0x87); // i64.shr_s
+                c.mask(size);
+                c.set(L_R);
+                c.set_reg(RDX as u8, size, L_R);
+            }
+        }
+        K_BITSCAN => {
+            let bits = u64::from(size) * 8;
+            c.load_rm(e, size, at);
+            c.set(L_B);
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            if e.sub < 2 {
+                // BSF, BSR: ZF says the source is 0, and then the destination
+                // is left as it was.
+                c.put_flags(flag::ZF, |c| {
+                    c.get(L_B);
+                    c.op(0x50); // i64.eqz
+                    c.op(0xad);
+                    c.const64(6);
+                    c.shl();
+                });
+                c.get(L_B);
+                c.const64(0);
+                c.op(0x52); // i64.ne
+                c.op(0x04); // if
+                c.op(0x40);
+                if e.sub == 0 {
+                    c.get(L_B);
+                    c.op(0x7a); // i64.ctz
+                } else {
+                    c.const64(63);
+                    c.get(L_B);
+                    c.op(0x79); // i64.clz
+                    c.sub();
+                }
+                c.set(L_R);
+                c.set_reg(e.reg, size, L_R);
+                c.op(0x0b); // end
+            } else {
+                // TZCNT, LZCNT: the width for a source of 0; CF says it was 0,
+                // ZF that the count is.
+                c.get(L_B);
+                if e.sub == 2 {
+                    if size < 8 {
+                        c.const64(1 << bits);
+                        c.or();
+                    }
+                    c.op(0x7a); // i64.ctz
+                } else {
+                    c.op(0x79); // i64.clz
+                    c.const64(64 - bits);
+                    c.sub();
+                }
+                c.set(L_R);
+                c.set_reg(e.reg, size, L_R);
+                c.put_flags(flag::CF | flag::ZF, |c| {
+                    c.get(L_B);
+                    c.op(0x50); // i64.eqz
+                    c.op(0xad);
+                    c.get(L_R);
+                    c.op(0x50);
+                    c.op(0xad);
+                    c.const64(6);
+                    c.shl();
+                    c.or();
+                });
+            }
+        }
         K_SHIFT if e.sub <= 1 => {
             // ROL and ROR, as `shift_rotate`: the count is cut to 5 or 6 bits
             // (so it is below the width); a count of 0 changes nothing but
@@ -1826,7 +2255,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
 
     // The module around the one function.
     let mut body = Code::new();
-    body.uleb(4); // four runs of locals:
+    body.uleb(5); // five runs of locals:
     body.uleb(7); //   seven i64
     body.op(0x7e);
     body.uleb(4); //   four i32
@@ -1835,6 +2264,8 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     body.op(0x7e);
     body.uleb(1); //   the answer, i32
     body.op(0x7f);
+    body.uleb(2); //   two scratch i64
+    body.op(0x7e);
     // The registers it uses, in.
     for n in 0..16u32 {
         if c.used & 1 << n != 0 {
@@ -3082,7 +3513,119 @@ mod tests {
         };
         let sized = |op: u8, width: u64| if width == 0 { op & !1 } else { op };
         let imm_len = |width: u64| [1usize, 2, 4, 4][width as usize];
-        match rng.below(25) {
+        match rng.below(36) {
+            25 => {
+                // SETcc r/m8: without REX any of AL..BL and AH..BH.
+                let cc = rng.below(16) as u8;
+                if !memory && rng.below(2) == 0 {
+                    out.extend([0x0f, 0x90 | cc, 0xc0 | rng.below(8) as u8]);
+                } else {
+                    lead(out, 0, rm_ext, 0);
+                    out.extend([0x0f, 0x90 | cc, md_rm]);
+                    out.extend(&tail);
+                }
+            }
+            26 => {
+                // CMOVcc r, r/m.
+                let width = width.max(1);
+                lead(out, reg, rm_ext, width);
+                out.extend([0x0f, 0x40 | rng.below(16) as u8, md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            27 => {
+                // IMUL r, r/m; IMUL r, r/m, imm16/32; IMUL r, r/m, imm8.
+                let width = width.max(1);
+                lead(out, reg, rm_ext, width);
+                let modrm = md_rm | (reg & 7) << 3;
+                match rng.below(3) {
+                    0 => {
+                        out.extend([0x0f, 0xaf, modrm]);
+                        out.extend(&tail);
+                    }
+                    1 => {
+                        out.extend([0x69, modrm]);
+                        out.extend(&tail);
+                        out.extend(&imm[..imm_len(width)]);
+                    }
+                    _ => {
+                        out.extend([0x6b, modrm]);
+                        out.extend(&tail);
+                        out.push(imm[0]);
+                    }
+                }
+            }
+            28 => {
+                // CBW, CWDE, CDQE; CWD, CDQ, CQO.
+                lead(out, 0, 0, width.max(1));
+                out.push(0x98 + rng.below(2) as u8);
+            }
+            29 => {
+                // BSF, BSR, and with F3 TZCNT, LZCNT.
+                let width = width.max(1);
+                if rng.below(2) == 0 {
+                    out.push(0xf3);
+                }
+                lead(out, reg, rm_ext, width);
+                out.extend([0x0f, 0xbc + rng.below(2) as u8, md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            30 => {
+                // TEST AL/AX/EAX/RAX, imm.
+                lead(out, 0, 0, width);
+                out.push(if width == 0 { 0xa8 } else { 0xa9 });
+                out.extend(&imm[..imm_len(width)]);
+            }
+            31 | 32 => {
+                // MUL, IMUL, DIV, IDIV: after zeroing rDX, or extending rAX
+                // into it, or neither (when a division may fault).
+                match rng.below(3) {
+                    0 => out.extend([0x31, 0xd2]), // xor edx, edx
+                    1 => out.extend([0x48, 0x99]), // cqo
+                    _ => {}
+                }
+                lead(out, 0, rm_ext, width);
+                out.extend([sized(0xf7, width), md_rm | (4 + rng.below(4) as u8) << 3]);
+                out.extend(&tail);
+            }
+            33 | 34 => {
+                // Byte operations without REX: registers AL..BL and AH..BH.
+                let r = rng.below(8) as u8;
+                let modrm = if memory {
+                    md_rm | r << 3
+                } else {
+                    0xc0 | r << 3 | rng.below(8) as u8
+                };
+                let tail: &[u8] = if memory { &tail } else { &[] };
+                let with = |modrm: u8, digit: u8| (modrm & !0x38) | digit << 3;
+                match rng.below(9) {
+                    0 => out.extend([alu << 3, modrm]),
+                    1 => out.extend([alu << 3 | 2, modrm]),
+                    2 => out.extend([0x84, modrm]),
+                    3 => out.extend([0x88, modrm]),
+                    4 => out.extend([0x8a, modrm]),
+                    5 => out.extend([0x86, modrm]),
+                    6 => {
+                        out.extend([0xb0 | r, imm[0]]);
+                        return;
+                    }
+                    7 => {
+                        // TEST imm8, NOT, NEG, MUL, IMUL.
+                        let digit = rng.pick(&[0u8, 2, 3, 4, 5]);
+                        out.extend([0xf6, with(modrm, digit)]);
+                        out.extend(tail);
+                        if digit == 0 {
+                            out.push(imm[0]);
+                        }
+                        return;
+                    }
+                    _ => {
+                        // MOVZX/MOVSX into EAX..EBX or EBP.
+                        let d = rng.pick(&[0u8, 1, 2, 3, 5]);
+                        out.extend([0x0f, rng.pick(&[0xb6, 0xbe]), with(modrm, d)]);
+                    }
+                }
+                out.extend(tail);
+            }
             21..=23 => {
                 // SHL, SHR, SAR, SAL (and ROL/ROR, which a block leaves to the
                 // interpreter): by 1, by an immediate of any count, or by CL.
@@ -3333,35 +3876,39 @@ mod tests {
         cpu
     }
 
-    /// Generated programs, each run twice from the same start: by the
-    /// interpreter alone, and with compiled blocks. After every stretch of
-    /// steps the two machines must be the same in every register, every flag
-    /// and every byte of memory, having run the same number of instructions.
+    /// Generated programs, each run three times from the same start: by
+    /// `step` alone, by the interpreter with its fast path, and with compiled
+    /// blocks. After every stretch of steps the machines must be the same in
+    /// every register, every flag and every byte of memory, having run the
+    /// same number of instructions.
     #[test]
     fn a_machine_with_compiled_blocks_is_the_machine_without_them() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let (mut compiled, mut total) = (0u64, 0u64);
-        for case in 0..300 {
+        for case in 0..600 {
             let code = program(&mut rng);
             let seed = rng.next() | 1;
+            let mut slow = machine(&code, seed, 60);
+            slow.set_fast_path(false);
             let mut plain = machine(&code, seed, 60);
             let mut blocks = machine(&code, seed, 60);
             blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
             for stretch in 0.. {
                 // Odd-sized stretches, so blocks meet the budget's end.
                 let steps = 1 + rng.below(700);
-                let (a, b) = (plain.run(steps), blocks.run(steps));
-                let what = format!("case {case}, stretch {stretch}, code {code:02x?}");
-                assert_eq!(a, b, "{what}");
-                assert_eq!(plain.insns, blocks.insns, "instructions run: {what}");
-                assert_eq!(plain.r, blocks.r, "registers: {what}");
-                assert_eq!(plain.rip, blocks.rip, "rip: {what}");
-                assert_eq!(plain.rflags, blocks.rflags, "flags: {what}");
-                assert!(plain.ram == blocks.ram, "memory: {what}");
-                assert_eq!(
-                    plain.rex_present, blocks.rex_present,
-                    "the REX note: {what}"
-                );
+                let (s, a, b) = (slow.run(steps), plain.run(steps), blocks.run(steps));
+                for (other, halt, by) in [(&slow, s, "step"), (&blocks, b, "blocks")] {
+                    let what = format!(
+                        "{by} against the fast path: case {case}, stretch {stretch}, code {code:02x?}"
+                    );
+                    assert_eq!(a, halt, "{what}");
+                    assert_eq!(plain.insns, other.insns, "instructions run: {what}");
+                    assert_eq!(plain.r, other.r, "registers: {what}");
+                    assert_eq!(plain.rip, other.rip, "rip: {what}");
+                    assert_eq!(plain.rflags, other.rflags, "flags: {what}");
+                    assert!(plain.ram == other.ram, "memory: {what}");
+                    assert_eq!(plain.rex_present, other.rex_present, "the REX note: {what}");
+                }
                 if a != Halt::OutOfBudget || stretch > 400 {
                     break;
                 }
