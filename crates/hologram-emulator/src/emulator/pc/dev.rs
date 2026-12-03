@@ -284,9 +284,9 @@ impl Pit {
             let c = (v >> 6) as usize;
             if c == 3 {
                 // Read-back: latch the counts of the selected counters.
-                for i in 0..3 {
+                for (i, ch) in self.ch.iter_mut().enumerate().take(3) {
                     if v & (2 << i) != 0 && v & 0x20 == 0 {
-                        self.ch[i].latched = Some(self.ch[i].count(now));
+                        ch.latched = Some(ch.count(now));
                     }
                 }
                 return;
@@ -689,8 +689,8 @@ impl Vga {
             latch: [0; 4],
         };
         v.reset_palette();
-        for i in 0..16 {
-            v.attr[i] = i as u8;
+        for (i, a) in v.attr.iter_mut().take(16).enumerate() {
+            *a = i as u8;
         }
         v.crtc[0x0a] = 0x0d;
         v.crtc[0x0b] = 0x0e;
@@ -996,8 +996,8 @@ impl Vga {
                 let o = (start + y * pitch + xs / 8) & 0xffff;
                 let bit = 7 - (xs & 7);
                 let mut c = 0u8;
-                for p in 0..4 {
-                    c |= ((self.planes[p][o] >> bit) & 1) << p;
+                for (p, plane) in self.planes.iter().enumerate().take(4) {
+                    c |= ((plane[o] >> bit) & 1) << p;
                 }
                 let pal = self.attr[(c & 0x0f) as usize] & 0x3f;
                 px.extend_from_slice(&self.rgb(pal));
@@ -1009,9 +1009,9 @@ impl Vga {
     /// The palette of the 16-colour and text modes: the 64 EGA colours in the
     /// DAC and the standard attribute map onto them.
     pub fn load_ega_palette(&mut self) {
-        for i in 0..64usize {
+        for (i, d) in self.dac.iter_mut().take(64).enumerate() {
             let c = |hi: usize, lo: usize| ((i >> hi) & 1) as u8 * 42 + ((i >> lo) & 1) as u8 * 21;
-            self.dac[i] = [c(2, 5), c(1, 4), c(0, 3)];
+            *d = [c(2, 5), c(1, 4), c(0, 3)];
         }
         const ATTR: [u8; 16] = [
             0, 1, 2, 3, 4, 5, 0x14, 7, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,

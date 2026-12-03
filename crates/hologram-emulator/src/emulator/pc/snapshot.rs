@@ -123,13 +123,13 @@ fn save_cpu(c: &Cpu, w: &mut W) {
 
 fn load_cpu(r: &mut Rd) -> Option<Cpu> {
     let mut c = Cpu::new();
-    for i in 0..8 {
-        c.r[i] = r.u32()?;
+    for reg in c.r.iter_mut().take(8) {
+        *reg = r.u32()?;
     }
     c.ip = r.u32()?;
     c.flags = r.u32()?;
-    for i in 0..6 {
-        c.seg[i] = Seg {
+    for seg in c.seg.iter_mut().take(6) {
+        *seg = Seg {
             sel: r.u16()?,
             base: r.u32()?,
             limit: r.u32()?,
@@ -278,8 +278,8 @@ impl Vga {
         self.attr_idx = r.u8()?;
         self.misc = r.u8()?;
         self.mode = r.u8()?;
-        for i in 0..256 {
-            self.dac[i].copy_from_slice(r.take(3)?);
+        for d in self.dac.iter_mut().take(256) {
+            d.copy_from_slice(r.take(3)?);
         }
         let flip = r.b()?;
         let dw = r.u8()?;
@@ -508,8 +508,8 @@ impl Machine {
             s: Pic8259::load(&mut r).ok_or(NotASnapshot)?,
         };
         let mut pit = Pit::new();
-        for i in 0..3 {
-            pit.ch[i] = PitChan::load(&mut r).ok_or(NotASnapshot)?;
+        for ch in pit.ch.iter_mut().take(3) {
+            *ch = PitChan::load(&mut r).ok_or(NotASnapshot)?;
         }
         pit.next_irq0 = r.u64().ok_or(NotASnapshot)?;
         b.pit = pit;

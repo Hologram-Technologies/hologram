@@ -915,8 +915,8 @@ impl Board {
         self.vga.crtc[0x0f] = 0;
         if mode == 0x13 {
             self.vga.reset_palette();
-            for i in 0..16 {
-                self.vga.attr[i] = i as u8;
+            for (i, a) in self.vga.attr.iter_mut().take(16).enumerate() {
+                *a = i as u8;
             }
         } else {
             self.vga.load_ega_palette();
@@ -1024,9 +1024,9 @@ impl Board {
                 let pitch = self.vga.crtc[0x13] as u32 * 2;
                 let o = (y * pitch + x / 8) as usize & 0xffff;
                 let bit = 0x80u8 >> (x & 7);
-                for p in 0..4 {
+                for (p, plane) in self.vga.planes.iter_mut().enumerate().take(4) {
                     let on = color & (1 << p) != 0;
-                    let b = &mut self.vga.planes[p][o];
+                    let b = &mut plane[o];
                     if color & 0x80 != 0 {
                         if on {
                             *b ^= bit;
