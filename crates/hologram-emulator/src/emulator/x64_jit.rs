@@ -2269,7 +2269,7 @@ impl Cpu {
         // Count-downs until the first timer that is armed expires.
         let pit = (sys.pit.enabled && sys.pit.reload != 0).then(|| {
             u64::from(if sys.pit.counter == 0 {
-                u32::from(sys.pit.reload)
+                sys.pit.reload
             } else {
                 sys.pit.counter
             })
