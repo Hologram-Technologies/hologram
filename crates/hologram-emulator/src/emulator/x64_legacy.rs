@@ -3058,7 +3058,7 @@ impl Cpu {
             self.with_board(|b, _| b.framebuffer())
         };
         let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
-        for p in rgb.chunks_exact(3) {
+        for p in rgb.as_chunks::<3>().0 {
             out.extend_from_slice(&[p[2], p[1], p[0], 0]);
         }
         self.board_mut().scanout = (w, h, out);
