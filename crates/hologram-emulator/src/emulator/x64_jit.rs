@@ -36,7 +36,8 @@
 //! `XCHG`, `NOT`, `NEG`, the shifts of 32 and 64 bits, `SETcc`, `CMOVcc`,
 //! `IMUL`, `MUL`, `DIV`/`IDIV` of 32 and 64 bits (a block stops before one
 //! that could fault, or needs a 128-bit dividend), `CBW`..`CQO`,
-//! `BSF`/`BSR`/`TZCNT`/`LZCNT`, the high-byte registers, `FS`/`GS` operands, and
+//! `BSF`/`BSR`/`TZCNT`/`LZCNT`, the SSE moves (`MOVDQA`, `MOVDQU`, `MOVAPS`,
+//! `MOVD`, `MOVQ`) and `PXOR`, the high-byte registers, `FS`/`GS` operands, and
 //! as a block's last instruction `Jcc`, `JMP`, `CALL` and `RET`. Not covered:
 //! `ADC`/`SBB`, and everything the fast path does not decode; a block ends
 //! before the first instruction it does not cover.
@@ -79,10 +80,12 @@ const STATE_FS: u32 = (core::mem::offset_of!(Cpu, seg)
 const STATE_GS: u32 = (core::mem::offset_of!(Cpu, seg)
     + SegId::Gs as usize * core::mem::size_of::<Seg>()
     + core::mem::offset_of!(Seg, base)) as u32;
+/// Where the XMM registers are: register n's low half at `16 n`, its high half after it.
+const STATE_XMM: u32 = core::mem::offset_of!(Cpu, xmm) as u32;
 /// How many bytes from `state` a block may reach into.
 pub const BLOCK_STATE_BYTES: usize = core::mem::size_of::<Cpu>();
 /// How many 64-bit words of them it reads or writes.
-pub const BLOCK_STATE_WORDS: usize = 21;
+pub const BLOCK_STATE_WORDS: usize = 53;
 
 /// The most instructions, and bytes of them, in one block.
 const MAX_INSNS: usize = 32;
@@ -1211,7 +1214,7 @@ fn covers(e: &Fast) -> bool {
         K_GROUP3 => e.sub < 6 || matches!(e.size, 4 | 8),
         // SHL/SAL, SHR, SAR of 32 or 64 bits (8- and 16-bit counts can pass the width).
         K_SHIFT => matches!(e.sub, 0 | 1 | 4..=7) && matches!(e.size, 4 | 8),
-        K_SETCC | K_CMOV | K_IMUL | K_CVT | K_BITSCAN => true,
+        K_SETCC | K_CMOV | K_IMUL | K_CVT | K_BITSCAN | K_XMM => true,
         _ => false,
     }
 }
@@ -1587,6 +1590,105 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 c.set_reg(RDX as u8, size, L_T0);
             }
         },
+        K_XMM => {
+            // XMM registers stay in the state; a 128-bit memory operand is
+            // two 8-byte accesses, as `xmm_load_rm` and `xmm_store_rm` make.
+            let half = |n: u8, hi: bool| STATE_XMM + u32::from(n) * 16 + if hi { 8 } else { 0 };
+            let put = |c: &mut Code, n: u8, hi: bool, from: u32| {
+                c.get(L_STATE);
+                c.get(from);
+                c.store64(half(n, hi));
+            };
+            let take = |c: &mut Code, n: u8, hi: bool, to: u32| {
+                c.get(L_STATE);
+                c.load64(half(n, hi));
+                c.set(to);
+            };
+            // The r/m operand's 128 bits (or low 64) into L_A and L_B.
+            let load = |c: &mut Code, both: bool| {
+                if e.mode == M_REG {
+                    take(c, e.rm, false, L_A);
+                    if both {
+                        take(c, e.rm, true, L_B);
+                    }
+                } else {
+                    c.address(e);
+                    c.read(8, at);
+                    c.set(L_A);
+                    if both {
+                        c.get(L_ADDR);
+                        c.const64(8);
+                        c.add();
+                        c.set(L_ADDR);
+                        c.read(8, at);
+                        c.set(L_B);
+                    }
+                }
+            };
+            match e.sub {
+                0 | 6 => {
+                    load(c, true);
+                    if e.sub == 6 {
+                        for (hi, l) in [(false, L_A), (true, L_B)] {
+                            c.get(l);
+                            c.get(L_STATE);
+                            c.load64(half(e.reg, hi));
+                            c.xor();
+                            c.set(l);
+                        }
+                    }
+                    put(c, e.reg, false, L_A);
+                    put(c, e.reg, true, L_B);
+                }
+                1 => {
+                    take(c, e.reg, false, L_A);
+                    take(c, e.reg, true, L_B);
+                    if e.mode == M_REG {
+                        put(c, e.rm, false, L_A);
+                        put(c, e.rm, true, L_B);
+                    } else {
+                        c.address(e);
+                        c.write(8, L_A, at);
+                        c.get(L_ADDR);
+                        c.const64(8);
+                        c.add();
+                        c.set(L_ADDR);
+                        c.write(8, L_B, at);
+                    }
+                }
+                2 | 4 => {
+                    if e.sub == 2 {
+                        c.load_rm(e, size, at);
+                        c.set(L_A);
+                    } else {
+                        load(c, false);
+                    }
+                    c.const64(0);
+                    c.set(L_B);
+                    put(c, e.reg, false, L_A);
+                    put(c, e.reg, true, L_B);
+                }
+                3 => {
+                    c.get(L_STATE);
+                    c.load64(half(e.reg, false));
+                    c.mask(size);
+                    c.set(L_R);
+                    if e.mode != M_REG {
+                        c.address(e);
+                    }
+                    c.store_rm(e, size, L_R, at);
+                }
+                _ => {
+                    take(c, e.reg, false, L_R);
+                    if e.mode == M_REG {
+                        put(c, e.rm, false, L_R);
+                    } else {
+                        c.address(e);
+                        c.write(8, L_R, at);
+                    }
+                }
+            }
+        }
         K_SETCC => {
             c.flags(at.pending);
             here.pending = Pending::None;
@@ -2488,6 +2590,10 @@ impl Cpu {
         out[18] = (STATE_VAL as usize, self.jit_val);
         out[19] = (STATE_FS as usize, self.seg[SegId::Fs as usize].base);
         out[20] = (STATE_GS as usize, self.seg[SegId::Gs as usize].base);
+        for (n, x) in self.xmm.iter().enumerate() {
+            out[21 + 2 * n] = (STATE_XMM as usize + n * 16, *x as u64);
+            out[22 + 2 * n] = (STATE_XMM as usize + n * 16 + 8, (*x >> 64) as u64);
+        }
         out
     }
 
@@ -2497,6 +2603,9 @@ impl Cpu {
         self.r.copy_from_slice(&words[..16]);
         self.rip = words[16];
         self.rflags = words[17];
+        for (n, x) in self.xmm.iter_mut().enumerate() {
+            *x = u128::from(words[21 + 2 * n]) | u128::from(words[22 + 2 * n]) << 64;
+        }
     }
 
     /// Where `size` bytes at `addr` are in RAM, when reaching them changes
@@ -3548,7 +3657,40 @@ mod tests {
         };
         let sized = |op: u8, width: u64| if width == 0 { op & !1 } else { op };
         let imm_len = |width: u64| [1usize, 2, 4, 4][width as usize];
-        match rng.below(36) {
+        match rng.below(38) {
+            36 | 37 => {
+                // The SSE moves and PXOR, on any XMM register: (prefix, opcode).
+                let (prefix, op) = [
+                    (0x66u8, 0x6fu8),
+                    (0xf3, 0x6f),
+                    (0x66, 0x7f),
+                    (0xf3, 0x7f),
+                    (0x66, 0x6e),
+                    (0x66, 0x7e),
+                    (0xf3, 0x7e),
+                    (0x66, 0xd6),
+                    (0x66, 0xef),
+                    (0, 0x28),
+                    (0, 0x29),
+                ][rng.below(11) as usize];
+                let x = rng.below(16) as u8;
+                // The r/m: memory, an XMM register, or for MOVD/MOVQ a general
+                // one (written only by 0F 7E, so a free one).
+                let rm = if op == 0x7e && prefix == 0x66 || op == 0x6e {
+                    other
+                } else {
+                    rng.below(16) as u8
+                };
+                let wide = op == 0x6e || op == 0x7e && prefix == 0x66;
+                if prefix != 0 {
+                    out.push(prefix);
+                }
+                let b = if memory { 0 } else { rm >> 3 };
+                out.push(0x40 | u8::from(wide && rng.below(2) == 0) << 3 | (x >> 3) << 2 | b);
+                let md_rm = if memory { md_rm } else { 0xc0 | (rm & 7) };
+                out.extend([0x0f, op, md_rm | (x & 7) << 3]);
+                out.extend(&tail);
+            }
             25 => {
                 // SETcc r/m8: without REX any of AL..BL and AH..BH.
                 let cc = rng.below(16) as u8;
@@ -3898,6 +4040,9 @@ mod tests {
         for r in cpu.r.iter_mut() {
             *r = rng.value();
         }
+        for x in cpu.xmm.iter_mut() {
+            *x = u128::from(rng.value()) | u128::from(rng.value()) << 64;
+        }
         cpu.r[RSP] = STACK;
         cpu.r[6] = DATA;
         cpu.r[7] = DATA + 0x800;
@@ -3941,6 +4086,7 @@ mod tests {
                     assert_eq!(plain.r, other.r, "registers: {what}");
                     assert_eq!(plain.rip, other.rip, "rip: {what}");
                     assert_eq!(plain.rflags, other.rflags, "flags: {what}");
+                    assert_eq!(plain.xmm, other.xmm, "XMM registers: {what}");
                     assert!(plain.ram == other.ram, "memory: {what}");
                     assert_eq!(plain.rex_present, other.rex_present, "the REX note: {what}");
                 }

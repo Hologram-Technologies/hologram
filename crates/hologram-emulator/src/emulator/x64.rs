@@ -7530,6 +7530,13 @@ const K_CVT: u8 = 31;
 /// `BSF` (`sub` 0), `BSR` (1), `TZCNT` (2) and `LZCNT` (3): `0F BC`, `0F BD`,
 /// the last two with `F3`.
 const K_BITSCAN: u8 = 32;
+/// The SSE moves and `PXOR`, `reg` an XMM register. `sub`: 0 `MOVDQA`/`MOVDQU`/
+/// `MOVAPS` load (`0F 6F`, `0F 28`), 1 their store (`0F 7F`, `0F 29`), 2
+/// `MOVD`/`MOVQ` xmm, r/m (`0F 6E`), 3 `MOVD`/`MOVQ` r/m, xmm (`0F 7E`), 4
+/// `MOVQ` xmm, xmm/m64 (`F3 0F 7E`), 5 `MOVQ` xmm/m64, xmm (`0F D6`), 6 `PXOR`
+/// (`0F EF`). `size` is the general operand's for 2 and 3. As `sse_0f`, the
+/// prefix chooses only between 3 and 4.
+const K_XMM: u8 = 33;
 
 /// The operand is a register.
 const M_REG: u8 = 0;
@@ -8138,6 +8145,28 @@ impl Fast {
                             _ => (K_CMOV, op2 - 0x40),
                         };
                     }
+                    0x28 | 0x29 | 0x6e | 0x6f | 0x7e | 0x7f | 0xd6 | 0xef => {
+                        let Some((at, rr)) = modrm(f, i) else { return };
+                        riprel = rr;
+                        end = at;
+                        f.size = if rex & 8 != 0 { 8 } else { 4 };
+                        f.sub = match op2 {
+                            0x28 | 0x6f => 0,
+                            0x29 | 0x7f => 1,
+                            0x6e => 2,
+                            0x7e if f3 => 4,
+                            0x7e => 3,
+                            0xd6 => 5,
+                            _ => 6,
+                        };
+                        // Only MOVD/MOVQ r/m, xmm writes a general register.
+                        f.dst = if f.sub == 3 && f.mode == M_REG {
+                            f.rm
+                        } else {
+                            0
+                        };
+                        kind = K_XMM;
+                    }
                     0x90..=0x9f => {
                         let Some((at, rr)) = modrm(f, i) else { return };
                         riprel = rr;
@@ -8497,6 +8526,32 @@ impl Cpu {
             K_SETCC => {
                 let v = u64::from(self.cond(e.sub));
                 self.store_rm(rm, 1, v);
+            }
+            K_XMM => {
+                // As `sse_0f`; an XMM register is written only when the
+                // operand read did not fault.
+                let x = reg;
+                match e.sub {
+                    0 | 6 => {
+                        let v = self.xmm_load_rm(rm);
+                        if self.fault.is_none() {
+                            self.xmm[x] = if e.sub == 0 { v } else { self.xmm[x] ^ v };
+                        }
+                    }
+                    1 => self.xmm_store_rm(rm, self.xmm[x]),
+                    2 | 4 => {
+                        let v = if e.sub == 2 {
+                            self.load_rm(rm, size)
+                        } else {
+                            self.xmm_load_rm_lo(rm, 8)
+                        };
+                        if self.fault.is_none() {
+                            self.xmm[x] = u128::from(v);
+                        }
+                    }
+                    3 => self.store_rm(rm, size, self.xmm[x] as u64),
+                    _ => self.xmm_store_lo(rm, self.xmm[x] as u64, 8),
+                }
             }
             K_CMOV => {
                 let v = self.load_rm(rm, size);
