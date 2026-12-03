@@ -349,9 +349,12 @@ jobs:
       - name: RZ gate — compute engine absent from store/route crates
         run: |
           set -euo pipefail
+          # Crate names only, at the start of each line: a path dependency's line also names its folder,
+          # and since the repository is hologram-compute every folder here matches the pattern.
           for c in hologram-space hologram-tck hologram-store \
                    hologram-net hologram-runtime; do
-            if cargo tree -p "$c" -e normal | grep -E "hologram-(exec|compute|ops|graph|compiler|archive)"; then
+            if cargo tree -p "$c" -e normal --prefix none --format "{p}" \
+                | grep -E "^hologram-(exec|compute|ops|graph|compiler|archive) "; then
               echo "RZ VIOLATION: compute engine reachable from $c"; exit 1
             fi
             echo "  $c: RZ ok"
