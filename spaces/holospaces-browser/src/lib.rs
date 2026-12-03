@@ -2720,12 +2720,17 @@ impl X64Workspace {
 
     /// [`bootWithInitrd`](X64Workspace::boot_with_initrd), with a display: a
     /// bochs-display PCI device (Linux's `bochs` driver), its framebuffer the top
-    /// 8 MiB of RAM below the device window. [`displayMode`] and [`framebuffer`]
-    /// give the page what to draw.
+    /// `fb_bytes` of RAM below the device window. [`displayMode`] and
+    /// [`framebuffer`] give the page what to draw; [`setDisplayPreferred`] the
+    /// mode the guest should prefer.
     ///
     /// [`displayMode`]: X64Workspace::display_mode
     /// [`framebuffer`]: X64Workspace::framebuffer
-    /// `ram_bytes` is the machine's RAM, 512 MiB when left out.
+    /// [`setDisplayPreferred`]: X64Workspace::set_display_preferred
+    /// `ram_bytes` is the machine's RAM, 512 MiB when left out. `fb_bytes` is
+    /// the framebuffer, a power of two from 8 MiB (when left out) to 64 MiB; a
+    /// mode the guest may prefer is at most half of it at 4 bytes a pixel, so
+    /// 1920x1080 wants 32 MiB and 3840x2160 64 MiB. Throws on another size.
     #[wasm_bindgen(js_name = bootWithInitrdDisplay)]
     pub fn boot_with_initrd_display(
         kernel: &[u8],
@@ -2733,12 +2738,22 @@ impl X64Workspace {
         disk: Vec<u8>,
         cmdline: &str,
         ram_bytes: Option<f64>,
-    ) -> X64Workspace {
+        fb_bytes: Option<f64>,
+    ) -> Result<X64Workspace, JsValue> {
         let ram = ram_bytes.map_or(512 * 1024 * 1024, |b| b as usize);
-        let mut cpu = x64::Cpu::boot_linux_initrd_display(ram, kernel, initrd, Some(disk), cmdline);
+        let fb = fb_bytes.map(|b| b as usize);
+        if let Some(b) = fb {
+            if !x64::fb_size_ok(b) {
+                return Err(JsValue::from_str(
+                    "fb_bytes is a power of two from 8 MiB to 64 MiB",
+                ));
+            }
+        }
+        let mut cpu =
+            x64::Cpu::boot_linux_initrd_display(ram, kernel, initrd, Some(disk), cmdline, fb);
         cpu.attach_workspace(&[]);
         cpu.attach_net(Box::new(net::NoEgress));
-        X64Workspace::routed(cpu)
+        Ok(X64Workspace::routed(cpu))
     }
 
     /// A legacy PC on this core: `image` booted from `drive` ("fda", "hda" or
@@ -2810,6 +2825,20 @@ impl X64Workspace {
     #[wasm_bindgen(js_name = describeDevicesInAcpi)]
     pub fn describe_devices_in_acpi(&mut self) {
         self.cpu.describe_devices_in_acpi();
+    }
+
+    /// Describe the display's monitor as preferring `width` x `height` (the
+    /// canvas's size in device pixels, say): the display's EDID names that mode
+    /// as its preferred timing. The guest sees it when its `bochs` driver reads
+    /// the EDID: Linux 6.12 reads it once, when the driver loads, so call this
+    /// right after `bootWithInitrdDisplay` and before the first `run`; from
+    /// 6.13 every probe of the connector reads it again (`xrandr`, say).
+    /// `false`, and the EDID as it was, without a display or for a mode below
+    /// 640x480, not multiples of 8, over 4095 either way, or more than half the
+    /// framebuffer at 4 bytes a pixel.
+    #[wasm_bindgen(js_name = setDisplayPreferred)]
+    pub fn set_display_preferred(&mut self, width: u32, height: u32) -> bool {
+        self.cpu.set_display_preferred(width, height)
     }
 
     /// The mode the guest set on its display, `[width, height, bits per pixel,
