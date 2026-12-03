@@ -92,7 +92,7 @@ pub const BLOCK_STATE_WORDS: usize = 53;
 const MAX_INSNS: usize = 32;
 const MAX_SPAN: usize = 96;
 /// Blocks remembered; a power of two.
-const SLOTS: usize = 1 << 14;
+const SLOTS: usize = 1 << 16;
 /// How many times an address is reached before it is compiled, unless
 /// [`Cpu::set_block_heat`] says otherwise.
 pub(super) const HOT: u32 = 16;
