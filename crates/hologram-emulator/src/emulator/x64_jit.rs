@@ -32,10 +32,15 @@
 //! instruction followed by a logic one has its flags worked out first.
 //!
 //! **What is covered.** `MOV`, `ADD`, `OR`, `AND`, `SUB`, `XOR`, `CMP`, `TEST`,
-//! the zero and sign extensions, `LEA`, `PUSH`, `POP`, `NOP`, and as a block's
-//! last instruction `Jcc`, `JMP`, `CALL` and `RET`. Not covered: `ADC`/`SBB`,
-//! the high-byte registers, and `FS`/`GS` operands; a block ends before the
-//! first instruction it does not cover.
+//! the zero and sign extensions, `LEA`, `PUSH`, `POP`, `NOP`, `INC`, `DEC`,
+//! `XCHG`, `NOT`, `NEG`, the shifts of 32 and 64 bits, `SETcc`, `CMOVcc`,
+//! `IMUL`, `MUL`, `DIV`/`IDIV` of 32 and 64 bits (a block stops before one
+//! that could fault, or needs a 128-bit dividend), `CBW`..`CQO`,
+//! `BSF`/`BSR`/`TZCNT`/`LZCNT`, the SSE moves (`MOVDQA`, `MOVDQU`, `MOVAPS`,
+//! `MOVD`, `MOVQ`) and `PXOR`, the high-byte registers, `FS`/`GS` operands, and
+//! as a block's last instruction `Jcc`, `JMP`, `CALL` and `RET`. Not covered:
+//! `ADC`/`SBB`, and everything the fast path does not decode; a block ends
+//! before the first instruction it does not cover.
 //!
 //! **Who runs a block.** Something that can instantiate WebAssembly: a
 //! [`BlockHost`]. In a browser that is the page. Here, for the tests, it is a
@@ -57,8 +62,8 @@ const STATE_JEPOCH: u32 = core::mem::offset_of!(Cpu, jtlb_epoch) as u32;
 const STATE_DISPATCH: u32 = core::mem::offset_of!(Cpu, dispatch_ptr) as u32;
 const STATE_DEPOCH: u32 = core::mem::offset_of!(Cpu, dispatch_epoch) as u32;
 const STATE_TLBVER: u32 = core::mem::offset_of!(Cpu, tlb_ver_ptr) as u32;
-/// Where the current privilege level is (a byte).
-const STATE_CPL: u32 = core::mem::offset_of!(Cpu, cpl) as u32;
+/// Where the context dispatch slots are taken in is ([`Cpu::jtlb_sync`]).
+const STATE_DCTX: u32 = core::mem::offset_of!(Cpu, dispatch_ctx) as u32;
 /// Where a block that goes on leaves the function and piece to go on to.
 const STATE_CHAIN: u32 = core::mem::offset_of!(Cpu, jit_chain) as u32;
 /// Set in what a block returns when it goes on into another page: the host
@@ -66,7 +71,8 @@ const STATE_CHAIN: u32 = core::mem::offset_of!(Cpu, jit_chain) as u32;
 pub const CHAIN: u32 = 0x8000_0000;
 /// Slots in the dispatch table; a power of two. Each is 32 bytes: the
 /// address (u64), the epoch and its TLB set's count (u32 each), the piece and
-/// the function's table index (u32 each), and the CPL it was filled at.
+/// the function's table index (u32 each), and the context it was filled in:
+/// the CPL, the address space (PCID) and that space's flush generation.
 const DISPATCH_SLOTS: usize = 1 << 14;
 /// Where the `FS` and `GS` bases are, for operands with those prefixes.
 const STATE_FS: u32 = (core::mem::offset_of!(Cpu, seg)
@@ -75,10 +81,12 @@ const STATE_FS: u32 = (core::mem::offset_of!(Cpu, seg)
 const STATE_GS: u32 = (core::mem::offset_of!(Cpu, seg)
     + SegId::Gs as usize * core::mem::size_of::<Seg>()
     + core::mem::offset_of!(Seg, base)) as u32;
+/// Where the XMM registers are: register n's low half at `16 n`, its high half after it.
+const STATE_XMM: u32 = core::mem::offset_of!(Cpu, xmm) as u32;
 /// How many bytes from `state` a block may reach into.
 pub const BLOCK_STATE_BYTES: usize = core::mem::size_of::<Cpu>();
 /// How many 64-bit words of them it reads or writes.
-pub const BLOCK_STATE_WORDS: usize = 21;
+pub const BLOCK_STATE_WORDS: usize = 53;
 
 /// The most instructions, and bytes of them, in one block.
 const MAX_INSNS: usize = 32;
@@ -91,6 +99,13 @@ pub(super) const HOT: u32 = 16;
 const NO_BLOCK: u32 = u32::MAX;
 /// A heat that says compiling was tried here and gave nothing.
 const REFUSED: u32 = u32::MAX;
+/// Why no block ran where one would cover the code, for the census
+/// ([`Cpu::block_census`]).
+const WHY_COLD: u8 = 2;
+const WHY_ROOM: u8 = 3;
+const WHY_FETCH: u8 = 4;
+const WHY_EMPTY: u8 = 5;
+const WHY_OTHER: u8 = 6;
 
 /// What runs compiled blocks.
 pub trait BlockHost {
@@ -151,6 +166,14 @@ pub struct BlockStats {
     pub exits_same_page: u64,
     pub exits_compiled: u64,
     pub exits_other: u64,
+    /// While the census is on: of the exits to another compiled page's
+    /// entry, why the block did not go on into it there: the dispatch slot
+    /// held another address (or none), its epoch had moved, its page's TLB
+    /// set had changed, or it was filled in another context (privilege level,
+    /// or address space and its flushes).
+    pub chain_misses: [u64; 4],
+    /// Of `room_short`, the times there was no room at all.
+    pub room_zero: u64,
     /// Distinct pages of guest code compiled (by address and frame).
     pub pages: u64,
     /// Times every compiled block was let go, its code budget spent.
@@ -256,6 +279,9 @@ const L_C: u32 = 14;
 const L_G0: u32 = 15;
 /// (i32) The function's answer, while its exit writes the registers back.
 const L_RET: u32 = 31;
+/// (i64) Scratch: a wide product's partial sums, a high half, a remainder.
+const L_T0: u32 = 32;
+const L_T1: u32 = 33;
 
 /// What a block reports of the last instruction it ran, as `step_fast` would
 /// leave it: bit 0 its REX prefix, bits 1-2 its segment prefix.
@@ -599,6 +625,114 @@ impl Code {
         }
         self.set(L_G0 + u32::from(n));
     }
+    /// Push register operand `n` of `e`, `size` bytes, as `step_fast` reads
+    /// it: without REX, byte registers 4 to 7 are AH, CH, DH and BH, bits 8
+    /// to 15 of registers 0 to 3.
+    fn opreg(&mut self, e: &Fast, n: u8, size: u8) {
+        if high(e, n, size) {
+            self.reg(n - 4, 8);
+            self.const64(8);
+            self.shr_u();
+            self.const64(0xff);
+            self.and();
+        } else {
+            self.reg(n, size);
+        }
+    }
+    /// Store local `from`, already cut to `size` bytes, in register operand
+    /// `n` of `e`, as [`Cpu::store_rm`] does (AH to BH as [`Code::opreg`]).
+    fn set_opreg(&mut self, e: &Fast, n: u8, size: u8, from: u32) {
+        if high(e, n, size) {
+            let r = n - 4;
+            self.used |= 1 << r;
+            self.written |= 1 << r;
+            self.get(L_G0 + u32::from(r));
+            self.const64(!0xff00);
+            self.and();
+            self.get(from);
+            self.const64(8);
+            self.shl();
+            self.or();
+            self.set(L_G0 + u32::from(r));
+        } else {
+            self.set_reg(n, size, from);
+        }
+    }
+    /// The value on the stack, its low `size` bytes taken as signed, to 64 bits.
+    fn sext(&mut self, size: u8) {
+        match size {
+            1 => self.op(0xc2), // i64.extend8_s
+            2 => self.op(0xc3), // i64.extend16_s
+            4 => self.op(0xc4), // i64.extend32_s
+            _ => {}
+        }
+    }
+    fn mul(&mut self) {
+        self.op(0x7e);
+    }
+    /// Push the high 64 bits of the 128-bit product of `L_A` and `L_B`,
+    /// unsigned or signed, from four 32-bit partial products (in `L_T0`, `L_T1`).
+    fn mulhi(&mut self, signed: bool) {
+        let lo = |c: &mut Code, l: u32| {
+            c.get(l);
+            c.const64(0xffff_ffff);
+            c.and();
+        };
+        let hi = |c: &mut Code, l: u32| {
+            c.get(l);
+            c.const64(32);
+            c.shr_u();
+        };
+        // t = alo * blo
+        lo(self, L_A);
+        lo(self, L_B);
+        self.mul();
+        self.set(L_T0);
+        // u = ahi * blo + (t >> 32)
+        hi(self, L_A);
+        lo(self, L_B);
+        self.mul();
+        hi(self, L_T0);
+        self.add();
+        self.set(L_T1);
+        // v = alo * bhi + (u & 0xffffffff)
+        lo(self, L_A);
+        hi(self, L_B);
+        self.mul();
+        lo(self, L_T1);
+        self.add();
+        self.set(L_T0);
+        // ahi * bhi + (u >> 32) + (v >> 32)
+        hi(self, L_A);
+        hi(self, L_B);
+        self.mul();
+        hi(self, L_T1);
+        self.add();
+        hi(self, L_T0);
+        self.add();
+        if signed {
+            // Less b where a is negative, and a where b is.
+            for (x, y) in [(L_B, L_A), (L_A, L_B)] {
+                self.get(x);
+                self.get(y);
+                self.const64(63);
+                self.op(0x87); // i64.shr_s
+                self.and();
+                self.sub();
+            }
+        }
+    }
+    /// `rflags` with the bits of `clear` cleared, then the i64 `bits` pushes ORed in.
+    fn put_flags(&mut self, clear: u64, bits: impl FnOnce(&mut Code)) {
+        self.get(L_STATE);
+        self.get(L_STATE);
+        self.load64(STATE_RFLAGS);
+        self.const64(!clear);
+        self.and();
+        bits(self);
+        self.or();
+        self.store64(STATE_RFLAGS);
+    }
 
     /// Work out the flags of the pending instruction into `rflags`, as
     /// `flags_logic` and `flags_arith` do. `fa`, `fb` and `fr` are its
@@ -787,14 +921,12 @@ impl Code {
         self.load32(0);
         self.op(0x46);
         self.op(0x71);
-        // the CPL,
+        // the context (CPL, address space and its flushes),
         self.get(L_E);
-        self.load32(24);
+        self.load64(24);
         self.get(L_STATE);
-        self.op(0x2d); // i32.load8_u
-        self.uleb(0);
-        self.uleb(u64::from(STATE_CPL));
-        self.op(0x46); // i32.eq
+        self.load64(STATE_DCTX);
+        self.op(0x51); // i64.eq
         self.op(0x71);
         // and a table at all.
         self.get(L_STATE);
@@ -973,7 +1105,7 @@ impl Code {
     /// address in `L_ADDR`.
     fn load_rm(&mut self, e: &Fast, size: u8, here: Here) {
         if e.mode == M_REG {
-            self.reg(e.rm, size);
+            self.opreg(e, e.rm, size);
         } else {
             self.address(e);
             self.read(size, here);
@@ -983,7 +1115,7 @@ impl Code {
     /// already in `L_ADDR`.
     fn store_rm(&mut self, e: &Fast, size: u8, from: u32, here: Here) {
         if e.mode == M_REG {
-            self.set_reg(e.rm, size, from);
+            self.set_opreg(e, e.rm, size, from);
         } else {
             self.write(size, from, here);
         }
@@ -1062,28 +1194,27 @@ fn ends_piece(kind: u8) -> bool {
     matches!(kind, K_JCC | K_JMP | K_CALL | K_RET | K_CALL_RM | K_JMP_RM)
 }
 
+/// Whether register operand `n` of `e`, `size` bytes, is AH, CH, DH or BH: a
+/// byte register 4..8 without REX.
+fn high(e: &Fast, n: u8, size: u8) -> bool {
+    size == 1 && !e.rex && (4..8).contains(&n)
+}
+
 /// Whether the instruction is one a block can hold.
 fn covers(e: &Fast) -> bool {
-    // AH, CH, DH or BH: a byte register 4..8 without REX.
-    let high = |n: u8, size: u8| size == 1 && !e.rex && (4..8).contains(&n);
-    let high_rm = |size: u8| e.mode == M_REG && high(e.rm, size);
     let alu = matches!(e.sub, 0 | 1 | 4 | 5 | 6 | 7);
     match e.kind {
         K_NOP | K_JCC | K_JMP | K_CALL | K_RET | K_PUSH | K_POP => true,
-        K_ALU_RM_R | K_ALU_R_RM => alu && !high(e.reg, e.size) && !high_rm(e.size),
-        K_ALU_RM_IMM => alu && !high_rm(e.size),
-        K_ALU_ACC_IMM => alu,
-        K_TEST_RM_R | K_MOV_RM_R | K_MOV_R_RM => !high(e.reg, e.size) && !high_rm(e.size),
-        K_MOV_R_IMM => !high(e.reg, e.size),
-        K_MOV_RM_IMM => !high_rm(e.size),
+        K_ALU_RM_R | K_ALU_R_RM | K_ALU_RM_IMM | K_ALU_ACC_IMM => alu,
+        K_TEST_RM_R | K_MOV_RM_R | K_MOV_R_RM | K_MOV_R_IMM | K_MOV_RM_IMM => true,
         K_LEA => e.mode != M_REG,
-        K_MOVZX | K_MOVSX => !high_rm(e.sub),
-        K_MOVSXD => true,
-        K_INCDEC | K_PUSH_RM | K_CALL_RM | K_JMP_RM => true,
-        K_XCHG => !high(e.reg, e.size) && !high_rm(e.size),
-        K_GROUP3 => !high_rm(e.size),
+        K_MOVZX | K_MOVSX | K_MOVSXD => true,
+        K_INCDEC | K_PUSH_RM | K_CALL_RM | K_JMP_RM | K_XCHG => true,
+        // DIV and IDIV of 32 or 64 bits only.
+        K_GROUP3 => e.sub < 6 || matches!(e.size, 4 | 8),
         // SHL/SAL, SHR, SAR of 32 or 64 bits (8- and 16-bit counts can pass the width).
         K_SHIFT => matches!(e.sub, 0 | 1 | 4..=7) && matches!(e.size, 4 | 8),
+        K_SETCC | K_CMOV | K_IMUL | K_CVT | K_BITSCAN | K_XMM => true,
         _ => false,
     }
 }
@@ -1099,13 +1230,13 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 K_ALU_RM_R => {
                     c.load_rm(e, size, at);
                     c.set(L_A);
-                    c.reg(e.reg, size);
+                    c.opreg(e, e.reg, size);
                     c.set(L_B);
                 }
                 K_ALU_R_RM => {
                     c.load_rm(e, size, at);
                     c.set(L_B);
-                    c.reg(e.reg, size);
+                    c.opreg(e, e.reg, size);
                     c.set(L_A);
                 }
                 K_ALU_RM_IMM => {
@@ -1125,7 +1256,7 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
             if e.sub != 7 {
                 match e.kind {
                     K_ALU_RM_R | K_ALU_RM_IMM => c.store_rm(e, size, L_R, at),
-                    K_ALU_R_RM => c.set_reg(e.reg, size, L_R),
+                    K_ALU_R_RM => c.set_opreg(e, e.reg, size, L_R),
                     _ => c.set_reg(RAX as u8, size, L_R),
                 }
             }
@@ -1134,14 +1265,14 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
         K_TEST_RM_R => {
             c.load_rm(e, size, at);
             c.set(L_A);
-            c.reg(e.reg, size);
+            c.opreg(e, e.reg, size);
             c.set(L_B);
             // TEST is AND with the result thrown away.
             c.alu(4, size, at.pending);
             here.pending = c.alu_done(4, size);
         }
         K_MOV_RM_R => {
-            c.reg(e.reg, size);
+            c.opreg(e, e.reg, size);
             c.set(L_R);
             if e.mode != M_REG {
                 c.address(e);
@@ -1151,12 +1282,12 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
         K_MOV_R_RM => {
             c.load_rm(e, size, at);
             c.set(L_R);
-            c.set_reg(e.reg, size, L_R);
+            c.set_opreg(e, e.reg, size, L_R);
         }
         K_MOV_R_IMM => {
             c.const64(e.imm & Cpu::mask(size));
             c.set(L_R);
-            c.set_reg(e.reg, size, L_R);
+            c.set_opreg(e, e.reg, size, L_R);
         }
         K_MOV_RM_IMM => {
             c.const64(e.imm & Cpu::mask(size));
@@ -1261,10 +1392,10 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
         K_XCHG => {
             c.load_rm(e, size, at);
             c.set(L_A);
-            c.reg(e.reg, size);
+            c.opreg(e, e.reg, size);
             c.set(L_B);
             c.store_rm(e, size, L_B, at);
-            c.set_reg(e.reg, size, L_A);
+            c.set_opreg(e, e.reg, size, L_A);
         }
         K_GROUP3 => match e.sub {
             0 | 1 => {
@@ -1283,7 +1414,7 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 c.set(L_R);
                 c.store_rm(e, size, L_R, at);
             }
-            _ => {
+            3 => {
                 // NEG is 0 - a, flags and all: CF is 0 < a.
                 c.load_rm(e, size, at);
                 c.set(L_B);
@@ -1293,7 +1424,421 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
                 c.store_rm(e, size, L_R, at);
                 here.pending = c.alu_done(5, size);
             }
+            4 | 5 => {
+                // MUL and IMUL: rDX:rAX (AX for a byte) = rAX * r/m; CF and
+                // OF say the high half is more than the low half's extension.
+                let signed = e.sub == 5;
+                let bits = u64::from(size) * 8;
+                c.load_rm(e, size, at);
+                if signed {
+                    c.sext(size);
+                }
+                c.set(L_B);
+                c.reg(RAX as u8, size);
+                if signed {
+                    c.sext(size);
+                }
+                c.set(L_A);
+                c.get(L_A);
+                c.get(L_B);
+                c.mul();
+                c.set(L_R);
+                if size == 8 {
+                    c.mulhi(signed);
+                    c.set(L_T0);
+                    c.get(L_T0);
+                    if signed {
+                        c.get(L_R);
+                        c.const64(63);
+                        c.op(0x87); // i64.shr_s
+                    } else {
+                        c.const64(0);
+                    }
+                    c.op(0x52); // i64.ne
+                    c.set(L_C);
+                    c.set_reg(RAX as u8, 8, L_R);
+                    c.set_reg(RDX as u8, 8, L_T0);
+                } else {
+                    if signed {
+                        c.get(L_R);
+                        c.mask(size);
+                        c.sext(size);
+                        c.get(L_R);
+                    } else {
+                        c.get(L_R);
+                        c.const64(bits);
+                        c.shr_u();
+                        c.const64(0);
+                    }
+                    c.op(0x52); // i64.ne
+                    c.set(L_C);
+                    if size == 1 {
+                        c.get(L_R);
+                        c.mask(2);
+                        c.set(L_R);
+                        c.set_reg(RAX as u8, 2, L_R);
+                    } else {
+                        c.get(L_R);
+                        c.const64(bits);
+                        c.shr_u();
+                        c.mask(size);
+                        c.set(L_T0);
+                        c.get(L_R);
+                        c.mask(size);
+                        c.set(L_R);
+                        c.set_reg(RAX as u8, size, L_R);
+                        c.set_reg(RDX as u8, size, L_T0);
+                    }
+                }
+                c.flags(at.pending);
+                here.pending = Pending::None;
+                c.put_flags(flag::CF | flag::OF, |c| {
+                    c.get(L_C);
+                    c.op(0xad); // i64.extend_i32_u
+                    c.const64(flag::CF | flag::OF);
+                    c.mul();
+                });
+            }
+            _ => {
+                // DIV and IDIV of 32 or 64 bits, when the quotient is sure to
+                // fit (else the block stops before it, and the interpreter
+                // raises #DE or divides 128 bits). No flag changes.
+                let signed = e.sub == 7;
+                c.load_rm(e, size, at);
+                if signed {
+                    c.sext(size);
+                }
+                c.set(L_B);
+                let (div, rem) = if signed { (0x7f, 0x81) } else { (0x80, 0x82) };
+                // The divisor is not 0.
+                c.get(L_B);
+                c.const64(0);
+                c.op(0x52); // i64.ne
+                if size == 8 {
+                    c.reg(RAX as u8, 8);
+                    c.set(L_A);
+                    // rDX is rAX's extension, and not i64::MIN / -1.
+                    c.reg(RDX as u8, 8);
+                    if signed {
+                        c.get(L_A);
+                        c.const64(63);
+                        c.op(0x87); // i64.shr_s
+                    } else {
+                        c.const64(0);
+                    }
+                    c.op(0x51); // i64.eq
+                    c.op(0x71); // i32.and
+                    if signed {
+                        c.get(L_A);
+                        c.const64(1 << 63);
+                        c.op(0x52);
+                        c.get(L_B);
+                        c.const64(u64::MAX);
+                        c.op(0x52);
+                        c.op(0x72); // i32.or
+                        c.op(0x71);
+                    }
+                    c.stop_unless(at);
+                } else {
+                    // The dividend: EDX:EAX.
+                    c.reg(RDX as u8, 4);
+                    c.const64(32);
+                    c.shl();
+                    c.reg(RAX as u8, 4);
+                    c.or();
+                    c.set(L_A);
+                    if signed {
+                        // Not i64::MIN / -1, which WebAssembly traps on.
+                        c.get(L_A);
+                        c.const64(1 << 63);
+                        c.op(0x52);
+                        c.get(L_B);
+                        c.const64(u64::MAX);
+                        c.op(0x52);
+                        c.op(0x72);
+                        c.op(0x71);
+                    } else {
+                        // EDX below the divisor: the quotient fits 32 bits.
+                        c.reg(RDX as u8, 4);
+                        c.get(L_B);
+                        c.op(0x54); // i64.lt_u
+                        c.op(0x71);
+                    }
+                    c.stop_unless(at);
+                }
+                c.get(L_A);
+                c.get(L_B);
+                c.op(div);
+                c.set(L_R);
+                if signed && size == 4 {
+                    // The quotient fits 32 bits.
+                    c.get(L_R);
+                    c.sext(4);
+                    c.get(L_R);
+                    c.op(0x51);
+                    c.stop_unless(at);
+                }
+                c.get(L_A);
+                c.get(L_B);
+                c.op(rem);
+                c.mask(size);
+                c.set(L_T0);
+                c.get(L_R);
+                c.mask(size);
+                c.set(L_R);
+                c.set_reg(RAX as u8, size, L_R);
+                c.set_reg(RDX as u8, size, L_T0);
+            }
         },
+        K_XMM => {
+            // XMM registers stay in the state; a 128-bit memory operand is
+            // two 8-byte accesses, as `xmm_load_rm` and `xmm_store_rm` make.
+            let half = |n: u8, hi: bool| STATE_XMM + u32::from(n) * 16 + if hi { 8 } else { 0 };
+            let put = |c: &mut Code, n: u8, hi: bool, from: u32| {
+                c.get(L_STATE);
+                c.get(from);
+                c.store64(half(n, hi));
+            };
+            let take = |c: &mut Code, n: u8, hi: bool, to: u32| {
+                c.get(L_STATE);
+                c.load64(half(n, hi));
+                c.set(to);
+            };
+            // The r/m operand's 128 bits (or low 64) into L_A and L_B.
+            let load = |c: &mut Code, both: bool| {
+                if e.mode == M_REG {
+                    take(c, e.rm, false, L_A);
+                    if both {
+                        take(c, e.rm, true, L_B);
+                    }
+                } else {
+                    c.address(e);
+                    c.read(8, at);
+                    c.set(L_A);
+                    if both {
+                        c.get(L_ADDR);
+                        c.const64(8);
+                        c.add();
+                        c.set(L_ADDR);
+                        c.read(8, at);
+                        c.set(L_B);
+                    }
+                }
+            };
+            match e.sub {
+                0 | 6 => {
+                    load(c, true);
+                    if e.sub == 6 {
+                        for (hi, l) in [(false, L_A), (true, L_B)] {
+                            c.get(l);
+                            c.get(L_STATE);
+                            c.load64(half(e.reg, hi));
+                            c.xor();
+                            c.set(l);
+                        }
+                    }
+                    put(c, e.reg, false, L_A);
+                    put(c, e.reg, true, L_B);
+                }
+                1 => {
+                    take(c, e.reg, false, L_A);
+                    take(c, e.reg, true, L_B);
+                    if e.mode == M_REG {
+                        put(c, e.rm, false, L_A);
+                        put(c, e.rm, true, L_B);
+                    } else {
+                        c.address(e);
+                        c.write(8, L_A, at);
+                        c.get(L_ADDR);
+                        c.const64(8);
+                        c.add();
+                        c.set(L_ADDR);
+                        c.write(8, L_B, at);
+                    }
+                }
+                2 | 4 => {
+                    if e.sub == 2 {
+                        c.load_rm(e, size, at);
+                        c.set(L_A);
+                    } else {
+                        load(c, false);
+                    }
+                    c.const64(0);
+                    c.set(L_B);
+                    put(c, e.reg, false, L_A);
+                    put(c, e.reg, true, L_B);
+                }
+                3 => {
+                    c.get(L_STATE);
+                    c.load64(half(e.reg, false));
+                    c.mask(size);
+                    c.set(L_R);
+                    if e.mode != M_REG {
+                        c.address(e);
+                    }
+                    c.store_rm(e, size, L_R, at);
+                }
+                _ => {
+                    take(c, e.reg, false, L_R);
+                    if e.mode == M_REG {
+                        put(c, e.rm, false, L_R);
+                    } else {
+                        c.address(e);
+                        c.write(8, L_R, at);
+                    }
+                }
+            }
+        }
+        K_SETCC => {
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            c.cond(e.sub);
+            c.op(0xad); // i64.extend_i32_u
+            c.set(L_R);
+            if e.mode != M_REG {
+                c.address(e);
+            }
+            c.store_rm(e, 1, L_R, at);
+        }
+        K_CMOV => {
+            // The source is read whatever the condition, and the destination
+            // written: a false one still clears a 32-bit register's upper half.
+            c.load_rm(e, size, at);
+            c.set(L_B);
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            c.get(L_B);
+            c.reg(e.reg, size);
+            c.cond(e.sub);
+            c.op(0x1b); // select
+            c.set(L_R);
+            c.set_reg(e.reg, size, L_R);
+        }
+        K_IMUL => {
+            // IMUL r, r/m (and r, r/m, imm): only CF and OF change, set when the
+            // product does not fit the operand size.
+            c.load_rm(e, size, at);
+            c.sext(size);
+            c.set(L_A);
+            if e.sub == 0 {
+                c.reg(e.reg, size);
+                c.sext(size);
+            } else {
+                c.const64(e.imm);
+            }
+            c.set(L_B);
+            c.get(L_A);
+            c.get(L_B);
+            c.mul();
+            c.set(L_R);
+            if size == 8 {
+                c.mulhi(true);
+                c.get(L_R);
+                c.const64(63);
+                c.op(0x87); // i64.shr_s
+            } else {
+                c.get(L_R);
+                c.mask(size);
+                c.sext(size);
+                c.get(L_R);
+            }
+            c.op(0x52); // i64.ne
+            c.set(L_C);
+            c.get(L_R);
+            c.mask(size);
+            c.set(L_R);
+            c.set_reg(e.reg, size, L_R);
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            c.put_flags(flag::CF | flag::OF, |c| {
+                c.get(L_C);
+                c.op(0xad);
+                c.const64(flag::CF | flag::OF);
+                c.mul();
+            });
+        }
+        K_CVT => {
+            c.reg(RAX as u8, 8);
+            if e.sub == 0 {
+                // CBW, CWDE, CDQE: rAX from its lower half, sign-extended.
+                c.sext(size / 2);
+                c.mask(size);
+                c.set(L_R);
+                c.set_reg(RAX as u8, size, L_R);
+            } else {
+                // CWD, CDQ, CQO: rDX all rAX's sign.
+                c.const64(64 - u64::from(size) * 8);
+                c.shl();
+                c.const64(63);
+                c.op(0x87); // i64.shr_s
+                c.mask(size);
+                c.set(L_R);
+                c.set_reg(RDX as u8, size, L_R);
+            }
+        }
+        K_BITSCAN => {
+            let bits = u64::from(size) * 8;
+            c.load_rm(e, size, at);
+            c.set(L_B);
+            c.flags(at.pending);
+            here.pending = Pending::None;
+            if e.sub < 2 {
+                // BSF, BSR: ZF says the source is 0, and then the destination
+                // is left as it was.
+                c.put_flags(flag::ZF, |c| {
+                    c.get(L_B);
+                    c.op(0x50); // i64.eqz
+                    c.op(0xad);
+                    c.const64(6);
+                    c.shl();
+                });
+                c.get(L_B);
+                c.const64(0);
+                c.op(0x52); // i64.ne
+                c.op(0x04); // if
+                c.op(0x40);
+                if e.sub == 0 {
+                    c.get(L_B);
+                    c.op(0x7a); // i64.ctz
+                } else {
+                    c.const64(63);
+                    c.get(L_B);
+                    c.op(0x79); // i64.clz
+                    c.sub();
+                }
+                c.set(L_R);
+                c.set_reg(e.reg, size, L_R);
+                c.op(0x0b); // end
+            } else {
+                // TZCNT, LZCNT: the width for a source of 0; CF says it was 0,
+                // ZF that the count is.
+                c.get(L_B);
+                if e.sub == 2 {
+                    if size < 8 {
+                        c.const64(1 << bits);
+                        c.or();
+                    }
+                    c.op(0x7a); // i64.ctz
+                } else {
+                    c.op(0x79); // i64.clz
+                    c.const64(64 - bits);
+                    c.sub();
+                }
+                c.set(L_R);
+                c.set_reg(e.reg, size, L_R);
+                c.put_flags(flag::CF | flag::ZF, |c| {
+                    c.get(L_B);
+                    c.op(0x50); // i64.eqz
+                    c.op(0xad);
+                    c.get(L_R);
+                    c.op(0x50);
+                    c.op(0xad);
+                    c.const64(6);
+                    c.shl();
+                    c.or();
+                });
+            }
+        }
         K_SHIFT if e.sub <= 1 => {
             // ROL and ROR, as `shift_rotate`: the count is cut to 5 or 6 bits
             // (so it is below the width); a count of 0 changes nothing but
@@ -1826,7 +2371,7 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
 
     // The module around the one function.
     let mut body = Code::new();
-    body.uleb(4); // four runs of locals:
+    body.uleb(5); // five runs of locals:
     body.uleb(7); //   seven i64
     body.op(0x7e);
     body.uleb(4); //   four i32
@@ -1835,6 +2380,8 @@ pub(super) fn compile_region(pieces: &[Piece]) -> Option<Block> {
     body.op(0x7e);
     body.uleb(1); //   the answer, i32
     body.op(0x7f);
+    body.uleb(2); //   two scratch i64
+    body.op(0x7e);
     // The registers it uses, in.
     for n in 0..16u32 {
         if c.used & 1 << n != 0 {
@@ -1927,6 +2474,7 @@ impl Cpu {
         self.jit_cache = Vec::new();
         self.jit_pages = Vec::new();
         self.jit_page_index = BTreeMap::new();
+        self.jit_entries = BTreeMap::new();
         self.code_bits = Vec::new();
     }
 
@@ -1941,6 +2489,7 @@ impl Cpu {
         self.jit_cache.fill(Slot::EMPTY);
         self.jit_pages.clear();
         self.jit_page_index.clear();
+        self.jit_entries.clear();
         self.code_bits.clear();
         self.jtlb_bump();
         self.jit_flushed_bytes = self.jit_stats.module_bytes;
@@ -1974,8 +2523,10 @@ impl Cpu {
 
     /// The counts: `(why, opcode, times)`, most frequent first. `why` is 0
     /// when the fast path does not decode the instruction, 1 when it does but
-    /// no block covers it, 2 when a block would cover it but none ran (not hot
-    /// yet, too little room, its code page not in the TLB). `opcode` is the
+    /// no block covers it, and when a block would cover it but none ran: 2 not
+    /// hot yet, 3 too little room, 4 its code page not in the TLB, 5 the block
+    /// stopped before its first instruction (a memory access refused), 6
+    /// anything else (code changed, compiling gave nothing). `opcode` is the
     /// first byte after the prefixes, or `0x0f00 | byte` for a two-byte one;
     /// bit 15 marks an `FS`/`GS` prefix.
     pub fn block_census(&self) -> Vec<(u8, u16, u64)> {
@@ -1986,6 +2537,13 @@ impl Cpu {
             .collect();
         out.sort_by_key(|r| core::cmp::Reverse(r.2));
         out
+    }
+
+    /// After [`Cpu::run_block`] ran nothing: whether a block may start at the
+    /// next instruction, so the run loop should look there. Not after code
+    /// that is only not hot yet, or a stretch short of room.
+    pub(super) fn look_after_miss(&self) -> bool {
+        !matches!(self.jit_why, WHY_COLD | WHY_ROOM)
     }
 
     /// Count the instruction at `rip`, which no block is about to run.
@@ -2020,7 +2578,7 @@ impl Cpu {
         } else if !covers(&e) {
             1
         } else {
-            2
+            self.jit_why
         };
         if let Some(m) = self.jit_census.as_mut() {
             *m.entry((why, op)).or_insert(0) += 1;
@@ -2041,6 +2599,10 @@ impl Cpu {
         out[18] = (STATE_VAL as usize, self.jit_val);
         out[19] = (STATE_FS as usize, self.seg[SegId::Fs as usize].base);
         out[20] = (STATE_GS as usize, self.seg[SegId::Gs as usize].base);
+        for (n, x) in self.xmm.iter().enumerate() {
+            out[21 + 2 * n] = (STATE_XMM as usize + n * 16, *x as u64);
+            out[22 + 2 * n] = (STATE_XMM as usize + n * 16 + 8, (*x >> 64) as u64);
+        }
         out
     }
 
@@ -2050,6 +2612,9 @@ impl Cpu {
         self.r.copy_from_slice(&words[..16]);
         self.rip = words[16];
         self.rflags = words[17];
+        for (n, x) in self.xmm.iter_mut().enumerate() {
+            *x = u128::from(words[21 + 2 * n]) | u128::from(words[22 + 2 * n]) << 64;
+        }
     }
 
     /// Where `size` bytes at `addr` are in RAM, when reaching them changes
@@ -2183,7 +2748,7 @@ impl Cpu {
         self.dispatch[at + 1] =
             (self.dispatch_epoch & 0xffff_ffff) | u64::from(self.tlb_ver[set]) << 32;
         self.dispatch[at + 2] = u64::from(entry) | u64::from(name) << 32;
-        self.dispatch[at + 3] = u64::from(self.cpl);
+        self.dispatch[at + 3] = self.dispatch_ctx;
     }
 
     /// Drop every dispatch slot: the epoch moves (kept odd; the table is
@@ -2223,14 +2788,14 @@ impl Cpu {
             self.jtlb_key = key;
             self.jtlb_bump();
         }
-        // The dispatch table's slots each carry their CPL, so a system call
-        // and its return (which change only that) leave them.
-        let dkey = (
-            self.tlb_gen,
-            pcid as u16,
-            self.pcid_gen[pcid],
-            self.paging(),
-        );
+        // The dispatch table's slots each carry their context: the CPL, so a
+        // system call and its return (which change only that) leave them; and
+        // the PCID and its flush generation, so a switch to another address
+        // space and back, or a flush of one space, leaves the others'.
+        self.dispatch_ctx = u64::from(self.cpl)
+            | (pcid as u64) << 8
+            | (self.pcid_gen[pcid] & ((1 << 44) - 1)) << 20;
+        let dkey = (self.tlb_gen, 0, 0, self.paging());
         if dkey != self.dispatch_key {
             self.dispatch_key = dkey;
             self.dispatch_bump();
@@ -2389,19 +2954,10 @@ impl Cpu {
     /// The compiled page and piece for `start`, at `p` in RAM, if its page has
     /// been compiled with a piece there; links `slot` to it.
     fn link(&mut self, at: usize, start: u64, p: usize) -> bool {
-        let frame = p & !0xfff;
-        let Some(ids) = self.jit_page_index.get(&(start & !0xfff, frame)) else {
+        let Some(&(id, entry)) = self.jit_entries.get(&(start, p & !0xfff)) else {
             return false;
         };
-        let Some((id, entry)) = ids.iter().find_map(|&id| {
-            let e = self.jit_pages[id as usize]
-                .entries
-                .iter()
-                .position(|e| e.0 == start)?;
-            Some((id, e))
-        }) else {
-            return false;
-        };
+        let entry = usize::from(entry);
         let page = &self.jit_pages[id as usize];
         let slot = &mut self.jit_cache[at];
         slot.page = id;
@@ -2431,7 +2987,27 @@ impl Cpu {
                     .collect()
             })
             .unwrap_or_default();
-        let b = self.compile_page(&[start], frame, &held);
+        // With it, the other addresses of the page that are warm (a quarter
+        // as hot) and not compiled yet: one module for what would otherwise be
+        // several, each compiled and installed on its own a little later.
+        let mut roots = alloc::vec![start];
+        let page = start & !0xfff;
+        let warm = (self.jit_hot / 4).max(2);
+        let base = (page ^ (page >> 12)) as usize & (SLOTS - 1);
+        for off in 0..0x1000usize {
+            // The slots of the page's addresses: its offset XOR the page's bits.
+            let s = &self.jit_cache[(base ^ off) & (SLOTS - 1)];
+            if s.tag & !0xfff == page
+                && s.tag != start
+                && s.page == NO_BLOCK
+                && s.heat != REFUSED
+                && s.heat >= warm
+                && !held.contains(&s.tag)
+            {
+                roots.push(s.tag);
+            }
+        }
+        let b = self.compile_page(&roots, frame, &held);
         let Some(b) = b else {
             return false;
         };
@@ -2471,6 +3047,7 @@ impl Cpu {
         let id = self.jit_pages.len() as u32;
         self.jit_page_index.entry(key).or_default().push(id);
         self.jit_pages.push(page);
+        self.index_entries(id);
         true
     }
 
@@ -2614,6 +3191,7 @@ impl Cpu {
                 .or_default()
                 .push(id);
             self.jit_pages.push(page);
+            self.index_entries(id);
         }
         true
     }
@@ -2655,7 +3233,28 @@ impl Cpu {
         if let Some(ids) = self.jit_page_index.get_mut(&key) {
             ids.retain(|&i| i != id);
         }
+        let frame = page.frame;
+        for (start, _) in &self.jit_pages[id as usize].entries {
+            if self
+                .jit_entries
+                .get(&(*start, frame))
+                .is_some_and(|e| e.0 == id)
+            {
+                self.jit_entries.remove(&(*start, frame));
+            }
+        }
         false
+    }
+
+    /// Put the pieces of compiled page `id` in the index [`Cpu::link`] looks
+    /// in; a piece another page already holds stays with it.
+    fn index_entries(&mut self, id: u32) {
+        let page = &self.jit_pages[id as usize];
+        for (n, (start, _)) in page.entries.iter().enumerate() {
+            self.jit_entries
+                .entry((*start, page.frame))
+                .or_insert((id, n as u16));
+        }
     }
 
     /// Run compiled code at `rip`, if there is some and its piece there fits
@@ -2670,6 +3269,7 @@ impl Cpu {
             self.jit_cache = vec![Slot::EMPTY; SLOTS];
         }
         let at = ((start ^ (start >> 12)) as usize) & (SLOTS - 1);
+        self.jit_why = WHY_FETCH;
         let Some(p) = self.quiet_fetch(start) else {
             self.jit_stats.fetch_miss += 1;
             return 0;
@@ -2677,6 +3277,7 @@ impl Cpu {
         if p + 16 > self.ram.len() {
             return 0;
         }
+        self.jit_why = WHY_COLD;
         if self.jit_cache[at].tag != start {
             self.jit_cache[at] = Slot {
                 tag: start,
@@ -2704,6 +3305,7 @@ impl Cpu {
         if self.jit_cache[at].page == NO_BLOCK {
             let heat = self.jit_cache[at].heat;
             if heat == REFUSED {
+                self.jit_why = WHY_OTHER;
                 return 0;
             }
             if heat + 1 < self.jit_hot {
@@ -2718,6 +3320,7 @@ impl Cpu {
                     ..keep
                 };
             }
+            self.jit_why = WHY_OTHER;
             if !(self.compile_entry(start, p) && self.link(at, start, p)) {
                 self.jit_cache[at].heat = REFUSED;
                 self.jit_stats.refused += 1;
@@ -2727,8 +3330,11 @@ impl Cpu {
         let slot = self.jit_cache[at];
         if u64::from(slot.count) > room {
             self.jit_stats.room_short += 1;
+            self.jit_stats.room_zero += u64::from(room == 0);
+            self.jit_why = WHY_ROOM;
             return 0;
         }
+        self.jit_why = WHY_OTHER;
         if !self.page_is_current(slot.page) {
             self.jit_cache[at].page = NO_BLOCK;
             self.jit_cache[at].heat = 1;
@@ -2776,12 +3382,25 @@ impl Cpu {
                 self.jit_stats.exits_same_page += 1;
             } else if to.tag == r && to.page != NO_BLOCK {
                 self.jit_stats.exits_compiled += 1;
+                let d = ((r ^ (r >> 12)) as usize & (DISPATCH_SLOTS - 1)) * 4;
+                let set = (r >> 12) as usize & (TLB_SETS - 1);
+                let why = if self.dispatch.get(d) != Some(&r) {
+                    0
+                } else if self.dispatch[d + 1] & 0xffff_ffff != self.dispatch_epoch & 0xffff_ffff {
+                    1
+                } else if self.dispatch[d + 1] >> 32 != u64::from(self.tlb_ver[set]) {
+                    2
+                } else {
+                    3
+                };
+                self.jit_stats.chain_misses[why] += 1;
             } else {
                 self.jit_stats.exits_other += 1;
             }
         }
         if ran == 0 {
             self.jit_stats.empty_runs += 1;
+            self.jit_why = WHY_EMPTY;
         } else {
             self.jit_stats.runs += 1;
             if ran < u32::from(slot.count) {
@@ -3082,7 +3701,152 @@ mod tests {
         };
         let sized = |op: u8, width: u64| if width == 0 { op & !1 } else { op };
         let imm_len = |width: u64| [1usize, 2, 4, 4][width as usize];
-        match rng.below(25) {
+        match rng.below(38) {
+            36 | 37 => {
+                // The SSE moves and PXOR, on any XMM register: (prefix, opcode).
+                let (prefix, op) = [
+                    (0x66u8, 0x6fu8),
+                    (0xf3, 0x6f),
+                    (0x66, 0x7f),
+                    (0xf3, 0x7f),
+                    (0x66, 0x6e),
+                    (0x66, 0x7e),
+                    (0xf3, 0x7e),
+                    (0x66, 0xd6),
+                    (0x66, 0xef),
+                    (0, 0x28),
+                    (0, 0x29),
+                ][rng.below(11) as usize];
+                let x = rng.below(16) as u8;
+                // The r/m: memory, an XMM register, or for MOVD/MOVQ a general
+                // one (written only by 0F 7E, so a free one).
+                let rm = if op == 0x7e && prefix == 0x66 || op == 0x6e {
+                    other
+                } else {
+                    rng.below(16) as u8
+                };
+                let wide = op == 0x6e || op == 0x7e && prefix == 0x66;
+                if prefix != 0 {
+                    out.push(prefix);
+                }
+                let b = if memory { 0 } else { rm >> 3 };
+                out.push(0x40 | u8::from(wide && rng.below(2) == 0) << 3 | (x >> 3) << 2 | b);
+                let md_rm = if memory { md_rm } else { 0xc0 | (rm & 7) };
+                out.extend([0x0f, op, md_rm | (x & 7) << 3]);
+                out.extend(&tail);
+            }
+            25 => {
+                // SETcc r/m8: without REX any of AL..BL and AH..BH.
+                let cc = rng.below(16) as u8;
+                if !memory && rng.below(2) == 0 {
+                    out.extend([0x0f, 0x90 | cc, 0xc0 | rng.below(8) as u8]);
+                } else {
+                    lead(out, 0, rm_ext, 0);
+                    out.extend([0x0f, 0x90 | cc, md_rm]);
+                    out.extend(&tail);
+                }
+            }
+            26 => {
+                // CMOVcc r, r/m.
+                let width = width.max(1);
+                lead(out, reg, rm_ext, width);
+                out.extend([0x0f, 0x40 | rng.below(16) as u8, md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            27 => {
+                // IMUL r, r/m; IMUL r, r/m, imm16/32; IMUL r, r/m, imm8.
+                let width = width.max(1);
+                lead(out, reg, rm_ext, width);
+                let modrm = md_rm | (reg & 7) << 3;
+                match rng.below(3) {
+                    0 => {
+                        out.extend([0x0f, 0xaf, modrm]);
+                        out.extend(&tail);
+                    }
+                    1 => {
+                        out.extend([0x69, modrm]);
+                        out.extend(&tail);
+                        out.extend(&imm[..imm_len(width)]);
+                    }
+                    _ => {
+                        out.extend([0x6b, modrm]);
+                        out.extend(&tail);
+                        out.push(imm[0]);
+                    }
+                }
+            }
+            28 => {
+                // CBW, CWDE, CDQE; CWD, CDQ, CQO.
+                lead(out, 0, 0, width.max(1));
+                out.push(0x98 + rng.below(2) as u8);
+            }
+            29 => {
+                // BSF, BSR, and with F3 TZCNT, LZCNT.
+                let width = width.max(1);
+                if rng.below(2) == 0 {
+                    out.push(0xf3);
+                }
+                lead(out, reg, rm_ext, width);
+                out.extend([0x0f, 0xbc + rng.below(2) as u8, md_rm | (reg & 7) << 3]);
+                out.extend(&tail);
+            }
+            30 => {
+                // TEST AL/AX/EAX/RAX, imm.
+                lead(out, 0, 0, width);
+                out.push(if width == 0 { 0xa8 } else { 0xa9 });
+                out.extend(&imm[..imm_len(width)]);
+            }
+            31 | 32 => {
+                // MUL, IMUL, DIV, IDIV: after zeroing rDX, or extending rAX
+                // into it, or neither (when a division may fault).
+                match rng.below(3) {
+                    0 => out.extend([0x31, 0xd2]), // xor edx, edx
+                    1 => out.extend([0x48, 0x99]), // cqo
+                    _ => {}
+                }
+                lead(out, 0, rm_ext, width);
+                out.extend([sized(0xf7, width), md_rm | (4 + rng.below(4) as u8) << 3]);
+                out.extend(&tail);
+            }
+            33 | 34 => {
+                // Byte operations without REX: registers AL..BL and AH..BH.
+                let r = rng.below(8) as u8;
+                let modrm = if memory {
+                    md_rm | r << 3
+                } else {
+                    0xc0 | r << 3 | rng.below(8) as u8
+                };
+                let tail: &[u8] = if memory { &tail } else { &[] };
+                let with = |modrm: u8, digit: u8| (modrm & !0x38) | digit << 3;
+                match rng.below(9) {
+                    0 => out.extend([alu << 3, modrm]),
+                    1 => out.extend([alu << 3 | 2, modrm]),
+                    2 => out.extend([0x84, modrm]),
+                    3 => out.extend([0x88, modrm]),
+                    4 => out.extend([0x8a, modrm]),
+                    5 => out.extend([0x86, modrm]),
+                    6 => {
+                        out.extend([0xb0 | r, imm[0]]);
+                        return;
+                    }
+                    7 => {
+                        // TEST imm8, NOT, NEG, MUL, IMUL.
+                        let digit = rng.pick(&[0u8, 2, 3, 4, 5]);
+                        out.extend([0xf6, with(modrm, digit)]);
+                        out.extend(tail);
+                        if digit == 0 {
+                            out.push(imm[0]);
+                        }
+                        return;
+                    }
+                    _ => {
+                        // MOVZX/MOVSX into EAX..EBX or EBP.
+                        let d = rng.pick(&[0u8, 1, 2, 3, 5]);
+                        out.extend([0x0f, rng.pick(&[0xb6, 0xbe]), with(modrm, d)]);
+                    }
+                }
+                out.extend(tail);
+            }
             21..=23 => {
                 // SHL, SHR, SAR, SAL (and ROL/ROR, which a block leaves to the
                 // interpreter): by 1, by an immediate of any count, or by CL.
@@ -3320,6 +4084,9 @@ mod tests {
         for r in cpu.r.iter_mut() {
             *r = rng.value();
         }
+        for x in cpu.xmm.iter_mut() {
+            *x = u128::from(rng.value()) | u128::from(rng.value()) << 64;
+        }
         cpu.r[RSP] = STACK;
         cpu.r[6] = DATA;
         cpu.r[7] = DATA + 0x800;
@@ -3333,35 +4100,40 @@ mod tests {
         cpu
     }
 
-    /// Generated programs, each run twice from the same start: by the
-    /// interpreter alone, and with compiled blocks. After every stretch of
-    /// steps the two machines must be the same in every register, every flag
-    /// and every byte of memory, having run the same number of instructions.
+    /// Generated programs, each run three times from the same start: by
+    /// `step` alone, by the interpreter with its fast path, and with compiled
+    /// blocks. After every stretch of steps the machines must be the same in
+    /// every register, every flag and every byte of memory, having run the
+    /// same number of instructions.
     #[test]
     fn a_machine_with_compiled_blocks_is_the_machine_without_them() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let (mut compiled, mut total) = (0u64, 0u64);
-        for case in 0..300 {
+        for case in 0..600 {
             let code = program(&mut rng);
             let seed = rng.next() | 1;
+            let mut slow = machine(&code, seed, 60);
+            slow.set_fast_path(false);
             let mut plain = machine(&code, seed, 60);
             let mut blocks = machine(&code, seed, 60);
             blocks.set_block_host(Some(Box::new(WasmiBlocks::new())));
             for stretch in 0.. {
                 // Odd-sized stretches, so blocks meet the budget's end.
                 let steps = 1 + rng.below(700);
-                let (a, b) = (plain.run(steps), blocks.run(steps));
-                let what = format!("case {case}, stretch {stretch}, code {code:02x?}");
-                assert_eq!(a, b, "{what}");
-                assert_eq!(plain.insns, blocks.insns, "instructions run: {what}");
-                assert_eq!(plain.r, blocks.r, "registers: {what}");
-                assert_eq!(plain.rip, blocks.rip, "rip: {what}");
-                assert_eq!(plain.rflags, blocks.rflags, "flags: {what}");
-                assert!(plain.ram == blocks.ram, "memory: {what}");
-                assert_eq!(
-                    plain.rex_present, blocks.rex_present,
-                    "the REX note: {what}"
-                );
+                let (s, a, b) = (slow.run(steps), plain.run(steps), blocks.run(steps));
+                for (other, halt, by) in [(&slow, s, "step"), (&blocks, b, "blocks")] {
+                    let what = format!(
+                        "{by} against the fast path: case {case}, stretch {stretch}, code {code:02x?}"
+                    );
+                    assert_eq!(a, halt, "{what}");
+                    assert_eq!(plain.insns, other.insns, "instructions run: {what}");
+                    assert_eq!(plain.r, other.r, "registers: {what}");
+                    assert_eq!(plain.rip, other.rip, "rip: {what}");
+                    assert_eq!(plain.rflags, other.rflags, "flags: {what}");
+                    assert_eq!(plain.xmm, other.xmm, "XMM registers: {what}");
+                    assert!(plain.ram == other.ram, "memory: {what}");
+                    assert_eq!(plain.rex_present, other.rex_present, "the REX note: {what}");
+                }
                 if a != Halt::OutOfBudget || stretch > 400 {
                     break;
                 }
