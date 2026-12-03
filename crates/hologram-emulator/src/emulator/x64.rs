@@ -1140,6 +1140,8 @@ pub struct Cpu {
     /// Compiled pages of guest code, and where each is by guest page and frame.
     jit_pages: Vec<jit::PageCode>,
     jit_page_index: BTreeMap<(u64, usize), Vec<u32>>,
+    /// Every live compiled piece by its start and frame: its page and piece number.
+    jit_entries: BTreeMap<(u64, usize), (u32, u16)>,
     /// One byte a page of RAM: compiled code was made from this page and it
     /// has not been stored to since. A store to such a page moves `code_gen`.
     code_bits: Vec<u8>,
@@ -1356,6 +1358,7 @@ impl Cpu {
             jit_cache: Vec::new(),
             jit_pages: Vec::new(),
             jit_page_index: BTreeMap::new(),
+            jit_entries: BTreeMap::new(),
             code_bits: Vec::new(),
             code_gen: 0,
             jit_insns: 0,

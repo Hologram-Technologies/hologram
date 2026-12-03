@@ -2474,6 +2474,7 @@ impl Cpu {
         self.jit_cache = Vec::new();
         self.jit_pages = Vec::new();
         self.jit_page_index = BTreeMap::new();
+        self.jit_entries = BTreeMap::new();
         self.code_bits = Vec::new();
     }
 
@@ -2488,6 +2489,7 @@ impl Cpu {
         self.jit_cache.fill(Slot::EMPTY);
         self.jit_pages.clear();
         self.jit_page_index.clear();
+        self.jit_entries.clear();
         self.code_bits.clear();
         self.jtlb_bump();
         self.jit_flushed_bytes = self.jit_stats.module_bytes;
@@ -2952,19 +2954,10 @@ impl Cpu {
     /// The compiled page and piece for `start`, at `p` in RAM, if its page has
     /// been compiled with a piece there; links `slot` to it.
     fn link(&mut self, at: usize, start: u64, p: usize) -> bool {
-        let frame = p & !0xfff;
-        let Some(ids) = self.jit_page_index.get(&(start & !0xfff, frame)) else {
+        let Some(&(id, entry)) = self.jit_entries.get(&(start, p & !0xfff)) else {
             return false;
         };
-        let Some((id, entry)) = ids.iter().find_map(|&id| {
-            let e = self.jit_pages[id as usize]
-                .entries
-                .iter()
-                .position(|e| e.0 == start)?;
-            Some((id, e))
-        }) else {
-            return false;
-        };
+        let entry = usize::from(entry);
         let page = &self.jit_pages[id as usize];
         let slot = &mut self.jit_cache[at];
         slot.page = id;
@@ -3034,6 +3027,7 @@ impl Cpu {
         let id = self.jit_pages.len() as u32;
         self.jit_page_index.entry(key).or_default().push(id);
         self.jit_pages.push(page);
+        self.index_entries(id);
         true
     }
 
@@ -3177,6 +3171,7 @@ impl Cpu {
                 .or_default()
                 .push(id);
             self.jit_pages.push(page);
+            self.index_entries(id);
         }
         true
     }
@@ -3218,7 +3213,28 @@ impl Cpu {
         if let Some(ids) = self.jit_page_index.get_mut(&key) {
             ids.retain(|&i| i != id);
         }
+        let frame = page.frame;
+        for (start, _) in &self.jit_pages[id as usize].entries {
+            if self
+                .jit_entries
+                .get(&(*start, frame))
+                .is_some_and(|e| e.0 == id)
+            {
+                self.jit_entries.remove(&(*start, frame));
+            }
+        }
         false
+    }
+
+    /// Put the pieces of compiled page `id` in the index [`Cpu::link`] looks
+    /// in; a piece another page already holds stays with it.
+    fn index_entries(&mut self, id: u32) {
+        let page = &self.jit_pages[id as usize];
+        for (n, (start, _)) in page.entries.iter().enumerate() {
+            self.jit_entries
+                .entry((*start, page.frame))
+                .or_insert((id, n as u16));
+        }
     }
 
     /// Run compiled code at `rip`, if there is some and its piece there fits
