@@ -3058,7 +3058,7 @@ impl X64Workspace {
              \"moduleBytes\":{},\"refused\":{},\"codeChanged\":{},\"roomShort\":{},\
              \"fetchMiss\":{},\"reads\":{},\"writes\":{},\"refusedAccesses\":{},\
              \"rechecks\":{},\"blockInsns\":{},\"insns\":{},\"installs\":{},\"installMs\":{:.3},\
-             \"exitsSamePage\":{},\"exitsCompiled\":{},\"exitsOther\":{},\"pages\":{},\"flushes\":{}}}",
+             \"exitsSamePage\":{},\"exitsCompiled\":{},\"exitsOther\":{},\"pages\":{},\"flushes\":{},             \"chainMisses\":{:?},\"roomZero\":{}}}",
             s.runs,
             s.empty_runs,
             s.stopped_early,
@@ -3080,7 +3080,9 @@ impl X64Workspace {
             s.exits_compiled,
             s.exits_other,
             s.pages,
-            s.flushes
+            s.flushes,
+            s.chain_misses,
+            s.room_zero
         )
     }
 

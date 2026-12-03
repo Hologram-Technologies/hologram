@@ -162,6 +162,13 @@ pub struct BlockStats {
     pub exits_same_page: u64,
     pub exits_compiled: u64,
     pub exits_other: u64,
+    /// While the census is on: of the exits to another compiled page's
+    /// entry, why the block did not go on into it there: the dispatch slot
+    /// held another address (or none), its epoch had moved, its page's TLB
+    /// set had changed, or it was filled at another privilege level.
+    pub chain_misses: [u64; 4],
+    /// Of `room_short`, the times there was no room at all.
+    pub room_zero: u64,
     /// Distinct pages of guest code compiled (by address and frame).
     pub pages: u64,
     /// Times every compiled block was let go, its code budget spent.
@@ -3170,6 +3177,7 @@ impl Cpu {
         let slot = self.jit_cache[at];
         if u64::from(slot.count) > room {
             self.jit_stats.room_short += 1;
+            self.jit_stats.room_zero += u64::from(room == 0);
             self.jit_why = WHY_ROOM;
             return 0;
         }
@@ -3221,6 +3229,18 @@ impl Cpu {
                 self.jit_stats.exits_same_page += 1;
             } else if to.tag == r && to.page != NO_BLOCK {
                 self.jit_stats.exits_compiled += 1;
+                let d = ((r ^ (r >> 12)) as usize & (DISPATCH_SLOTS - 1)) * 4;
+                let set = (r >> 12) as usize & (TLB_SETS - 1);
+                let why = if self.dispatch.get(d) != Some(&r) {
+                    0
+                } else if self.dispatch[d + 1] & 0xffff_ffff != self.dispatch_epoch & 0xffff_ffff {
+                    1
+                } else if self.dispatch[d + 1] >> 32 != u64::from(self.tlb_ver[set]) {
+                    2
+                } else {
+                    3
+                };
+                self.jit_stats.chain_misses[why] += 1;
             } else {
                 self.jit_stats.exits_other += 1;
             }
