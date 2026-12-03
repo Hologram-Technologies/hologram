@@ -2537,6 +2537,13 @@ impl Cpu {
         out
     }
 
+    /// After [`Cpu::run_block`] ran nothing: whether a block may start at the
+    /// next instruction, so the run loop should look there. Not after code
+    /// that is only not hot yet, or a stretch short of room.
+    pub(super) fn look_after_miss(&self) -> bool {
+        !matches!(self.jit_why, WHY_COLD | WHY_ROOM)
+    }
+
     /// Count the instruction at `rip`, which no block is about to run.
     pub(super) fn census(&mut self) {
         let Some(p) = self.quiet_fetch(self.rip) else {
@@ -3262,6 +3269,7 @@ impl Cpu {
         if self.jit_cache[at].page == NO_BLOCK {
             let heat = self.jit_cache[at].heat;
             if heat == REFUSED {
+                self.jit_why = WHY_OTHER;
                 return 0;
             }
             if heat + 1 < self.jit_hot {

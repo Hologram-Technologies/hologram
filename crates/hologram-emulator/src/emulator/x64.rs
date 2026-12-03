@@ -2381,6 +2381,8 @@ impl Cpu {
         // it finds. Where it looks changes nothing the machine does.
         let mut look = true;
         let mut after_block = false;
+        // Lookups in a row that found code not hot yet, or no room.
+        let mut misses = 0u32;
         while i < max_steps {
             // A compiled block for the code here, when it fits in what may run
             // before the next step with something to check.
@@ -2390,11 +2392,17 @@ impl Cpu {
                     self.skip_quiet(n);
                     i += n;
                     after_block = true;
+                    misses = 0;
                     continue;
                 }
-                // Nothing ran here (a block that stopped before its first
-                // instruction, or none yet): look again after this one.
-                after_block = true;
+                // Nothing ran here: look again after this one. Where the code
+                // is only not hot yet, or the room short, not for long: a run
+                // of cold straight-line code would otherwise pay a lookup for
+                // every instruction (it is looked up again where entered).
+                if !self.look_after_miss() {
+                    misses += 1;
+                }
+                after_block = misses < 3;
                 if self.jit_census.is_some() {
                     self.census();
                 }
@@ -2413,7 +2421,11 @@ impl Cpu {
             let quiet = self.step_fast()?;
             self.insns = self.insns.wrapping_add(1);
             i += 1;
-            look = after_block || self.rip.wrapping_sub(before) > 15;
+            let jumped = self.rip.wrapping_sub(before) > 15;
+            look = after_block || jumped;
+            if jumped {
+                misses = 0;
+            }
             after_block = false;
             if !quiet {
                 break;
