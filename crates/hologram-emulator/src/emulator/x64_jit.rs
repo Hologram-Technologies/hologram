@@ -62,8 +62,8 @@ const STATE_JEPOCH: u32 = core::mem::offset_of!(Cpu, jtlb_epoch) as u32;
 const STATE_DISPATCH: u32 = core::mem::offset_of!(Cpu, dispatch_ptr) as u32;
 const STATE_DEPOCH: u32 = core::mem::offset_of!(Cpu, dispatch_epoch) as u32;
 const STATE_TLBVER: u32 = core::mem::offset_of!(Cpu, tlb_ver_ptr) as u32;
-/// Where the current privilege level is (a byte).
-const STATE_CPL: u32 = core::mem::offset_of!(Cpu, cpl) as u32;
+/// Where the context dispatch slots are taken in is ([`Cpu::jtlb_sync`]).
+const STATE_DCTX: u32 = core::mem::offset_of!(Cpu, dispatch_ctx) as u32;
 /// Where a block that goes on leaves the function and piece to go on to.
 const STATE_CHAIN: u32 = core::mem::offset_of!(Cpu, jit_chain) as u32;
 /// Set in what a block returns when it goes on into another page: the host
@@ -71,7 +71,8 @@ const STATE_CHAIN: u32 = core::mem::offset_of!(Cpu, jit_chain) as u32;
 pub const CHAIN: u32 = 0x8000_0000;
 /// Slots in the dispatch table; a power of two. Each is 32 bytes: the
 /// address (u64), the epoch and its TLB set's count (u32 each), the piece and
-/// the function's table index (u32 each), and the CPL it was filled at.
+/// the function's table index (u32 each), and the context it was filled in:
+/// the CPL, the address space (PCID) and that space's flush generation.
 const DISPATCH_SLOTS: usize = 1 << 14;
 /// Where the `FS` and `GS` bases are, for operands with those prefixes.
 const STATE_FS: u32 = (core::mem::offset_of!(Cpu, seg)
@@ -168,7 +169,8 @@ pub struct BlockStats {
     /// While the census is on: of the exits to another compiled page's
     /// entry, why the block did not go on into it there: the dispatch slot
     /// held another address (or none), its epoch had moved, its page's TLB
-    /// set had changed, or it was filled at another privilege level.
+    /// set had changed, or it was filled in another context (privilege level,
+    /// or address space and its flushes).
     pub chain_misses: [u64; 4],
     /// Of `room_short`, the times there was no room at all.
     pub room_zero: u64,
@@ -919,14 +921,12 @@ impl Code {
         self.load32(0);
         self.op(0x46);
         self.op(0x71);
-        // the CPL,
+        // the context (CPL, address space and its flushes),
         self.get(L_E);
-        self.load32(24);
+        self.load64(24);
         self.get(L_STATE);
-        self.op(0x2d); // i32.load8_u
-        self.uleb(0);
-        self.uleb(u64::from(STATE_CPL));
-        self.op(0x46); // i32.eq
+        self.load64(STATE_DCTX);
+        self.op(0x51); // i64.eq
         self.op(0x71);
         // and a table at all.
         self.get(L_STATE);
@@ -2748,7 +2748,7 @@ impl Cpu {
         self.dispatch[at + 1] =
             (self.dispatch_epoch & 0xffff_ffff) | u64::from(self.tlb_ver[set]) << 32;
         self.dispatch[at + 2] = u64::from(entry) | u64::from(name) << 32;
-        self.dispatch[at + 3] = u64::from(self.cpl);
+        self.dispatch[at + 3] = self.dispatch_ctx;
     }
 
     /// Drop every dispatch slot: the epoch moves (kept odd; the table is
@@ -2788,14 +2788,14 @@ impl Cpu {
             self.jtlb_key = key;
             self.jtlb_bump();
         }
-        // The dispatch table's slots each carry their CPL, so a system call
-        // and its return (which change only that) leave them.
-        let dkey = (
-            self.tlb_gen,
-            pcid as u16,
-            self.pcid_gen[pcid],
-            self.paging(),
-        );
+        // The dispatch table's slots each carry their context: the CPL, so a
+        // system call and its return (which change only that) leave them; and
+        // the PCID and its flush generation, so a switch to another address
+        // space and back, or a flush of one space, leaves the others'.
+        self.dispatch_ctx = u64::from(self.cpl)
+            | (pcid as u64) << 8
+            | (self.pcid_gen[pcid] & ((1 << 44) - 1)) << 20;
+        let dkey = (self.tlb_gen, 0, 0, self.paging());
         if dkey != self.dispatch_key {
             self.dispatch_key = dkey;
             self.dispatch_bump();

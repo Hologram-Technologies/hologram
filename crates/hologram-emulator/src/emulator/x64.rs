@@ -1059,8 +1059,12 @@ pub struct Cpu {
     /// The code generation the dispatch table was filled at.
     dispatch_code_gen: u64,
     /// What the dispatch table's slots were made under: when it changes, its
-    /// epoch moves. (Not the CPL: each slot carries its own.)
+    /// epoch moves. (Not the CPL or the address space: each slot carries its
+    /// own, in `dispatch_ctx`'s form.)
     dispatch_key: (u64, u16, u64, bool),
+    /// The context a dispatch slot is filled in and taken only in: the CPL,
+    /// the active PCID, and that PCID's flush generation (low 44 bits).
+    dispatch_ctx: u64,
     /// A count per TLB set, moved whenever that set is filled or dropped: a
     /// dispatch slot is live only while its page's set has the count it had.
     tlb_ver: Vec<u32>,
@@ -1330,6 +1334,7 @@ impl Cpu {
             dispatch_epoch: 1,
             dispatch_code_gen: 0,
             dispatch_key: (u64::MAX, 0, 0, false),
+            dispatch_ctx: 0,
             tlb_ver: Vec::new(),
             tlb_ver_ptr: 0,
             jit_chain: 0,
