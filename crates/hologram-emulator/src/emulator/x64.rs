@@ -5168,7 +5168,10 @@ impl Cpu {
                 return alloc::vec![(body + 1) as u8];
             }
             let total = body + 2;
-            assert!(total < 0x1000, "an AML package this large needs a longer PkgLength");
+            assert!(
+                total < 0x1000,
+                "an AML package this large needs a longer PkgLength"
+            );
             alloc::vec![0x40 | (total & 0xf) as u8, (total >> 4) as u8]
         }
         // Device(<name>) { _HID "LNRO0005", _UID, _CRS: its 512-byte register window
@@ -5247,7 +5250,8 @@ impl Cpu {
         // ── FADT (revision 6, 276 bytes) ────────────────────────────────────
         let mut fadt = header(b"FACP", 6);
         fadt.resize(276, 0);
-        let put32 = |t: &mut Vec<u8>, at: usize, v: u32| t[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put32 =
+            |t: &mut Vec<u8>, at: usize, v: u32| t[at..at + 4].copy_from_slice(&v.to_le_bytes());
         let gas = |t: &mut Vec<u8>, at: usize, bits: u8, port: u16| {
             // Generic Address Structure: system I/O, `bits` wide, word access.
             t[at..at + 4].copy_from_slice(&[1, bits, 0, 2]);
@@ -5260,8 +5264,8 @@ impl Cpu {
         put32(&mut fadt, 64, u32::from(PM1A_CNT_PORT)); // PM1a_CNT_BLK
         fadt[88] = 4; // PM1_EVT_LEN
         fadt[89] = 2; // PM1_CNT_LEN
-        // IAPC_BOOT_ARCH (109) 0: no 8042, no legacy devices to probe.
-        // Flags: WBINVD, no fixed power button, no fixed sleep button.
+                      // IAPC_BOOT_ARCH (109) 0: no 8042, no legacy devices to probe.
+                      // Flags: WBINVD, no fixed power button, no fixed sleep button.
         put32(&mut fadt, 112, (1 << 0) | (1 << 4) | (1 << 5));
         fadt[132..140].copy_from_slice(&FACS_PHYS.to_le_bytes()); // X_FIRMWARE_CTRL
         fadt[140..148].copy_from_slice(&DSDT_PHYS.to_le_bytes()); // X_DSDT
@@ -5274,11 +5278,25 @@ impl Cpu {
         rsdt.extend_from_slice(&(MADT_PHYS as u32).to_le_bytes());
         rsdt.extend_from_slice(&(FADT_PHYS as u32).to_le_bytes());
         finalize(&mut rsdt);
-        assert!(RSDT_PHYS + rsdt.len() as u64 <= MADT_PHYS, "the RSDT overruns the MADT");
-        assert!(FADT_PHYS + fadt.len() as u64 <= FACS_PHYS, "the FADT overruns the FACS");
-        assert!(DSDT_PHYS + dsdt.len() as u64 <= 0x0010_0000, "the DSDT overruns the reserved block");
+        assert!(
+            RSDT_PHYS + rsdt.len() as u64 <= MADT_PHYS,
+            "the RSDT overruns the MADT"
+        );
+        assert!(
+            FADT_PHYS + fadt.len() as u64 <= FACS_PHYS,
+            "the FADT overruns the FACS"
+        );
+        assert!(
+            DSDT_PHYS + dsdt.len() as u64 <= 0x0010_0000,
+            "the DSDT overruns the reserved block"
+        );
 
-        for (at, bytes) in [(RSDT_PHYS, &rsdt), (FADT_PHYS, &fadt), (FACS_PHYS, &facs), (DSDT_PHYS, &dsdt)] {
+        for (at, bytes) in [
+            (RSDT_PHYS, &rsdt),
+            (FADT_PHYS, &fadt),
+            (FACS_PHYS, &facs),
+            (DSDT_PHYS, &dsdt),
+        ] {
             let a = at as usize;
             self.ram[a..a + bytes.len()].copy_from_slice(bytes);
         }
@@ -10202,7 +10220,9 @@ mod tests {
     /// A machine not asked keeps the one-entry RSDT.
     #[test]
     fn devices_described_in_acpi_are_well_formed() {
-        let read32 = |cpu: &Cpu, at: u64| u32::from_le_bytes(cpu.ram[at as usize..at as usize + 4].try_into().unwrap());
+        let read32 = |cpu: &Cpu, at: u64| {
+            u32::from_le_bytes(cpu.ram[at as usize..at as usize + 4].try_into().unwrap())
+        };
         let table = |cpu: &Cpu, at: u64| -> Vec<u8> {
             let len = read32(cpu, at + 4) as usize;
             cpu.ram[at as usize..at as usize + len].to_vec()
@@ -10211,34 +10231,59 @@ mod tests {
 
         let mut plain = Cpu::new(2 * 1024 * 1024);
         plain.build_acpi_tables();
-        assert_eq!(table(&plain, RSDT_PHYS).len(), 36 + 4, "a machine not asked lists only the MADT");
+        assert_eq!(
+            table(&plain, RSDT_PHYS).len(),
+            36 + 4,
+            "a machine not asked lists only the MADT"
+        );
 
         let mut cpu = Cpu::new(2 * 1024 * 1024);
         cpu.build_acpi_tables();
         cpu.describe_devices_in_acpi();
         let rsdt = table(&cpu, RSDT_PHYS);
         assert!(sums_to_zero(&rsdt) && &rsdt[0..4] == b"RSDT");
-        assert_eq!(rsdt[36..44], [(MADT_PHYS as u32).to_le_bytes(), (FADT_PHYS as u32).to_le_bytes()].concat()[..]);
+        assert_eq!(
+            rsdt[36..44],
+            [
+                (MADT_PHYS as u32).to_le_bytes(),
+                (FADT_PHYS as u32).to_le_bytes()
+            ]
+            .concat()[..]
+        );
         let fadt = table(&cpu, FADT_PHYS);
         assert!(sums_to_zero(&fadt) && &fadt[0..4] == b"FACP" && fadt.len() == 276 && fadt[8] == 6);
         assert_eq!(read32(&cpu, FADT_PHYS + 40), DSDT_PHYS as u32);
         assert_eq!(read32(&cpu, FADT_PHYS + 36), FACS_PHYS as u32);
         assert_eq!(read32(&cpu, FADT_PHYS + 64), u32::from(PM1A_CNT_PORT));
-        assert_eq!(&cpu.ram[FACS_PHYS as usize..FACS_PHYS as usize + 4], b"FACS");
-        assert_eq!(cpu.port_in(PM1A_CNT_PORT) & 1, 1, "the control block reads SCI_EN");
+        assert_eq!(
+            &cpu.ram[FACS_PHYS as usize..FACS_PHYS as usize + 4],
+            b"FACS"
+        );
+        assert_eq!(
+            cpu.port_in(PM1A_CNT_PORT) & 1,
+            1,
+            "the control block reads SCI_EN"
+        );
         assert_eq!(cpu.port_in(PM1A_EVT_PORT), 0);
         let dsdt = table(&cpu, DSDT_PHYS);
         assert!(sums_to_zero(&dsdt) && &dsdt[0..4] == b"DSDT");
         let body = &dsdt[36..];
         let hids = body.windows(8).filter(|w| w == b"LNRO0005").count();
         assert_eq!(hids, 3, "block, 9p and net, with no display");
-        for (base, irq) in [(VIRTIO_BLK_BASE, VIRTIO_BLK_IRQ), (VIRTIO_9P_BASE, VIRTIO_9P_IRQ), (VIRTIO_NET_BASE, VIRTIO_NET_IRQ)] {
+        for (base, irq) in [
+            (VIRTIO_BLK_BASE, VIRTIO_BLK_IRQ),
+            (VIRTIO_9P_BASE, VIRTIO_9P_IRQ),
+            (VIRTIO_NET_BASE, VIRTIO_NET_IRQ),
+        ] {
             // Memory32Fixed (read-write) at the window, then the extended interrupt.
             let mut crs = vec![0x86, 0x09, 0x00, 0x01];
             crs.extend_from_slice(&(base as u32).to_le_bytes());
             crs.extend_from_slice(&0x200u32.to_le_bytes());
             crs.extend_from_slice(&[0x89, 0x06, 0x00, 0x03, 0x01, irq, 0, 0, 0, 0x79, 0x00]);
-            assert!(body.windows(crs.len()).any(|w| w == &crs[..]), "the window at {base:#x} with IRQ {irq}");
+            assert!(
+                body.windows(crs.len()).any(|w| w == &crs[..]),
+                "the window at {base:#x} with IRQ {irq}"
+            );
         }
         // The Scope's PkgLength spans exactly the rest of the table.
         assert_eq!(body[0], 0x10);
