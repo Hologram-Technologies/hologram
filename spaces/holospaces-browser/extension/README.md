@@ -53,6 +53,29 @@ The router has two roles and asks only for what each needs — nothing more:
 > needs a user gesture a message handler doesn't have, so the content role would
 > silently fail; declaring it is both correct and reliable.)
 
+## The content role's protocol, and what it never carries
+
+A page opens a port named `holospaces-content` and sends one message per fetch (`background.js`, `serveContent`):
+
+- **v1** (older pages): `{ type: "fetch", id, url, method?, headers? }`. The answer is `head { status, contentType, total }`, then `chunk { bytes }`, then `end`.
+- **v2** (Holospace's guest network): `{ type: "fetch", v: 2, id, url, method, headers: [[name, value]], body: base64 | null }`. The answer is `head { status, statusText, headers, url, redirected, contentType }` first, then `chunk { b64 }` as the body arrives, then `end`.
+- **Abort:** `{ type: "abort", id }` stops a fetch. Closing the port stops all of them.
+- **Failure:** a fetch that fails ends with `error { id, error }`.
+
+What every fetch is made with:
+- `credentials: "omit"`, so no cookie or HTTP authentication of the visitor's reaches a site on a page's behalf.
+- `cache: "no-store"` for a v2 fetch, so a guest's traffic stays out of the browser's cache.
+- Redirects followed, with the final URL reported. A service worker's `redirect: "manual"` yields only an opaque answer.
+
+Hosts on the visitor's own network are refused, by name and by literal address, in both roles:
+- loopback, private, CGNAT, link-local (including cloud metadata), "this network", multicast and reserved addresses;
+- IPv6 literals;
+- names under `localhost`, `.local` and `.internal`.
+
+A redirect that leads to such a host is refused too, but only after the redirect's request was sent. The page is refused the answer, not the host the request.
+
+**What `webRequest` would add, and why it is not asked for.** A name that resolves to a private address (DNS rebinding, an intranet name) passes the checks above. The browser gives an extension the address it connected to only in `chrome.webRequest.onResponseStarted` (`details.ip`), which needs the `webRequest` permission. Even then the request has already been sent; the extension could only withhold the answer. Nothing can see the address before connecting (`chrome.dns` is ChromeOS-only). So the gain is read-side protection against rebinding, and the cost is a permission that lets the extension observe every request the browser makes to the hosts it holds (all of them). Kept out for now.
+
 ## Configure for your deployment
 
 `manifest.json` lists **one** origin in both `externally_connectable.matches` and
