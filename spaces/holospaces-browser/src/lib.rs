@@ -2429,25 +2429,77 @@ impl X64Workspace {
                 "the machine's RAM could not all be fetched",
             ));
         }
-        let store = MemKappaStore::new();
-        // A legacy PC's disks are named first, so the manifest can name them.
-        self.cpu.pc_name_disks(&store).map_err(js_err)?;
-        let manifest = self.cpu.suspend_into(&store).map_err(js_err)?;
+        // Each piece goes to JavaScript as it is reached, so none is held here
+        // twice; the pieces are then put in the order of their names.
+        let mut named = Held(Vec::new());
+        let manifest = self
+            .cpu
+            .suspend_named_to(|k, bytes| {
+                named.push(*k, js_sys::Uint8Array::from(bytes));
+                Ok(())
+            })
+            .map_err(js_err)?;
+        let mut named = named.0;
+        named.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         let labels = js_sys::Array::new();
         let pieces = js_sys::Array::new();
-        let mut held = store.iterate();
-        held.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        for label in held {
-            if let Some(bytes) = store.get(&label).map_err(js_err)? {
-                labels.push(&JsValue::from_str(label.as_str()));
-                pieces.push(&js_sys::Uint8Array::from(&bytes[..]));
-            }
+        for (label, bytes) in named {
+            labels.push(&JsValue::from_str(label.as_str()));
+            pieces.push(&bytes);
         }
         Ok(js_sys::Array::of3(
             &js_sys::Uint8Array::from(&manifest[..]),
             &labels,
             &pieces,
         ))
+    }
+
+    /// [`suspend_named`], each piece handed to `emit(label, bytes)` the first
+    /// time the suspend reaches it, instead of all of them returned at once;
+    /// it returns the manifest, the same bytes [`suspend_named`] gives. Every
+    /// piece [`suspend_named`] would return is emitted once, in the order the
+    /// manifest names them (the same order every time for the same machine).
+    /// Nothing of RAM or the disk is copied in this module's memory on the
+    /// way, so a machine whose RAM and disk fill most of it can be suspended.
+    /// An exception `emit` throws stops the suspend and is thrown again.
+    ///
+    /// [`suspend_named`]: X64Workspace::suspend_named
+    #[wasm_bindgen(js_name = suspendNamedTo)]
+    pub fn suspend_named_to(&mut self, emit: js_sys::Function) -> Result<Vec<u8>, JsValue> {
+        if !self.cpu.materialize() {
+            return Err(JsValue::from_str(
+                "the machine's RAM could not all be fetched",
+            ));
+        }
+        let mut to = Emit { emit, thrown: None };
+        let out = self.cpu.suspend_named_to(|k, bytes| to.emit(k, bytes));
+        if let Some(e) = to.thrown {
+            return Err(e);
+        }
+        out.map_err(js_err)
+    }
+
+    /// [`suspend`](X64Workspace::suspend), its bytes handed to `write` (a
+    /// `Uint8Array` a mebibyte or so at a time, in order) as they are made,
+    /// instead of returned whole: the same bytes, never all in this module's
+    /// memory at once. An exception `write` throws stops the suspend and is
+    /// thrown again.
+    #[wasm_bindgen(js_name = suspendTo)]
+    pub fn suspend_to(&mut self, write: js_sys::Function) -> Result<(), JsValue> {
+        if !self.cpu.materialize() {
+            return Err(JsValue::from_str(
+                "the machine's RAM could not all be fetched, so it cannot be suspended",
+            ));
+        }
+        let mut thrown = None;
+        self.cpu.snapshot_to(&mut |bytes| {
+            if thrown.is_none() {
+                if let Err(e) = write.call1(&JsValue::NULL, &js_sys::Uint8Array::from(bytes)) {
+                    thrown = Some(e);
+                }
+            }
+        });
+        thrown.map_or(Ok(()), Err)
     }
 
     /// Resume from a manifest [`suspend_named`] gave, with nothing of RAM or the
@@ -2703,19 +2755,26 @@ impl X64Workspace {
     /// this machine's console and the disk's `virtio_mmio.device=`.
     /// The shared workspace (tag `hsworkspace`) is attached too; a guest that
     /// declares its device (`virtio_mmio.device=0x200@0xd0000200:10`) can mount it.
+    ///
+    /// `disk` (a `Uint8Array`) is not copied: the machine names its 4 KiB
+    /// blocks once and reads a block from it again when the guest does, so the
+    /// image is not held in this module's memory, and what the guest writes is.
+    /// The page must leave the array as it is (not change, transfer or reuse
+    /// its buffer) for as long as the machine runs.
     #[wasm_bindgen(js_name = bootWithInitrd)]
     pub fn boot_with_initrd(
         kernel: &[u8],
         initrd: &[u8],
-        disk: Vec<u8>,
+        disk: JsValue,
         cmdline: &str,
-    ) -> X64Workspace {
+    ) -> Result<X64Workspace, JsValue> {
+        let disk = JsImage::of(disk)?;
         let mut cpu =
-            x64::Cpu::boot_linux_initrd(512 * 1024 * 1024, kernel, initrd, Some(disk), cmdline);
+            x64::Cpu::boot_linux_initrd_image(512 * 1024 * 1024, kernel, initrd, disk, cmdline);
         cpu.attach_workspace(&[]);
         // The network card: a guest that declares `virtio_mmio.device=0x200@0xd0000400:12` drives it.
         cpu.attach_net(Box::new(net::NoEgress));
-        X64Workspace::routed(cpu)
+        Ok(X64Workspace::routed(cpu))
     }
 
     /// [`bootWithInitrd`](X64Workspace::boot_with_initrd), with a display: a
@@ -2735,11 +2794,12 @@ impl X64Workspace {
     pub fn boot_with_initrd_display(
         kernel: &[u8],
         initrd: &[u8],
-        disk: Vec<u8>,
+        disk: JsValue,
         cmdline: &str,
         ram_bytes: Option<f64>,
         fb_bytes: Option<f64>,
     ) -> Result<X64Workspace, JsValue> {
+        let disk = JsImage::of(disk)?;
         let ram = ram_bytes.map_or(512 * 1024 * 1024, |b| b as usize);
         let fb = fb_bytes.map(|b| b as usize);
         if let Some(b) = fb {
@@ -2750,7 +2810,7 @@ impl X64Workspace {
             }
         }
         let mut cpu =
-            x64::Cpu::boot_linux_initrd_display(ram, kernel, initrd, Some(disk), cmdline, fb);
+            x64::Cpu::boot_linux_initrd_display_image(ram, kernel, initrd, disk, cmdline, fb);
         cpu.attach_workspace(&[]);
         cpu.attach_net(Box::new(net::NoEgress));
         Ok(X64Workspace::routed(cpu))
@@ -2774,8 +2834,12 @@ impl X64Workspace {
         let drive = pc_drive(drive)?;
         let mut m = Machine::new(ram_mib);
         if let (Some(f8), Some(f16)) = (font8, font16) {
-            let f8: [u8; 2048] = f8.try_into().map_err(|_| JsValue::from_str("font8 is 2048 bytes"))?;
-            let f16: [u8; 4096] = f16.try_into().map_err(|_| JsValue::from_str("font16 is 4096 bytes"))?;
+            let f8: [u8; 2048] = f8
+                .try_into()
+                .map_err(|_| JsValue::from_str("font8 is 2048 bytes"))?;
+            let f16: [u8; 4096] = f16
+                .try_into()
+                .map_err(|_| JsValue::from_str("font16 is 4096 bytes"))?;
             m.set_fonts(&f8, &f16);
         }
         m.set_epoch(epoch as u64);
@@ -3380,6 +3444,82 @@ impl x64::PageSource for PagePages {
             return None;
         }
         Some(js_sys::Uint8Array::new(&value).to_vec())
+    }
+}
+
+/// A disk image the page keeps: a `Uint8Array` outside this module's memory,
+/// read a block at a time when the machine first needs it.
+struct JsImage {
+    bytes: js_sys::Uint8Array,
+    len: u64,
+}
+// SAFETY: wasm32 here is single-threaded; the image never crosses a thread.
+unsafe impl Send for JsImage {}
+// SAFETY: as above.
+unsafe impl Sync for JsImage {}
+
+impl JsImage {
+    /// The image in `disk`: a `Uint8Array` (taken as it is, not copied), an
+    /// `ArrayBuffer`, or anything else a `Uint8Array` can be made from.
+    fn of(disk: JsValue) -> Result<Box<dyn x64::DiskImage>, JsValue> {
+        let bytes = match disk.dyn_into::<js_sys::Uint8Array>() {
+            Ok(bytes) => bytes,
+            Err(other) => js_sys::Uint8Array::new(&other),
+        };
+        let len = u64::from(bytes.length());
+        Ok(Box::new(JsImage { bytes, len }))
+    }
+}
+
+impl x64::DiskImage for JsImage {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&self, at: u64, buf: &mut [u8]) {
+        let from = at as u32;
+        self.bytes
+            .subarray(from, from + buf.len() as u32)
+            .copy_to(buf);
+    }
+}
+
+/// The pieces a suspend gave, as the page will have them. JavaScript values
+/// are not `Send`; this build runs on one thread.
+struct Held(Vec<(hologram_space::KappaLabel71, js_sys::Uint8Array)>);
+// SAFETY: wasm32 here is single-threaded; nothing here crosses a thread.
+unsafe impl Send for Held {}
+
+impl Held {
+    fn push(&mut self, k: hologram_space::KappaLabel71, bytes: js_sys::Uint8Array) {
+        self.0.push((k, bytes));
+    }
+}
+
+/// The page's `emit(label, bytes)`, and what it threw.
+struct Emit {
+    emit: js_sys::Function,
+    thrown: Option<JsValue>,
+}
+// SAFETY: wasm32 here is single-threaded; nothing here crosses a thread.
+unsafe impl Send for Emit {}
+
+impl Emit {
+    fn emit(
+        &mut self,
+        k: &hologram_space::KappaLabel71,
+        bytes: &[u8],
+    ) -> Result<(), hologram_space::StoreError> {
+        let label = JsValue::from_str(k.as_str());
+        if let Err(e) = self
+            .emit
+            .call2(&JsValue::NULL, &label, &js_sys::Uint8Array::from(bytes))
+        {
+            self.thrown = Some(e);
+            return Err(hologram_space::StoreError::BackendFailure(
+                "the page's emit threw",
+            ));
+        }
+        Ok(())
     }
 }
 

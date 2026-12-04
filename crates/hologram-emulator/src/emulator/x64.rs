@@ -1158,6 +1158,7 @@ mod fpu;
 mod legacy;
 #[path = "x64_pager.rs"]
 mod pager;
+pub use super::DiskImage;
 pub use pager::PageSource;
 
 /// The x86-64 long-mode integer core.
@@ -3461,6 +3462,15 @@ impl Cpu {
         }
     }
 
+    /// [`Cpu::attach_disk`] over an image the host keeps: the machine holds the
+    /// names of its blocks and what the guest writes, not the image
+    /// ([`Cpu::boot_linux_initrd_image`]).
+    pub fn attach_disk_image(&mut self, rootfs: Box<dyn DiskImage>) {
+        if let Some(sys) = self.sys.as_mut() {
+            sys.virtio = Some(super::VirtioBlk::over_image(rootfs));
+        }
+    }
+
     /// Attach a shared **workspace filesystem** to the `virtio-9p` device
     /// (`CC-15` parity). `seed` is the files holospaces places on the share; the
     /// guest mounts it (tag `hsworkspace`) and the editor and the running OS read
@@ -4854,7 +4864,25 @@ impl Cpu {
         rootfs: Option<Vec<u8>>,
         cmdline: &str,
     ) -> Self {
-        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, cmdline, None)
+        let disk = rootfs.map(super::VirtioBlk::new);
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, disk, cmdline, None)
+    }
+
+    /// [`Cpu::boot_linux_initrd`] over a disk image the host keeps: the image
+    /// is read once to name its 4 KiB blocks, and after that a block is read
+    /// from it only when the guest reads it, so the machine's memory holds the
+    /// names and what the guest wrote, not the image. It runs, snapshots and
+    /// suspends exactly as the machine booted with the same bytes in a `Vec`.
+    #[must_use]
+    pub fn boot_linux_initrd_image(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        rootfs: Box<dyn super::DiskImage>,
+        cmdline: &str,
+    ) -> Self {
+        let disk = Some(super::VirtioBlk::over_image(rootfs));
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, disk, cmdline, None)
     }
 
     /// [`Cpu::boot_linux_initrd`], with a display: a bochs-display PCI device
@@ -4877,6 +4905,37 @@ impl Cpu {
         cmdline: &str,
         fb_bytes: Option<usize>,
     ) -> Self {
+        let disk = rootfs.map(super::VirtioBlk::new);
+        Self::boot_linux_initrd_display_with(ram_bytes, kernel, initrd, disk, cmdline, fb_bytes)
+    }
+
+    /// [`Cpu::boot_linux_initrd_display`] over a disk image the host keeps, as
+    /// [`Cpu::boot_linux_initrd_image`] boots one.
+    ///
+    /// # Panics
+    ///
+    /// When `fb_bytes` is not a framebuffer's size ([`fb_size_ok`]).
+    #[must_use]
+    pub fn boot_linux_initrd_display_image(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        rootfs: Box<dyn super::DiskImage>,
+        cmdline: &str,
+        fb_bytes: Option<usize>,
+    ) -> Self {
+        let disk = Some(super::VirtioBlk::over_image(rootfs));
+        Self::boot_linux_initrd_display_with(ram_bytes, kernel, initrd, disk, cmdline, fb_bytes)
+    }
+
+    fn boot_linux_initrd_display_with(
+        ram_bytes: usize,
+        kernel: &[u8],
+        initrd: &[u8],
+        disk: Option<super::VirtioBlk>,
+        cmdline: &str,
+        fb_bytes: Option<usize>,
+    ) -> Self {
         let fb_bytes = fb_bytes.unwrap_or(FB_DEFAULT);
         assert!(
             fb_size_ok(fb_bytes),
@@ -4890,24 +4949,18 @@ impl Cpu {
             INPUT_BASE[1],
             INPUT_IRQ[1]
         );
-        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, rootfs, &cmdline, Some(fb_bytes))
+        Self::boot_linux_initrd_with(ram_bytes, kernel, initrd, disk, &cmdline, Some(fb_bytes))
     }
 
     fn boot_linux_initrd_with(
         ram_bytes: usize,
         kernel: &[u8],
         initrd: &[u8],
-        rootfs: Option<Vec<u8>>,
+        disk: Option<super::VirtioBlk>,
         cmdline: &str,
         display: Option<usize>,
     ) -> Self {
-        let mut cpu = Self::boot_linux_at(
-            ram_bytes,
-            kernel,
-            cmdline,
-            rootfs.map(super::VirtioBlk::new),
-            display,
-        );
+        let mut cpu = Self::boot_linux_at(ram_bytes, kernel, cmdline, disk, display);
         // The top of the RAM below the device window (and below a display's
         // framebuffer), less a page of slack.
         let top = cpu
@@ -8902,25 +8955,41 @@ impl Cpu {
     /// The same machine state always gives the same bytes.
     #[must_use]
     pub fn snapshot(&self) -> Vec<u8> {
+        let mut s = super::Spill::keep(Vec::new());
+        self.snapshot_spill(&mut s);
+        s.buf
+    }
+
+    /// [`Cpu::snapshot`], handed to `out` a piece at a time (a mebibyte or so)
+    /// as it is written: the same bytes, in order, without the whole snapshot
+    /// ever being held, so a machine whose RAM and disk together are most of
+    /// the memory it may have can still be suspended.
+    pub fn snapshot_to(&self, out: &mut dyn FnMut(&[u8])) {
+        let mut s = super::Spill::to(out);
+        self.snapshot_spill(&mut s);
+        s.flush();
+    }
+
+    fn snapshot_spill(&self, s: &mut super::Spill) {
         assert!(
             self.pager.is_none(),
             "a machine resumed by name is snapshotted after Cpu::materialize"
         );
         let sys = self.sys();
-        let mut out = Vec::new();
-        let o = &mut out;
-        o.extend_from_slice(SNAPSHOT_MAGIC);
-        put32(o, SNAPSHOT_VERSION);
-
-        self.state_into(o);
-
+        {
+            let o = &mut s.buf;
+            o.extend_from_slice(SNAPSHOT_MAGIC);
+            put32(o, SNAPSHOT_VERSION);
+            self.state_into(o);
+        }
         match &sys.virtio {
-            None => put8(o, 0),
+            None => put8(&mut s.buf, 0),
             Some(dev) => {
-                put8(o, 1);
-                dev.snapshot_into(o);
+                put8(&mut s.buf, 1);
+                dev.snapshot_to(s);
             }
         }
+        let o = &mut s.buf;
         match &sys.virtio9p {
             None => put8(o, 0),
             Some(dev) => {
@@ -8961,12 +9030,12 @@ impl Cpu {
         put64(o, live as u64);
         for (i, page) in self.ram.chunks(SNAPSHOT_PAGE).enumerate() {
             if page.iter().any(|b| *b != 0) {
-                put64(o, i as u64);
-                o.extend_from_slice(page);
+                put64(&mut s.buf, i as u64);
+                s.buf.extend_from_slice(page);
+                s.spill();
             }
         }
-        self.legacy_into(o);
-        out
+        self.legacy_into(&mut s.buf);
     }
 
     /// A machine from the bytes [`Cpu::snapshot`] gave — resume. It snapshots to
@@ -9468,6 +9537,30 @@ impl Cpu {
         Ok(out)
     }
 
+    /// Suspend to names, each piece handed to `emit` (its name, its bytes) the
+    /// first time it is reached, instead of being put in a store: the manifest
+    /// is [`Cpu::suspend_into`]'s, byte for byte, and `emit` sees exactly the
+    /// pieces that store would hold, each once, in the order the manifest is
+    /// written. Nothing of RAM or the disk is copied on the way, so a machine
+    /// whose RAM and disk are most of the memory it may have can be suspended.
+    /// A legacy PC's disks are named first ([`Cpu::pc_name_disks`]).
+    ///
+    /// # Errors
+    ///
+    /// What `emit` returned, if it failed.
+    pub fn suspend_named_to<F>(&mut self, emit: F) -> Result<Vec<u8>, hologram_space::StoreError>
+    where
+        F: FnMut(&hologram_space::KappaLabel71, &[u8]) -> Result<(), hologram_space::StoreError>
+            + Send,
+    {
+        let sink = Sink {
+            seen: spin::Mutex::new(alloc::collections::BTreeSet::new()),
+            emit: spin::Mutex::new(emit),
+        };
+        self.pc_name_disks(&sink)?;
+        self.suspend_into(&sink)
+    }
+
     /// Resume from the manifest [`Cpu::suspend_into`] gave, over the store it
     /// suspended into. RAM is read from the store, and every page is hashed again
     /// and refused unless it is what its name names (Law L5). The disk is not
@@ -9587,6 +9680,69 @@ impl Cpu {
         cpu.ram = ram;
         cpu.sys = Some(Box::new(sys));
         Ok((cpu, names))
+    }
+}
+
+/// A store that keeps nothing: each piece put in it the first time is handed
+/// to `emit`, and only its name is remembered ([`Cpu::suspend_named_to`]).
+struct Sink<F> {
+    seen: spin::Mutex<alloc::collections::BTreeSet<[u8; 32]>>,
+    emit: spin::Mutex<F>,
+}
+
+impl<F> hologram_space::KappaStore for Sink<F>
+where
+    F: FnMut(&hologram_space::KappaLabel71, &[u8]) -> Result<(), hologram_space::StoreError> + Send,
+{
+    fn put(
+        &self,
+        axis: &str,
+        bytes: &[u8],
+    ) -> Result<hologram_space::KappaLabel71, hologram_space::StoreError> {
+        if axis != "blake3" {
+            return Err(hologram_space::StoreError::UnknownAxis);
+        }
+        let k = hologram_space::kappa::address_bytes(bytes);
+        let digest = hologram_space::piece::blake3_digest(&k)
+            .map_err(|_| hologram_space::StoreError::UnknownAxis)?;
+        if self.seen.lock().insert(digest) {
+            (self.emit.lock())(&k, bytes)?;
+        }
+        Ok(k)
+    }
+    fn get(
+        &self,
+        _kappa: &hologram_space::KappaLabel71,
+    ) -> Result<Option<hologram_space::Bytes>, hologram_space::StoreError> {
+        Ok(None)
+    }
+    fn contains(&self, kappa: &hologram_space::KappaLabel71) -> bool {
+        hologram_space::piece::blake3_digest(kappa).is_ok_and(|d| self.seen.lock().contains(&d))
+    }
+    fn pin(&self, _kappa: &hologram_space::KappaLabel71) -> Result<(), hologram_space::StoreError> {
+        Ok(())
+    }
+    fn unpin(
+        &self,
+        _kappa: &hologram_space::KappaLabel71,
+    ) -> Result<(), hologram_space::StoreError> {
+        Ok(())
+    }
+    fn iterate(&self) -> Vec<hologram_space::KappaLabel71> {
+        self.seen
+            .lock()
+            .iter()
+            .map(hologram_space::piece::blake3_kappa)
+            .collect()
+    }
+    fn pinned_roots(&self) -> Vec<hologram_space::KappaLabel71> {
+        Vec::new()
+    }
+    fn approximate_count(&self) -> usize {
+        self.seen.lock().len()
+    }
+    fn approximate_bytes(&self) -> u64 {
+        0
     }
 }
 
@@ -10470,6 +10626,161 @@ mod tests {
             cpu.snapshot(),
             "the machine named is the machine suspended"
         );
+    }
+
+    /// A disk image of `len` bytes: distinct blocks, a run of zero blocks, a
+    /// block that repeats, a sector of zeros inside a block, and a tail that
+    /// ends inside a sector.
+    fn image(len: usize) -> Vec<u8> {
+        let mut v = vec![0u8; len];
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for b in &mut v {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8 | 1;
+        }
+        v[4 * 4096..7 * 4096].fill(0); // three blocks of zeros
+        let (a, b) = v.split_at_mut(9 * 4096);
+        b[..4096].copy_from_slice(&a[8 * 4096..]); // block 9 repeats block 8
+        v[10 * 4096 + 1024..10 * 4096 + 1536].fill(0); // a zero sector in a block
+        v
+    }
+
+    /// Two machines running the same program, one with `img` loaded into its
+    /// disk and one with its disk over `img`, after the same writes.
+    fn the_two_disks(img: &[u8]) -> (Cpu, Cpu) {
+        let mut loaded = Cpu::new(4 << 20);
+        loaded.attach_disk(img.to_vec());
+        let mut over = Cpu::new(4 << 20);
+        over.attach_disk_image(Box::new(img.to_vec()));
+        for cpu in [&mut loaded, &mut over] {
+            cpu.load_at(0, &busy_program());
+            assert_eq!(cpu.run(1500), Halt::OutOfBudget);
+            let disk = &mut cpu.sys_mut().virtio.as_mut().expect("a disk").disk;
+            disk.write_from(3, b"written into a named block");
+            disk.write_from(5 * 4096 + 100, b"into a block of zeros");
+            disk.write_from(12 * 4096 + 512, &[0u8; 512]); // a sector zeroed
+            disk.write_from(img.len() as u64 - 3, b"ab"); // in the tail
+        }
+        (loaded, over)
+    }
+
+    #[test]
+    fn a_disk_over_an_image_is_the_disk_loaded_from_it() {
+        use hologram_space::{KappaStore, MemKappaStore};
+        let img = image(40 * 4096 + 700);
+        let (loaded, over) = the_two_disks(&img);
+        let read = |cpu: &Cpu| {
+            let mut all = vec![0u8; img.len().div_ceil(512) * 512];
+            cpu.sys()
+                .virtio
+                .as_ref()
+                .expect("a disk")
+                .disk
+                .read_into(0, &mut all);
+            all
+        };
+        assert_eq!(read(&over), read(&loaded), "they read the same");
+        assert_eq!(over.snapshot(), loaded.snapshot(), "they snapshot the same");
+        let (a, b) = (MemKappaStore::new(), MemKappaStore::new());
+        assert_eq!(
+            over.suspend_into(&a).expect("suspends"),
+            loaded.suspend_into(&b).expect("suspends"),
+            "they name the same"
+        );
+        let (mut la, mut lb) = (a.iterate(), b.iterate());
+        la.sort();
+        lb.sort();
+        assert_eq!(la, lb, "and give the same pieces");
+        // Resumed from its names, it is still the same machine.
+        let resumed = Cpu::resume_from(&over.suspend_into(&a).expect("suspends"), Box::new(a))
+            .expect("resumes");
+        assert_eq!(resumed.snapshot(), loaded.snapshot());
+    }
+
+    #[test]
+    fn a_snapshot_handed_on_in_pieces_is_the_snapshot() {
+        let img = image(600 * 4096 + 700);
+        let (_, mut cpu) = the_two_disks(&img);
+        // RAM of distinct pages, more than one piece's worth.
+        for p in 0..600u64 {
+            cpu.load_at(0x10_0000 + p * 4096, &(p + 1).to_le_bytes());
+        }
+        let whole = cpu.snapshot();
+        let mut pieces = 0;
+        let mut joined = Vec::new();
+        cpu.snapshot_to(&mut |b: &[u8]| {
+            pieces += 1;
+            joined.extend_from_slice(b);
+        });
+        assert_eq!(joined, whole);
+        assert!(pieces > 2, "{pieces} pieces");
+        // The disk writes itself as it always has, whatever its form.
+        let dev = cpu.sys().virtio.as_ref().expect("a disk");
+        let (mut now, mut then) = (Vec::new(), Vec::new());
+        dev.snapshot_into(&mut now);
+        dev.snapshot_into_whole(&mut then);
+        assert_eq!(now, then);
+        let (resumed, _) = {
+            let store = hologram_space::MemKappaStore::new();
+            let manifest = cpu.suspend_into(&store).expect("suspends");
+            Cpu::resume_named(&manifest, Box::new(store), true).expect("resumes")
+        };
+        let dev = resumed.sys().virtio.as_ref().expect("a disk");
+        let (mut now, mut then) = (Vec::new(), Vec::new());
+        dev.snapshot_into(&mut now);
+        dev.snapshot_into_whole(&mut then);
+        assert_eq!(now, then, "a disk of named blocks too");
+        assert_eq!(resumed.snapshot(), whole);
+    }
+
+    #[test]
+    fn a_machine_suspended_to_a_callback_is_the_one_suspended_to_a_store() {
+        use hologram_space::{KappaStore, MemKappaStore};
+        let img = image(64 * 4096 + 700);
+        let (_, mut cpu) = the_two_disks(&img);
+        for p in 0..40u64 {
+            cpu.load_at(0x10_0000 + p * 4096, &(p % 7 + 1).to_le_bytes()); // repeats
+        }
+        let store = MemKappaStore::new();
+        let manifest = cpu.suspend_into(&store).expect("suspends");
+        let mut emitted = Vec::new();
+        let streamed = cpu
+            .suspend_named_to(|k, bytes| {
+                assert_eq!(hologram_space::kappa::address_bytes(bytes), *k);
+                emitted.push((*k, bytes.to_vec()));
+                Ok(())
+            })
+            .expect("suspends");
+        assert_eq!(streamed, manifest, "the same manifest");
+        let mut names: Vec<_> = emitted.iter().map(|(k, _)| *k).collect();
+        names.sort();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(names.len(), before, "each piece once");
+        let mut held = store.iterate();
+        held.sort();
+        assert_eq!(names, held, "the pieces the store holds");
+        // Twice, the same: the order is the manifest's.
+        let mut again = Vec::new();
+        cpu.suspend_named_to(|k, _| {
+            again.push(*k);
+            Ok(())
+        })
+        .expect("suspends");
+        assert_eq!(again, emitted.iter().map(|(k, _)| *k).collect::<Vec<_>>());
+        // A failure stops it.
+        let refused =
+            cpu.suspend_named_to(|_, _| Err(hologram_space::StoreError::BackendFailure("full")));
+        assert!(refused.is_err());
+        // What was emitted resumes the machine.
+        let fresh = MemKappaStore::new();
+        for (_, b) in &emitted {
+            fresh.put("blake3", b).expect("puts");
+        }
+        let resumed = Cpu::resume_from(&manifest, Box::new(fresh)).expect("resumes");
+        assert_eq!(resumed.snapshot(), cpu.snapshot());
     }
 
     #[test]
