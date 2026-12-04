@@ -739,6 +739,141 @@ const SECTORS_PER_BLOCK: u64 = (DISK_BLOCK / DISK_SECTOR) as u64;
 /// Fixed capacity of the named-block read cache, in 4 KiB blocks (2 MiB).
 const BLOCK_CACHE_BLOCKS: usize = 512;
 
+/// A disk image the machine reads but does not hold: the host keeps the bytes
+/// (a JavaScript array outside the module's memory, say), and the disk reads a
+/// 4 KiB block of it when the guest first needs it. The bytes must not change
+/// while the machine runs.
+pub trait DiskImage: Send + Sync {
+    /// The image's length in bytes.
+    fn len(&self) -> u64;
+    /// Whether the image is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Fill `buf` with the bytes from offset `at`; the range lies in the image.
+    fn read(&self, at: u64, buf: &mut [u8]);
+}
+
+impl DiskImage for Vec<u8> {
+    fn len(&self) -> u64 {
+        self.as_slice().len() as u64
+    }
+    fn read(&self, at: u64, buf: &mut [u8]) {
+        let at = at as usize;
+        buf.copy_from_slice(&self[at..at + buf.len()]);
+    }
+}
+
+/// The store of a disk over a [`DiskImage`]: a block of the image is read from
+/// it by name, and what the guest writes is held here.
+struct ImageStore {
+    image: Box<dyn DiskImage>,
+    /// Where each named block of the image is, by its BLAKE3 digest.
+    at: BTreeMap<[u8; 32], u64>,
+    held: MemKappaStore,
+}
+
+impl ImageStore {
+    fn digest(kappa: &KappaLabel71) -> Option<[u8; 32]> {
+        hologram_space::piece::blake3_digest(kappa).ok()
+    }
+}
+
+impl KappaStore for ImageStore {
+    fn put(&self, axis: &str, bytes: &[u8]) -> Result<KappaLabel71, hologram_space::StoreError> {
+        self.held.put(axis, bytes)
+    }
+    fn get(
+        &self,
+        kappa: &KappaLabel71,
+    ) -> Result<Option<hologram_space::Bytes>, hologram_space::StoreError> {
+        if let Some(&b) = Self::digest(kappa).and_then(|d| self.at.get(&d)) {
+            let len = self.image.len();
+            let from = b * DISK_BLOCK as u64;
+            let n = (len - from).min(DISK_BLOCK as u64) as usize;
+            let mut block = vec![0u8; DISK_BLOCK];
+            self.image.read(from, &mut block[..n]);
+            return Ok(Some(block.into()));
+        }
+        self.held.get(kappa)
+    }
+    fn contains(&self, kappa: &KappaLabel71) -> bool {
+        Self::digest(kappa).is_some_and(|d| self.at.contains_key(&d)) || self.held.contains(kappa)
+    }
+    fn pin(&self, kappa: &KappaLabel71) -> Result<(), hologram_space::StoreError> {
+        self.held.pin(kappa)
+    }
+    fn unpin(&self, kappa: &KappaLabel71) -> Result<(), hologram_space::StoreError> {
+        self.held.unpin(kappa)
+    }
+    fn iterate(&self) -> Vec<KappaLabel71> {
+        let mut all: Vec<KappaLabel71> = self
+            .at
+            .keys()
+            .map(hologram_space::piece::blake3_kappa)
+            .collect();
+        all.extend(
+            self.held
+                .iterate()
+                .into_iter()
+                .filter(|k| Self::digest(k).is_none_or(|d| !self.at.contains_key(&d))),
+        );
+        all
+    }
+    fn pinned_roots(&self) -> Vec<KappaLabel71> {
+        self.held.pinned_roots()
+    }
+    fn approximate_count(&self) -> usize {
+        self.at.len() + self.held.approximate_count()
+    }
+    fn approximate_bytes(&self) -> u64 {
+        self.at.len() as u64 * DISK_BLOCK as u64 + self.held.approximate_bytes()
+    }
+}
+
+/// Bytes on their way out of a snapshot: written here, and handed to `out`
+/// a large piece at a time, so a snapshot need never be whole in memory. With
+/// no `out`, they all stay here.
+pub(crate) struct Spill<'a> {
+    pub(crate) buf: Vec<u8>,
+    out: Option<SpillTo<'a>>,
+}
+
+/// Where a [`Spill`] hands its bytes.
+type SpillTo<'a> = &'a mut dyn FnMut(&[u8]);
+
+/// How much a [`Spill`] holds before it hands it on.
+const SPILL_BYTES: usize = 1 << 20;
+
+impl<'a> Spill<'a> {
+    /// Every byte kept, in `buf`.
+    pub(crate) fn keep(buf: Vec<u8>) -> Self {
+        Spill { buf, out: None }
+    }
+    /// Bytes handed to `out` as they come.
+    pub(crate) fn to(out: &'a mut dyn FnMut(&[u8])) -> Self {
+        Spill {
+            buf: Vec::with_capacity(SPILL_BYTES + DISK_BLOCK * 2),
+            out: Some(out),
+        }
+    }
+    /// Hand on what is held, if it is a large piece.
+    pub(crate) fn spill(&mut self) {
+        if self.buf.len() >= SPILL_BYTES {
+            self.flush();
+        }
+    }
+    /// Hand on what is held.
+    pub(crate) fn flush(&mut self) {
+        if let Some(out) = self.out.as_mut() {
+            if !self.buf.is_empty() {
+                out(&self.buf);
+                self.buf.clear();
+            }
+        }
+    }
+}
+
 /// The system emulator's block-device backing — the **κ-disk** (`CC-7`): every
 /// 512-byte sector is *content-addressed in an owned [`KappaStore`]*, not held as
 /// an in-RAM image. The KappaStore IS the memory (Law L3): identical sectors dedup
@@ -956,6 +1091,46 @@ impl KappaBacking {
     /// Load a disk image into a fresh in-memory κ-disk.
     fn from_image(image: &[u8]) -> Self {
         Self::from_image_in(Box::new(MemKappaStore::new()), image)
+    }
+
+    /// The disk over an image it does not copy: each 4 KiB block is read once
+    /// and named, and stays where the image is; a block is read again from the
+    /// image, through the block cache, when the guest reads it. What the guest
+    /// writes is held here, as on any κ-disk. The disk reads, snapshots and
+    /// names exactly as one loaded with [`from_image`](Self::from_image) from
+    /// the same bytes; only its residency differs (the names of its blocks,
+    /// not their bytes).
+    fn over_image(image: Box<dyn DiskImage>) -> Self {
+        let len = image.len();
+        let sector_count = len.div_ceil(DISK_SECTOR as u64);
+        let mut blocks = BTreeMap::new();
+        let mut at = BTreeMap::new();
+        let mut block = [0u8; DISK_BLOCK];
+        for b in 0..len.div_ceil(DISK_BLOCK as u64) {
+            let from = b * DISK_BLOCK as u64;
+            let n = (len - from).min(DISK_BLOCK as u64) as usize;
+            block[n..].fill(0);
+            image.read(from, &mut block[..n]);
+            if block.iter().all(|&x| x == 0) {
+                continue;
+            }
+            let k = hologram_space::kappa::address_bytes(&block);
+            let digest = hologram_space::piece::blake3_digest(&k).expect("a BLAKE3 name");
+            at.entry(digest).or_insert(b);
+            blocks.insert(b, k);
+        }
+        KappaBacking {
+            store: Box::new(ImageStore {
+                image,
+                at,
+                held: MemKappaStore::new(),
+            }),
+            sector_count,
+            index: BTreeMap::new(),
+            read_cache: core::cell::RefCell::new(SectorCache::new()),
+            blocks,
+            block_cache: core::cell::RefCell::new(SectorCache::with_capacity(BLOCK_CACHE_BLOCKS)),
+        }
     }
 
     /// Load a disk image into the κ-disk over a **caller-supplied store**: each
@@ -1248,32 +1423,69 @@ impl KappaBacking {
     /// the declared capacity. The dual of [`from_occupancy`](Self::from_occupancy);
     /// safe for a multi-GiB/TiB declared disk holding little content.
     fn occupied(&self) -> (u64, Vec<(u64, [u8; DISK_SECTOR])>) {
+        let mut occ = Vec::new();
+        self.each_occupied(|i, s| occ.push((i, *s)));
+        (self.len() / DISK_SECTOR as u64, occ)
+    }
+
+    /// Every populated sector, `(index, bytes)`, in index order, one at a time:
+    /// [`occupied`](Self::occupied) without holding them all. Every sector in
+    /// `index` is populated (absent ⇔ all-zero); a named block gives its
+    /// non-zero sectors that lie on the disk.
+    fn each_occupied(&self, mut f: impl FnMut(u64, &[u8; DISK_SECTOR])) {
         let sectors = self.len() / DISK_SECTOR as u64;
-        let mut occ: Vec<(u64, [u8; DISK_SECTOR])> = self
-            .index
-            .iter()
-            .map(|(&i, k)| {
-                let bytes = self
-                    .store
-                    .get(k)
-                    .ok()
-                    .flatten()
-                    .expect("κ-disk: a sector's content resolves for its κ");
-                let mut s = [0u8; DISK_SECTOR];
-                s.copy_from_slice(bytes.as_ref());
-                (i, s)
-            })
-            .collect();
-        for (b, k) in &self.blocks {
-            for (j, bytes) in self.read_block(k).chunks(DISK_SECTOR).enumerate() {
+        let sector = |k: &KappaLabel71| -> [u8; DISK_SECTOR] {
+            let bytes = self
+                .store
+                .get(k)
+                .ok()
+                .flatten()
+                .expect("κ-disk: a sector's content resolves for its κ");
+            bytes.as_ref().try_into().expect("a sector is 512 bytes")
+        };
+        let mut index = self.index.iter().peekable();
+        for (&b, k) in &self.blocks {
+            // No sector of a named block is in `index`, so every indexed sector
+            // before this block comes before all of its sectors.
+            while let Some((&i, sk)) = index.next_if(|(&i, _)| i < b * SECTORS_PER_BLOCK) {
+                f(i, &sector(sk));
+            }
+            let bytes = self
+                .store
+                .get(k)
+                .ok()
+                .flatten()
+                .expect("κ-disk: a block's content resolves for its κ");
+            for (j, s) in bytes.chunks(DISK_SECTOR).enumerate() {
                 let si = b * SECTORS_PER_BLOCK + j as u64;
-                if si < sectors && bytes.iter().any(|x| *x != 0) {
-                    occ.push((si, bytes.try_into().expect("a sector of a block")));
+                if si < sectors && s.iter().any(|x| *x != 0) {
+                    f(si, s.try_into().expect("a sector of a block"));
                 }
             }
         }
-        occ.sort_unstable_by_key(|(i, _)| *i);
-        (sectors, occ)
+        for (&i, sk) in index {
+            f(i, &sector(sk));
+        }
+    }
+
+    /// How many sectors [`each_occupied`](Self::each_occupied) gives.
+    fn occupied_count(&self) -> u64 {
+        let sectors = self.len() / DISK_SECTOR as u64;
+        let mut n = self.index.len() as u64;
+        for (&b, k) in &self.blocks {
+            let bytes = self
+                .store
+                .get(k)
+                .ok()
+                .flatten()
+                .expect("κ-disk: a block's content resolves for its κ");
+            for (j, s) in bytes.chunks(DISK_SECTOR).enumerate() {
+                if b * SECTORS_PER_BLOCK + (j as u64) < sectors && s.iter().any(|x| *x != 0) {
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 }
 
@@ -1319,6 +1531,29 @@ impl VirtioBlk {
     /// occupied sectors. Every machine that carries this device writes it the same
     /// way (Law L4), so a suspended machine of any ISA resumes with its disk.
     fn snapshot_into(&self, out: &mut Vec<u8>) {
+        let mut s = Spill::keep(core::mem::take(out));
+        self.snapshot_to(&mut s);
+        *out = s.buf;
+    }
+
+    /// [`snapshot_into`](Self::snapshot_into), its sectors handed on as they
+    /// are written: the disk is never whole in the snapshot's memory.
+    fn snapshot_to(&self, s: &mut Spill) {
+        self.registers_into(&mut s.buf);
+        s.buf.extend_from_slice(&u64::MAX.to_le_bytes()); // sparse-form sentinel
+        s.buf
+            .extend_from_slice(&(self.disk.len() / DISK_SECTOR as u64).to_le_bytes());
+        s.buf
+            .extend_from_slice(&self.disk.occupied_count().to_le_bytes());
+        self.disk.each_occupied(|i, sector| {
+            s.buf.extend_from_slice(&i.to_le_bytes());
+            s.buf.extend_from_slice(sector);
+            s.spill();
+        });
+    }
+
+    #[cfg(test)]
+    fn snapshot_into_whole(&self, out: &mut Vec<u8>) {
         self.registers_into(out);
         // The disk content (reconstructed from the κ-disk) — a self-contained
         // snapshot so resume is faithful on any peer. Encoded SPARSELY (declared
@@ -1421,6 +1656,11 @@ impl VirtioBlk {
     /// Construct from a disk *image*, content-addressing it into the κ-disk.
     fn new(image: Vec<u8>) -> Self {
         Self::with_backing(KappaBacking::from_image(&image))
+    }
+
+    /// Construct over a disk image the host keeps ([`KappaBacking::over_image`]).
+    fn over_image(image: Box<dyn DiskImage>) -> Self {
+        Self::with_backing(KappaBacking::over_image(image))
     }
 
     /// Construct around an existing κ-disk backing (queue state freshly reset) —
