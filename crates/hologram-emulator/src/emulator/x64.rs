@@ -8955,9 +8955,14 @@ impl Cpu {
     /// The same machine state always gives the same bytes.
     #[must_use]
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut s = super::Spill::keep(Vec::new());
-        self.snapshot_spill(&mut s);
-        s.buf
+        // Measured first and allocated once: a growing buffer holds its old and
+        // new copies together, which for a snapshot of a gibibyte or more is
+        // more than a wasm32 machine's memory can spare.
+        let mut len = 0usize;
+        self.snapshot_to(&mut |b| len += b.len());
+        let mut out = Vec::with_capacity(len);
+        self.snapshot_to(&mut |b| out.extend_from_slice(b));
+        out
     }
 
     /// [`Cpu::snapshot`], handed to `out` a piece at a time (a mebibyte or so)

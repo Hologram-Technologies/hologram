@@ -131,6 +131,16 @@ fn measure(ram: usize, disk: u64) {
         "snapshotting in pieces took {} MiB",
         snapped / MIB
     );
+    // A whole snapshot is allocated once, at its length.
+    let (whole, held) = peak_of(|| cpu.snapshot());
+    assert_eq!(whole.len() as u64, total);
+    assert!(
+        held < whole.len() + 4 * MIB,
+        "a snapshot of {} MiB took {} MiB",
+        whole.len() / MIB,
+        held / MIB
+    );
+    drop(whole);
     println!(
         "{} MiB RAM, {} MiB disk: the disk {} MiB, suspend by name {} MiB ({} pieces, manifest {} KiB), snapshot of {} MiB in pieces {} MiB",
         ram / MIB,
