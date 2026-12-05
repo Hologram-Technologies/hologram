@@ -4038,7 +4038,9 @@ mod tests {
                             out.push(0x66);
                         }
                         out.push(0x68);
-                        out.extend(rng.pick(&[0u32, 0x7fff_ffff, 0x8000_0000, 0xdead_beef]).to_le_bytes());
+                        let imm =
+                            [0u32, 0x7fff_ffff, 0x8000_0000, 0xdead_beef][rng.below(4) as usize];
+                        out.extend(imm.to_le_bytes());
                     }
                     _ => {
                         let from = rng.below(16) as u8;
