@@ -1204,7 +1204,7 @@ fn high(e: &Fast, n: u8, size: u8) -> bool {
 fn covers(e: &Fast) -> bool {
     let alu = matches!(e.sub, 0 | 1 | 4 | 5 | 6 | 7);
     match e.kind {
-        K_NOP | K_JCC | K_JMP | K_CALL | K_RET | K_PUSH | K_POP => true,
+        K_NOP | K_JCC | K_JMP | K_CALL | K_RET | K_PUSH | K_PUSH_IMM | K_POP => true,
         K_ALU_RM_R | K_ALU_R_RM | K_ALU_RM_IMM | K_ALU_ACC_IMM => alu,
         K_TEST_RM_R | K_MOV_RM_R | K_MOV_R_RM | K_MOV_R_IMM | K_MOV_RM_IMM => true,
         K_LEA => e.mode != M_REG,
@@ -1212,8 +1212,14 @@ fn covers(e: &Fast) -> bool {
         K_INCDEC | K_PUSH_RM | K_CALL_RM | K_JMP_RM | K_XCHG => true,
         // DIV and IDIV of 32 or 64 bits only.
         K_GROUP3 => e.sub < 6 || matches!(e.size, 4 | 8),
-        // SHL/SAL, SHR, SAR of 32 or 64 bits (8- and 16-bit counts can pass the width).
-        K_SHIFT => matches!(e.sub, 0 | 1 | 4..=7) && matches!(e.size, 4 | 8),
+        // ROL, ROR, SHL/SAL, SHR, SAR of 32 or 64 bits; of 8 or 16 bits by a
+        // constant below the width (a count from CL, or past the width, which
+        // 8- and 16-bit counts can be, is the interpreter's).
+        K_SHIFT => {
+            matches!(e.sub, 0 | 1 | 4..=7)
+                && (matches!(e.size, 4 | 8)
+                    || (e.imm != SHIFT_BY_CL && (e.imm & 31) < u64::from(e.size) * 8))
+        }
         K_SETCC | K_CMOV | K_IMUL | K_CVT | K_BITSCAN | K_XMM => true,
         _ => false,
     }
@@ -1318,8 +1324,12 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
             c.set(L_R);
             c.set_reg(e.reg, size, L_R);
         }
-        K_PUSH => {
-            c.reg(e.reg, 8);
+        K_PUSH | K_PUSH_IMM => {
+            if e.kind == K_PUSH {
+                c.reg(e.reg, 8);
+            } else {
+                c.const64(e.imm);
+            }
             c.set(L_R);
             c.reg(RSP as u8, 8);
             c.const64(8);
@@ -1869,7 +1879,24 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
             c.load_rm(e, size, at);
             c.set(L_A);
             c.get(L_A);
-            if size == 8 {
+            if size < 4 {
+                // 8 or 16 bits, by a constant below the width (`covers`): the
+                // two halves shifted into place and joined.
+                let n = e.imm & 31;
+                let (first, second) = if e.sub == 0 {
+                    (0x86, 0x88)
+                } else {
+                    (0x88, 0x86)
+                }; // i64.shl, i64.shr_u
+                c.const64(n);
+                c.op(first);
+                c.get(L_A);
+                c.const64(bits - n);
+                c.op(second);
+                c.or();
+                c.const64(Cpu::mask(size));
+                c.and();
+            } else if size == 8 {
                 c.get(L_B);
                 c.op(if e.sub == 0 { 0x89 } else { 0x8a }); // i64.rotl / i64.rotr
             } else {
@@ -1962,10 +1989,10 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
             // The value as signed, for SAR: in L_R for now.
             if e.sub == 7 {
                 c.get(L_A);
-                if size == 4 {
-                    c.const64(32);
+                if size < 8 {
+                    c.const64(64 - bits);
                     c.shl();
-                    c.const64(32);
+                    c.const64(64 - bits);
                     c.op(0x87); // i64.shr_s
                 }
                 c.set(L_R);
@@ -3848,8 +3875,8 @@ mod tests {
                 out.extend(tail);
             }
             21..=23 => {
-                // SHL, SHR, SAR, SAL (and ROL/ROR, which a block leaves to the
-                // interpreter): by 1, by an immediate of any count, or by CL.
+                // SHL, SHR, SAR, SAL, ROL and ROR: by 1, by an immediate of any
+                // count, or by CL.
                 let digit = rng.pick(&[4u8, 5, 6, 7, 4, 5, 7, 0, 1]);
                 lead(out, 0, rm_ext, width);
                 match rng.below(3) {
@@ -4001,9 +4028,25 @@ mod tests {
                 out.extend([0x40 | reg >> 3, 0x58 | (reg & 7)]);
             }
             _ => {
-                // PUSH one register, POP into a free one.
-                let from = rng.below(16) as u8;
-                out.extend([0x40 | from >> 3, 0x50 | (from & 7)]);
+                // PUSH one register, or an immediate (a byte or four,
+                // sign-extended, sometimes after a 66 prefix `step` ignores),
+                // then POP into a free one.
+                match rng.below(4) {
+                    0 => out.extend([0x6a, rng.pick(&[0u8, 1, 0x7f, 0x80, 0xff])]),
+                    1 => {
+                        if rng.below(2) == 0 {
+                            out.push(0x66);
+                        }
+                        out.push(0x68);
+                        let imm =
+                            [0u32, 0x7fff_ffff, 0x8000_0000, 0xdead_beef][rng.below(4) as usize];
+                        out.extend(imm.to_le_bytes());
+                    }
+                    _ => {
+                        let from = rng.below(16) as u8;
+                        out.extend([0x40 | from >> 3, 0x50 | (from & 7)]);
+                    }
+                }
                 out.extend([0x40 | reg >> 3, 0x58 | (reg & 7)]);
             }
         }
