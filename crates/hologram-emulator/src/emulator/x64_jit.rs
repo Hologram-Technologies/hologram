@@ -1204,7 +1204,7 @@ fn high(e: &Fast, n: u8, size: u8) -> bool {
 fn covers(e: &Fast) -> bool {
     let alu = matches!(e.sub, 0 | 1 | 4 | 5 | 6 | 7);
     match e.kind {
-        K_NOP | K_JCC | K_JMP | K_CALL | K_RET | K_PUSH | K_POP => true,
+        K_NOP | K_JCC | K_JMP | K_CALL | K_RET | K_PUSH | K_PUSH_IMM | K_POP => true,
         K_ALU_RM_R | K_ALU_R_RM | K_ALU_RM_IMM | K_ALU_ACC_IMM => alu,
         K_TEST_RM_R | K_MOV_RM_R | K_MOV_R_RM | K_MOV_R_IMM | K_MOV_RM_IMM => true,
         K_LEA => e.mode != M_REG,
@@ -1324,8 +1324,12 @@ fn emit(c: &mut Code, here: &mut Here, e: &Fast) -> bool {
             c.set(L_R);
             c.set_reg(e.reg, size, L_R);
         }
-        K_PUSH => {
-            c.reg(e.reg, 8);
+        K_PUSH | K_PUSH_IMM => {
+            if e.kind == K_PUSH {
+                c.reg(e.reg, 8);
+            } else {
+                c.const64(e.imm);
+            }
             c.set(L_R);
             c.reg(RSP as u8, 8);
             c.const64(8);
@@ -4024,9 +4028,23 @@ mod tests {
                 out.extend([0x40 | reg >> 3, 0x58 | (reg & 7)]);
             }
             _ => {
-                // PUSH one register, POP into a free one.
-                let from = rng.below(16) as u8;
-                out.extend([0x40 | from >> 3, 0x50 | (from & 7)]);
+                // PUSH one register, or an immediate (a byte or four,
+                // sign-extended, sometimes after a 66 prefix `step` ignores),
+                // then POP into a free one.
+                match rng.below(4) {
+                    0 => out.extend([0x6a, rng.pick(&[0u8, 1, 0x7f, 0x80, 0xff])]),
+                    1 => {
+                        if rng.below(2) == 0 {
+                            out.push(0x66);
+                        }
+                        out.push(0x68);
+                        out.extend(rng.pick(&[0u32, 0x7fff_ffff, 0x8000_0000, 0xdead_beef]).to_le_bytes());
+                    }
+                    _ => {
+                        let from = rng.below(16) as u8;
+                        out.extend([0x40 | from >> 3, 0x50 | (from & 7)]);
+                    }
+                }
                 out.extend([0x40 | reg >> 3, 0x58 | (reg & 7)]);
             }
         }

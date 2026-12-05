@@ -7799,6 +7799,9 @@ const K_BITSCAN: u8 = 32;
 /// (`0F EF`). `size` is the general operand's for 2 and 3. As `sse_0f`, the
 /// prefix chooses only between 3 and 4.
 const K_XMM: u8 = 33;
+/// `PUSH imm8` / `PUSH imm32` (`6A`, `68`): `imm` sign-extended to 64 bits,
+/// pushed as eight bytes whatever the prefixes, as `step` pushes it.
+const K_PUSH_IMM: u8 = 34;
 
 /// The operand is a register.
 const M_REG: u8 = 0;
@@ -8071,6 +8074,18 @@ impl Fast {
                 f.dst = f.reg;
                 kind = K_POP;
                 end = i;
+            }
+            0x68 => {
+                let Some(v) = take(i, 4) else { return };
+                f.imm = v as i32 as i64 as u64;
+                kind = K_PUSH_IMM;
+                end = i + 4;
+            }
+            0x6a => {
+                let Some(v) = take(i, 1) else { return };
+                f.imm = v as i8 as i64 as u64;
+                kind = K_PUSH_IMM;
+                end = i + 1;
             }
             0x63 => {
                 let Some((at, rr)) = modrm(f, i) else { return };
@@ -8679,6 +8694,7 @@ impl Cpu {
                 let v = self.r[reg];
                 self.push(v);
             }
+            K_PUSH_IMM => self.push(e.imm),
             K_POP => {
                 let v = self.pop();
                 self.r[reg] = v;
